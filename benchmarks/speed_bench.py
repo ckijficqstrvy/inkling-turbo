@@ -11,6 +11,7 @@ import mlx.core as mx
 
 from inkling_turbo.config import RuntimeConfig
 from inkling_turbo.dflash2 import DEFAULT_DFLASH2_REPO, load_dflash2_draft
+from inkling_turbo.env import get_settings
 from inkling_turbo.generate import generate
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, load_bundle
 from inkling_turbo.speculative import speculative_generate
@@ -35,7 +36,7 @@ def _build_9k6_prompt(tokenizer) -> str:
 
 def run_speed_benchmark(
     model_id: str = DEFAULT_MODEL_REPO,
-    out_prefix: Optional[Path] = Path("benchmarks/results/phase0_baseline"),
+    out_prefix: Optional[Path] = get_settings().results_dir / "phase0_baseline",
     runtime: Optional[RuntimeConfig] = None,
     draft_mode: str = "off",
     draft_model_id: str = DEFAULT_DFLASH2_REPO,

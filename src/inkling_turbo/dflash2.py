@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,12 +15,14 @@ from huggingface_hub import snapshot_download
 from mlx_lm.models.cache import KVCache, RotatingKVCache
 from mlx_lm.models.rope_utils import initialize_rope
 
+from .env import get_settings
 from .kernels import kernels_available
 from .kernels.draft import candidate_select_path_fused, vocab_top16_fused
 
 
-DEFAULT_DFLASH2_REPO = "incoai/Inkling-2-Mini-DFlash2"
-LOCAL_DFLASH2_DIR = Path("models/incoai--Inkling-2-Mini-DFlash2")
+_SETTINGS = get_settings()
+DEFAULT_DFLASH2_REPO = _SETTINGS.dflash2_repo
+LOCAL_DFLASH2_DIR = _SETTINGS.local_dflash2_dir
 
 
 @dataclass
@@ -606,30 +609,32 @@ def trim_draft_cache(cache: list[Any], num_tokens: int) -> None:
             c.trim(n)
 
 
-def resolve_dflash2_dir(draft_id: str | Path = DEFAULT_DFLASH2_REPO) -> Path:
-    path = Path(draft_id)
+def resolve_dflash2_dir(draft_id: Optional[str | Path] = None) -> Path:
+    settings = get_settings()
+    target_repo = settings.dflash2_repo or DEFAULT_DFLASH2_REPO
+    resolved_id = target_repo if draft_id is None else draft_id
+    path = Path(resolved_id)
     if path.exists():
         return path
+    local_dflash2_dir = settings.local_dflash2_dir
     if (
-        str(draft_id) == DEFAULT_DFLASH2_REPO
-        and (LOCAL_DFLASH2_DIR / "model.safetensors").exists()
-        and (LOCAL_DFLASH2_DIR / "config.json").exists()
+        str(resolved_id) == target_repo
+        and (local_dflash2_dir / "model.safetensors").exists()
+        and (local_dflash2_dir / "config.json").exists()
     ):
-        return LOCAL_DFLASH2_DIR
-    if str(draft_id) == DEFAULT_DFLASH2_REPO:
-        import os
-
-        os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
-        LOCAL_DFLASH2_DIR.mkdir(parents=True, exist_ok=True)
+        return local_dflash2_dir
+    if str(resolved_id) == target_repo:
+        os.environ.setdefault("HF_HUB_DISABLE_XET", settings.hf_hub_disable_xet)
+        local_dflash2_dir.mkdir(parents=True, exist_ok=True)
         local_dir = snapshot_download(
-            str(draft_id),
-            local_dir=str(LOCAL_DFLASH2_DIR),
+            str(resolved_id),
+            local_dir=str(local_dflash2_dir),
             allow_patterns=["config.json", "model.safetensors", "*.json"],
         )
         return Path(local_dir)
     return Path(
         snapshot_download(
-            str(draft_id),
+            str(resolved_id),
             allow_patterns=["config.json", "model.safetensors", "*.json"],
         )
     )

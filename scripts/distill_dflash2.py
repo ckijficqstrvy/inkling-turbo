@@ -29,6 +29,7 @@ from inkling_turbo.dflash2 import (  # noqa: E402
     load_dflash2_draft,
     resolve_dflash2_dir,
 )
+from inkling_turbo.env import get_settings  # noqa: E402
 from inkling_turbo.generate import generate, render_chat_prompt  # noqa: E402
 from inkling_turbo.loader import (  # noqa: E402
     DEFAULT_MODEL_REPO,
@@ -39,8 +40,9 @@ from inkling_turbo.loader import (  # noqa: E402
 from inkling_turbo.speculative import speculative_generate  # noqa: E402
 
 
-CACHE_DIR = REPO_ROOT / "data/dflash2_distill_cache"
-DEFAULT_OUT_DIR = REPO_ROOT / "models/inkling2-dflash2-zhtw"
+_SETTINGS = get_settings()
+CACHE_DIR = REPO_ROOT / _SETTINGS.distill_cache_dir
+DEFAULT_OUT_DIR = REPO_ROOT / _SETTINGS.distill_out_dir
 
 # Strictly disjoint prompt bank (NO overlap with benchmarks/speed_bench.py or benchmarks/accuracy_eval.py).
 ZHTW_PROMPTS: list[str] = [
@@ -638,13 +640,14 @@ def main() -> None:
     parser.add_argument("--all", action="store_true", help="Run both collect and train")
     parser.add_argument("--steps", type=int, default=300)
     parser.add_argument("--lr", type=float, default=8e-5)
+    parser.add_argument("--cache-dir", type=Path, default=CACHE_DIR)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
     args = parser.parse_args()
 
     if args.all or args.collect:
-        collect_trajectories()
+        collect_trajectories(cache_dir=args.cache_dir)
     if args.all or args.train:
-        train_dflash2(out_dir=args.out_dir, steps=args.steps, lr=args.lr)
+        train_dflash2(cache_dir=args.cache_dir, out_dir=args.out_dir, steps=args.steps, lr=args.lr)
     if not (args.all or args.collect or args.train):
         parser.print_help()
 

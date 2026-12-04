@@ -11,6 +11,7 @@ from typing import Any, Optional
 
 from inkling_turbo.config import RuntimeConfig
 from inkling_turbo.dflash2 import DEFAULT_DFLASH2_REPO, load_dflash2_draft
+from inkling_turbo.env import get_settings
 from inkling_turbo.generate import generate
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, load_bundle
 from inkling_turbo.speculative import speculative_generate
@@ -86,7 +87,7 @@ def _build_4k_needle_prompt(tokenizer) -> str:
 
 def run_accuracy_eval(
     model_id: str = DEFAULT_MODEL_REPO,
-    out_path: Optional[Path] = Path("benchmarks/results/phase0_accuracy.json"),
+    out_path: Optional[Path] = get_settings().results_dir / "phase0_accuracy.json",
     runtime: Optional[RuntimeConfig] = None,
     draft_mode: str = "off",
     draft_model_id: str = DEFAULT_DFLASH2_REPO,

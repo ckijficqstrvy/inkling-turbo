@@ -10,6 +10,7 @@ from typing import Optional
 import mlx.core as mx
 
 from inkling_turbo.config import RuntimeConfig
+from inkling_turbo.env import get_settings
 from inkling_turbo.generate import prefill_prompt, render_chat_prompt, sample_next_token
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, load_bundle
 
@@ -17,10 +18,10 @@ from inkling_turbo.loader import DEFAULT_MODEL_REPO, load_bundle
 def profile_decode(
     model_id: str = DEFAULT_MODEL_REPO,
     steps: int = 10,
-    out_path: Path = Path("benchmarks/results/phase1_profile.json"),
+    out_path: Path = get_settings().results_dir / "phase1_profile.json",
     runtime: Optional[RuntimeConfig] = None,
 ) -> dict:
-    runtime = runtime or RuntimeConfig()
+    runtime = runtime or get_settings().to_runtime_config()
     bundle = load_bundle(model_id, runtime=runtime)
     prompt = render_chat_prompt(
         bundle.chat_template,
@@ -29,7 +30,7 @@ def profile_decode(
     )
     ids = bundle.tokenizer.encode(prompt).ids
     cache = bundle.model.make_cache()
-    logits = prefill_prompt(bundle, ids, cache, chunk_size=512)
+    logits = prefill_prompt(bundle, ids, cache, chunk_size=runtime.chunk_size)
     tok = sample_next_token(logits, temperature=0.0)
     mx.eval(tok)
 
@@ -68,7 +69,7 @@ if __name__ == "__main__":
     p.add_argument("--no-fuse", action="store_true")
     p.add_argument("--dense-bits", type=int, default=None)
     p.add_argument("--head-bits", type=int, default=None)
-    p.add_argument("--out", type=Path, default=Path("benchmarks/results/phase1_profile.json"))
+    p.add_argument("--out", type=Path, default=get_settings().results_dir / "phase1_profile.json")
     args = p.parse_args()
     profile_decode(
         out_path=args.out,

@@ -10,6 +10,7 @@ import pytest
 
 from inkling_turbo.config import LoopConfig, RuntimeConfig, TextConfig
 from inkling_turbo.dflash2 import _grouped_dynamic_convolve, load_dflash2_draft
+from inkling_turbo.env import get_settings
 from inkling_turbo.generate import generate
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, LOCAL_MODEL_DIR, load_bundle
 from inkling_turbo.model import Inkling2LoopForCausalLM, _apply_top_p_elision
@@ -20,7 +21,7 @@ from inkling_turbo.speculative import (
     speculative_generate,
 )
 
-DISTILLED_DIR = Path("models/inkling2-dflash2-zhtw")
+DISTILLED_DIR = get_settings().distill_out_dir
 
 
 def test_compact_rejection_sample_topp_parity() -> None:

@@ -249,10 +249,22 @@ uv venv --python 3.12
 uv pip install -e .
 ```
 
-### 2. 硬體檢查與 CLI 執行
+### 2. 環境設定檔（`.env`）
+
+所有模型路徑、HuggingFace Repo、快取與結果目錄，以及推論預設參數皆集中由 [`src/inkling_turbo/env.py`](src/inkling_turbo/env.py) 與範本 [`.env.example`](.env.example) 管理：
 
 ```bash
-# 查看 M5 Metal 裝置資訊
+cp .env.example .env
+# 依需求修改 .env（例如自訂 INKLING_MODELS_DIR 或取消註解 Phase 4 最佳預設）
+```
+
+- **參數優先序**：`CLI 參數` > `Shell 環境變數 (INKLING_*)` > `.env` 設定檔 > 內建預設值
+- 若有多組環境配置，亦可透過頂層旗標指定設定檔：`.venv/bin/inkling-turbo --env-file /path/to/custom.env bench`
+
+### 3. 硬體檢查與 CLI 執行
+
+```bash
+# 查看 M5 Metal 裝置資訊與當前解析後的環境設定
 .venv/bin/inkling-turbo info
 
 # 單次對話生成（推薦 Phase 4 最佳實測配置）
@@ -282,9 +294,11 @@ uv pip install -e .
 
 ```text
 inkling-turbo/
+├── .env.example                # 環境變數、目錄路徑與推論預設範本
 ├── src/inkling_turbo/
-│   ├── cli.py                  # CLI 入口 (info / chat / bench / eval)
+│   ├── cli.py                  # CLI 入口 (--env-file / info / chat / bench / eval)
 │   ├── config.py               # Inkling-2-Mini (inkling2_loop) 與 RuntimeConfig 規格
+│   ├── env.py                  # 集中式 .env 解析與預設參數載入模組
 │   ├── loader.py               # 純文字選擇性載入與執行期 d4h4 混合量化
 │   ├── model.py                # 48-visit Looped Transformer、MoE 排序與融合調度
 │   ├── cache.py                # SinkRingKVCache / SinkKVCache / ConvStateCache O(1) 回滾
@@ -307,7 +321,9 @@ inkling-turbo/
 │   └── results/                # Phase 0 → Phase 4B 實測數據 JSON 與 Markdown 報告
 ├── scripts/
 │   └── distill_dflash2.py      # DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
-└── tests/                      # 完整單元、數值對齊、回滾與 Metal kernel 測試
+└── tests/
+    ├── test_env_config.py      # .env 解析、優先序與 CLI 預設覆寫測試
+    └── ...                     # 數值對齊、O(1) 回滾與 Metal kernel 回歸測試
 ```
 
 ### 執行完整測試套件

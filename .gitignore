@@ -14,3 +14,6 @@ data/
 .pytest_cache/
 benchmarks/results/*.tmp
 .DS_Store
+.env
+.env.local
+.env.*.local

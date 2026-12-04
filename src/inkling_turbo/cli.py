@@ -6,14 +6,16 @@ import argparse
 import json
 import sys
 from pathlib import Path
+from typing import Optional
 
 import mlx.core as mx
 
 from .config import RuntimeConfig
-from .dflash2 import DEFAULT_DFLASH2_REPO, load_dflash2_draft
+from .dflash2 import load_dflash2_draft
 from .dflash2_inspect import inspect_safetensors_header
+from .env import Settings, get_settings, reload_settings
 from .generate import generate, stream_generate
-from .loader import DEFAULT_MODEL_REPO, load_bundle
+from .loader import load_bundle
 from .speculative import stream_speculative_generate
 
 
@@ -23,59 +25,177 @@ def _ensure_repo_root_on_path() -> None:
         sys.path.insert(0, root)
 
 
-def _add_runtime_args(p: argparse.ArgumentParser) -> None:
-    p.add_argument("--no-fuse", action="store_true", help="Disable Phase 1 fused Metal kernels")
-    p.add_argument("--dense-bits", type=int, default=None, help="Re-quantize attention projections (e.g. 4 or 6)")
-    p.add_argument("--head-bits", type=int, default=None, help="Re-quantize lm_head (e.g. 4 or 6)")
-    p.add_argument("--draft", choices=["off", "dflash2"], default="off", help="Speculative draft mode")
-    p.add_argument("--draft-model", default=DEFAULT_DFLASH2_REPO, help="DFlash 2 draft repo or local path")
-    p.add_argument("--draft-bits", type=int, default=4, help="Quantize DFlash 2 trunk linears (0 for BF16)")
-    p.add_argument("--draft-head-bits", type=int, default=0, help="Independent bit-width for draft lm_head (0 = share target head, e.g. 3)")
-    p.add_argument("--block-size", type=int, default=8, help="DFlash 2 block size K (default 8)")
-    p.add_argument("--adaptive-draft", action="store_true", help="Auto-fallback to 1-tok decode when EWMA tau drops")
-    p.add_argument("--min-tau-threshold", type=float, default=2.3, help="Adaptive draft fallback EWMA threshold")
-    p.add_argument("--moe-top-k", type=int, default=8, help="MoE experts per token (default 8)")
-    p.add_argument("--moe-core-k", type=int, default=None, help="Optional MoE top-k for core Pass 1/2")
-    p.add_argument("--moe-pass3-k", type=int, default=None, help="Optional MoE top-k for core Pass 3")
-    p.add_argument("--moe-top-p", type=float, default=None, help="Optional zero-sync core MoE top-p DRAM elision threshold")
-    p.add_argument("--moe-min-k", type=int, default=2, help="Minimum active experts when --moe-top-p is set")
-    p.add_argument("--varloop", choices=["off", "moe_skip", "pass_exit"], default="off", help="Adaptive VarLoop Pass 3 mode")
-    p.add_argument("--varloop-thresh", type=float, default=0.72, help="VarLoop Pass1-Pass2 cosine threshold")
-    p.add_argument("--varloop-pass3-k", type=int, default=0, help="Pass 3 MoE top-k when moe_skip triggers")
-    p.add_argument("--varloop-max-passes", type=int, default=3, help="Max loop passes when varloop=pass_exit")
+def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
+    p.add_argument(
+        "--chunk-size",
+        type=int,
+        default=settings.chunk_size,
+        help="Prefill chunk size (env: INKLING_CHUNK_SIZE)",
+    )
+    p.add_argument(
+        "--fuse",
+        action=argparse.BooleanOptionalAction,
+        default=settings.use_fused_kernels,
+        help="Enable/disable Phase 1 fused Metal kernels (env: INKLING_USE_FUSED_KERNELS)",
+    )
+    p.add_argument(
+        "--dense-bits",
+        type=int,
+        default=settings.dense_bits,
+        help="Re-quantize attention projections (e.g. 4 or 6; env: INKLING_DENSE_BITS)",
+    )
+    p.add_argument(
+        "--head-bits",
+        type=int,
+        default=settings.head_bits,
+        help="Re-quantize lm_head (e.g. 4 or 6; env: INKLING_HEAD_BITS)",
+    )
+    p.add_argument(
+        "--draft",
+        choices=["off", "dflash2"],
+        default=settings.draft_mode,
+        help="Speculative draft mode (env: INKLING_DRAFT_MODE)",
+    )
+    p.add_argument(
+        "--draft-model",
+        default=settings.dflash2_repo,
+        help="DFlash 2 draft repo or local path (env: INKLING_DFLASH2_REPO)",
+    )
+    p.add_argument(
+        "--draft-bits",
+        type=int,
+        default=settings.draft_bits,
+        help="Quantize DFlash 2 trunk linears, 0 for BF16 (env: INKLING_DRAFT_BITS)",
+    )
+    p.add_argument(
+        "--draft-head-bits",
+        type=int,
+        default=settings.draft_head_bits,
+        help="Independent bit-width for draft lm_head, 0 = share target head (env: INKLING_DRAFT_HEAD_BITS)",
+    )
+    p.add_argument(
+        "--block-size",
+        type=int,
+        default=settings.block_size,
+        help="DFlash 2 block size K (env: INKLING_BLOCK_SIZE)",
+    )
+    p.add_argument(
+        "--adaptive-draft",
+        action=argparse.BooleanOptionalAction,
+        default=settings.adaptive_draft,
+        help="Auto-fallback to 1-tok decode when EWMA tau drops (env: INKLING_ADAPTIVE_DRAFT)",
+    )
+    p.add_argument(
+        "--min-tau-threshold",
+        type=float,
+        default=settings.min_tau_threshold,
+        help="Adaptive draft fallback EWMA threshold (env: INKLING_MIN_TAU_THRESHOLD)",
+    )
+    p.add_argument(
+        "--moe-top-k",
+        type=int,
+        default=settings.moe_top_k,
+        help="MoE experts per token (env: INKLING_MOE_TOP_K)",
+    )
+    p.add_argument(
+        "--moe-core-k",
+        type=int,
+        default=settings.moe_core_top_k,
+        help="Optional MoE top-k for core Pass 1/2 (env: INKLING_MOE_CORE_K)",
+    )
+    p.add_argument(
+        "--moe-pass3-k",
+        type=int,
+        default=settings.moe_pass3_top_k,
+        help="Optional MoE top-k for core Pass 3 (env: INKLING_MOE_PASS3_K)",
+    )
+    p.add_argument(
+        "--moe-top-p",
+        type=float,
+        default=settings.moe_top_p,
+        help="Optional zero-sync core MoE top-p DRAM elision threshold (env: INKLING_MOE_TOP_P)",
+    )
+    p.add_argument(
+        "--moe-min-k",
+        type=int,
+        default=settings.moe_min_k,
+        help="Minimum active experts when --moe-top-p is set (env: INKLING_MOE_MIN_K)",
+    )
+    p.add_argument(
+        "--varloop",
+        choices=["off", "moe_skip", "pass_exit"],
+        default=settings.varloop_mode,
+        help="Adaptive VarLoop Pass 3 mode (env: INKLING_VARLOOP_MODE)",
+    )
+    p.add_argument(
+        "--varloop-thresh",
+        type=float,
+        default=settings.varloop_cos_thresh,
+        help="VarLoop Pass1-Pass2 cosine threshold (env: INKLING_VARLOOP_THRESH)",
+    )
+    p.add_argument(
+        "--varloop-pass3-k",
+        type=int,
+        default=settings.varloop_pass3_k,
+        help="Pass 3 MoE top-k when moe_skip triggers (env: INKLING_VARLOOP_PASS3_K)",
+    )
+    p.add_argument(
+        "--varloop-max-passes",
+        type=int,
+        default=settings.varloop_max_passes,
+        help="Max loop passes when varloop=pass_exit (env: INKLING_VARLOOP_MAX_PASSES)",
+    )
 
 
-def main() -> None:
+def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser:
+    cfg = settings or get_settings()
     parser = argparse.ArgumentParser(prog="inkling-turbo")
+    parser.add_argument(
+        "--env-file",
+        type=Path,
+        default=None,
+        help="Path to .env file overriding default paths and runtime flags",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_info = sub.add_parser("info", help="Print M5 Metal info and dflash2 inspection")
+    p_info = sub.add_parser("info", help="Print M5 Metal info, resolved env settings, and dflash2 inspection")
     p_info.add_argument("--dflash2", type=Path, default=None)
 
     p_chat = sub.add_parser("chat", help="Run single prompt generation")
-    p_chat.add_argument("--model", default=DEFAULT_MODEL_REPO)
+    p_chat.add_argument("--model", default=cfg.model_repo)
     p_chat.add_argument("--prompt", required=True)
     p_chat.add_argument("--max-tokens", type=int, default=256)
     p_chat.add_argument("--temp", type=float, default=0.0)
     p_chat.add_argument("--effort", default="none")
-    _add_runtime_args(p_chat)
+    _add_runtime_args(p_chat, cfg)
 
     p_bench = sub.add_parser("bench", help="Run 5-scenario speed benchmark")
-    p_bench.add_argument("--model", default=DEFAULT_MODEL_REPO)
-    p_bench.add_argument("--out", type=Path, default=Path("benchmarks/results/phase1_baseline"))
-    _add_runtime_args(p_bench)
+    p_bench.add_argument("--model", default=cfg.model_repo)
+    p_bench.add_argument("--out", type=Path, default=cfg.results_dir / "phase1_baseline")
+    _add_runtime_args(p_bench, cfg)
 
     p_eval = sub.add_parser("eval", help="Run 10-item accuracy regression suite")
-    p_eval.add_argument("--model", default=DEFAULT_MODEL_REPO)
-    p_eval.add_argument("--out", type=Path, default=Path("benchmarks/results/phase1_accuracy.json"))
-    _add_runtime_args(p_eval)
+    p_eval.add_argument("--model", default=cfg.model_repo)
+    p_eval.add_argument("--out", type=Path, default=cfg.results_dir / "phase1_accuracy.json")
+    _add_runtime_args(p_eval, cfg)
 
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    pre = argparse.ArgumentParser(add_help=False)
+    pre.add_argument("--env-file", type=Path, default=None)
+    pre_args, _ = pre.parse_known_args(argv)
+    settings = reload_settings(pre_args.env_file) if pre_args.env_file else get_settings()
+
+    parser = build_parser(settings)
+    args = parser.parse_args(argv)
 
     if args.cmd == "info":
         print("MLX version:", mx.__version__)
         print("Metal available:", mx.metal.is_available())
         print("Device info:", json.dumps(mx.device_info(), indent=2))
+        print("Resolved settings:", json.dumps(settings.summary_dict(), indent=2, ensure_ascii=False))
         kw = {"path": args.dflash2} if args.dflash2 else {}
         try:
             df = inspect_safetensors_header(**kw)
@@ -88,29 +208,30 @@ def main() -> None:
         return
 
     runtime = RuntimeConfig(
-        use_fused_kernels=not getattr(args, "no_fuse", False),
-        dense_bits=getattr(args, "dense_bits", None),
-        head_bits=getattr(args, "head_bits", None),
-        moe_top_k=getattr(args, "moe_top_k", 8),
-        moe_core_top_k=getattr(args, "moe_core_k", None),
-        moe_pass3_top_k=getattr(args, "moe_pass3_k", None),
-        moe_top_p=getattr(args, "moe_top_p", None),
-        moe_min_k=getattr(args, "moe_min_k", 2),
-        varloop_mode=getattr(args, "varloop", "off"),
-        varloop_cos_thresh=getattr(args, "varloop_thresh", 0.72),
-        varloop_pass3_k=getattr(args, "varloop_pass3_k", 0),
-        varloop_max_passes=getattr(args, "varloop_max_passes", 3),
+        chunk_size=getattr(args, "chunk_size", settings.chunk_size),
+        use_fused_kernels=getattr(args, "fuse", settings.use_fused_kernels),
+        dense_bits=getattr(args, "dense_bits", settings.dense_bits),
+        head_bits=getattr(args, "head_bits", settings.head_bits),
+        moe_top_k=getattr(args, "moe_top_k", settings.moe_top_k),
+        moe_core_top_k=getattr(args, "moe_core_k", settings.moe_core_top_k),
+        moe_pass3_top_k=getattr(args, "moe_pass3_k", settings.moe_pass3_top_k),
+        moe_top_p=getattr(args, "moe_top_p", settings.moe_top_p),
+        moe_min_k=getattr(args, "moe_min_k", settings.moe_min_k),
+        varloop_mode=getattr(args, "varloop", settings.varloop_mode),
+        varloop_cos_thresh=getattr(args, "varloop_thresh", settings.varloop_cos_thresh),
+        varloop_pass3_k=getattr(args, "varloop_pass3_k", settings.varloop_pass3_k),
+        varloop_max_passes=getattr(args, "varloop_max_passes", settings.varloop_max_passes),
     )
 
-    draft_mode = getattr(args, "draft", "off")
-    draft_bits_raw = getattr(args, "draft_bits", 4)
+    draft_mode = getattr(args, "draft", settings.draft_mode)
+    draft_bits_raw = getattr(args, "draft_bits", settings.draft_bits)
     draft_bits = None if draft_bits_raw == 0 else draft_bits_raw
-    draft_head_bits_raw = getattr(args, "draft_head_bits", 0)
+    draft_head_bits_raw = getattr(args, "draft_head_bits", settings.draft_head_bits)
     draft_head_bits = None if draft_head_bits_raw == 0 else draft_head_bits_raw
-    block_size = getattr(args, "block_size", 8)
-    draft_model_id = getattr(args, "draft_model", DEFAULT_DFLASH2_REPO)
-    adaptive_draft = getattr(args, "adaptive_draft", False)
-    min_tau_threshold = getattr(args, "min_tau_threshold", 2.3)
+    block_size = getattr(args, "block_size", settings.block_size)
+    draft_model_id = getattr(args, "draft_model", settings.dflash2_repo)
+    adaptive_draft = getattr(args, "adaptive_draft", settings.adaptive_draft)
+    min_tau_threshold = getattr(args, "min_tau_threshold", settings.min_tau_threshold)
 
     if args.cmd == "chat":
         bundle = load_bundle(args.model, runtime=runtime)

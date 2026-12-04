@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,13 +16,14 @@ from mlx_lm.models.switch_layers import SwitchLinear
 from tokenizers import Tokenizer
 
 from .config import Inkling2Config, RuntimeConfig
+from .env import get_settings
 from .kernels import kernels_available
 from .model import Inkling2LoopForCausalLM
 
 
-DEFAULT_MODEL_REPO = "VisualInference/Inkling-2-Mini-MLX-3bit"
-LOCAL_MODEL_DIR = Path("models/VisualInference--Inkling-2-Mini-MLX-3bit")
-CHAT_TEMPLATE_FALLBACK_ENV = "INKLING_CHAT_TEMPLATE_PATH"
+_SETTINGS = get_settings()
+DEFAULT_MODEL_REPO = _SETTINGS.model_repo
+LOCAL_MODEL_DIR = _SETTINGS.local_model_dir
 
 
 @dataclass
@@ -41,11 +41,14 @@ def resolve_model_dir(model_id_or_path: str | Path) -> Path:
     path = Path(model_id_or_path)
     if path.exists():
         return path
-    if (
-        str(model_id_or_path) == DEFAULT_MODEL_REPO
-        and (LOCAL_MODEL_DIR / "model-00003-of-00003.safetensors").exists()
-    ):
-        return LOCAL_MODEL_DIR
+    settings = get_settings()
+    target_repo = settings.model_repo or DEFAULT_MODEL_REPO
+    for candidate_dir in (settings.local_model_dir, LOCAL_MODEL_DIR):
+        if (
+            str(model_id_or_path) == target_repo
+            and (candidate_dir / "model-00003-of-00003.safetensors").exists()
+        ):
+            return candidate_dir
     local_dir = snapshot_download(
         str(model_id_or_path),
         ignore_patterns=["mtp.safetensors", "*.bin", "*.pt"],
@@ -210,9 +213,9 @@ def load_bundle(
             else {}
         )
         chat_template = tok_cfg.get("chat_template", "")
-        fallback_env = os.environ.get(CHAT_TEMPLATE_FALLBACK_ENV)
-        if not chat_template and fallback_env and Path(fallback_env).exists():
-            chat_template = Path(fallback_env).read_text(encoding="utf-8")
+        fallback_path = get_settings().chat_template_path
+        if not chat_template and fallback_path is not None and fallback_path.exists():
+            chat_template = fallback_path.read_text(encoding="utf-8")
 
     load_time_s = time.perf_counter() - t0
     weights_gb = sum(v.nbytes for _, v in tree_flatten(model.parameters())) / (1024**3)

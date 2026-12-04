@@ -17,6 +17,7 @@ from benchmarks.accuracy_eval import run_accuracy_eval  # noqa: E402
 from benchmarks.speed_bench import run_speed_benchmark  # noqa: E402
 from inkling_turbo.config import RuntimeConfig  # noqa: E402
 from inkling_turbo.dflash2 import DEFAULT_DFLASH2_REPO, load_dflash2_draft  # noqa: E402
+from inkling_turbo.env import get_settings  # noqa: E402
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, load_bundle  # noqa: E402
 
 
@@ -153,7 +154,7 @@ def main() -> None:
         )
         mx.clear_cache()
 
-    out_path = REPO_ROOT / "benchmarks/results/phase3b_calibration.json"
+    out_path = REPO_ROOT / get_settings().results_dir / "phase3b_calibration.json"
     out_path.parent.mkdir(parents=True, exist_ok=True)
     passing = [r for r in rows if r["accuracy_passed"] == r["accuracy_total"]]
     best = max(passing, key=lambda r: r["mean_short_tps"]) if passing else None
