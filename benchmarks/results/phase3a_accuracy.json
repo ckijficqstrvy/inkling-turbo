@@ -1,0 +1,81 @@
+{
+  "model_id": "VisualInference/Inkling-2-Mini-MLX-3bit",
+  "score": "10/10",
+  "passed": 10,
+  "total": 10,
+  "runtime": {
+    "dense_bits": 4,
+    "head_bits": 4,
+    "moe_top_k": 5,
+    "moe_core_top_k": 3,
+    "varloop_mode": "off",
+    "varloop_cos_thresh": 0.72,
+    "varloop_pass3_k": 0,
+    "varloop_max_passes": 3,
+    "draft_mode": "dflash2",
+    "block_size": 8,
+    "adaptive_draft": true
+  },
+  "items": [
+    {
+      "id": 1,
+      "category": "math_word",
+      "passed": true,
+      "detail": "-10y = 170 - 420\n-10y = -250\ny = 25\n\nx = 140 - 4(25) = 140 - 100 = 40\n\n驗證：3(40) + 2(25) = 120 + 50 = 170 ✓\n\n一本筆記本是 40 元。"
+    },
+    {
+      "id": 2,
+      "category": "math_prob",
+      "passed": true,
+      "detail": "trap: 'Two marbles are drawn without replacement' could be unordered but probability same. Answer 5/14. Need final only."
+    },
+    {
+      "id": 3,
+      "category": "math_algebra",
+      "passed": true,
+      "detail": "5 = 19\n17x = 34\nx = 2\n\ny = 5(2) - 5 = 5\n\nCheck: 2(2) + 3(5) = 4 + 15 = 19 ✓\nCheck: 5(2) - 5 = 10 - 5 = 5 ✓\n\nx = 2, y = 5"
+    },
+    {
+      "id": 4,
+      "category": "python_lru",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 5,
+      "category": "python_intervals",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 6,
+      "category": "python_bsearch",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 7,
+      "category": "python_dp",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 8,
+      "category": "zh_json",
+      "passed": true,
+      "detail": "{\"name\": \"陳柏宇\", \"city\": \"新竹\", \"count\": 3, \"price_twd\": 24500}"
+    },
+    {
+      "id": 9,
+      "category": "zh_4k_needle",
+      "passed": true,
+      "detail": "TPE-9042-INKLING"
+    },
+    {
+      "id": 10,
+      "category": "zh_strict_bullets",
+      "passed": true,
+      "detail": "bullets=3 simp_hits=[] | text=1. 在自回歸生成時，KV Cache 會把先前 token 的 Key/Value 向量保留下來，避免每一步都重新計算整個前綴，從而大幅降低重複運算。\n2. 由於注意力機制中對先前 token 的 K/V 不再重新計算，模型在生成第 t "
+    }
+  ]
+}

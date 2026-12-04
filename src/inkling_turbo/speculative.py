@@ -1,0 +1,626 @@
+"""DFlash 2 speculative decoding engine with O(1) rollback for Inkling-2-Mini."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any, Iterator, Optional
+
+import mlx.core as mx
+
+from .cache import Inkling2Cache
+from .dflash2 import DFlash2DraftModel, trim_draft_cache
+from .generate import (
+    END_MESSAGE_ID,
+    STOP_TOKEN_IDS,
+    GenerationResult,
+    _get_rss_gib,
+    render_chat_prompt,
+    sample_next_token,
+)
+from .loader import LoadedBundle
+
+
+@dataclass
+class SpeculativeStats:
+    block_size: int
+    draft_steps: int = 0
+    total_proposed: int = 0
+    total_accepted: int = 0
+    total_emitted_in_loop: int = 0
+    fallback_1tok_tokens: int = 0
+    dflash_steps: int = 0
+    prompt_lookup_steps: int = 0
+    prompt_lookup_accepted: int = 0
+
+    @property
+    def mean_accept_len(self) -> float:
+        return (
+            self.total_emitted_in_loop / self.draft_steps
+            if self.draft_steps > 0
+            else 0.0
+        )
+
+    @property
+    def accept_rate(self) -> float:
+        return (
+            self.total_accepted / self.total_proposed
+            if self.total_proposed > 0
+            else 0.0
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "block_size": self.block_size,
+            "draft_steps": self.draft_steps,
+            "total_proposed": self.total_proposed,
+            "total_accepted": self.total_accepted,
+            "mean_accept_len": round(self.mean_accept_len, 3),
+            "accept_rate": round(self.accept_rate, 4),
+            "fallback_1tok_tokens": self.fallback_1tok_tokens,
+            "dflash_steps": self.dflash_steps,
+            "prompt_lookup_steps": self.prompt_lookup_steps,
+            "prompt_lookup_accepted": self.prompt_lookup_accepted,
+        }
+
+
+def _sampling_probs(
+    logits: mx.array, temperature: float, top_p: float = 0.95
+) -> mx.array:
+    scores = logits.astype(mx.float32) / temperature
+    probs = mx.softmax(scores, axis=-1)
+    if 0.0 < top_p < 1.0:
+        vocab = probs.shape[-1]
+        if vocab > 512:
+            k_p = 256
+            top_idx = mx.argpartition(-probs, k_p - 1, axis=-1)[..., :k_p]
+            top_vals = mx.take_along_axis(probs, top_idx, axis=-1)
+            if bool(mx.all(mx.sum(top_vals, axis=-1) >= top_p).item()):
+                order = mx.argsort(-top_vals, axis=-1)
+                sorted_vals = mx.take_along_axis(top_vals, order, axis=-1)
+                keep = mx.cumsum(sorted_vals, axis=-1) - sorted_vals < top_p
+                sorted_vals = mx.where(keep, sorted_vals, 0)
+                sorted_vals = sorted_vals / mx.maximum(
+                    mx.sum(sorted_vals, axis=-1, keepdims=True), 1e-30
+                )
+                kept_idx = mx.take_along_axis(top_idx, order, axis=-1)
+                return mx.put_along_axis(
+                    mx.zeros_like(probs), kept_idx, sorted_vals, axis=-1
+                )
+        order = mx.argsort(-probs, axis=-1)
+        sorted_probs = mx.take_along_axis(probs, order, axis=-1)
+        keep = mx.cumsum(sorted_probs, axis=-1) - sorted_probs < top_p
+        sorted_probs = mx.where(keep, sorted_probs, 0)
+        probs = mx.put_along_axis(mx.zeros_like(probs), order, sorted_probs, axis=-1)
+        probs = probs / mx.maximum(mx.sum(probs, axis=-1, keepdims=True), 1e-30)
+    return probs
+
+
+def _compact_topp_probs(
+    logits: mx.array, temperature: float, top_p: float, k_p: int = 256
+) -> Optional[tuple[mx.array, mx.array]]:
+    """Return (kept_idx, norm_probs) of shape (..., k_p) when top_k covers top_p mass."""
+    if not (0.0 < top_p < 1.0) or logits.shape[-1] <= 512:
+        return None
+    scores = logits.astype(mx.float32) / temperature
+    lse = mx.logsumexp(scores, axis=-1, keepdims=True)
+    top_idx = mx.argpartition(-scores, k_p - 1, axis=-1)[..., :k_p]
+    top_vals = mx.exp(mx.take_along_axis(scores, top_idx, axis=-1) - lse)
+    if not bool(mx.all(mx.sum(top_vals, axis=-1) >= top_p).item()):
+        return None
+    order = mx.argsort(-top_vals, axis=-1)
+    sorted_vals = mx.take_along_axis(top_vals, order, axis=-1)
+    keep = (mx.cumsum(sorted_vals, axis=-1) - sorted_vals) < top_p
+    sorted_vals = mx.where(keep, sorted_vals, 0.0)
+    norm_vals = sorted_vals / mx.maximum(
+        mx.sum(sorted_vals, axis=-1, keepdims=True), 1e-30
+    )
+    kept_idx = mx.take_along_axis(top_idx, order, axis=-1)
+    return kept_idx, norm_vals
+
+
+def _compact_rejection_sample(
+    v_logits: mx.array,
+    draft_tokens: mx.array,
+    draft_probs: mx.array,
+    draft_indices: mx.array,
+    temperature: float,
+    top_p: float,
+    extra_eval: Optional[mx.array] = None,
+) -> tuple[int, int, list[int]]:
+    """Top-k exact rejection sampler avoiding full-vocab probability scatter."""
+    compact = _compact_topp_probs(v_logits, temperature, top_p)
+    if compact is None:
+        target_probs = _sampling_probs(v_logits, temperature, top_p)
+        to_eval = [target_probs, draft_tokens, draft_probs, draft_indices]
+        if extra_eval is not None:
+            to_eval.append(extra_eval)
+        mx.eval(*to_eval)
+        d_list = draft_tokens[0].tolist()
+        acc, bon = _rejection_sample(
+            draft_tokens, target_probs, draft_probs, draft_indices
+        )
+        return acc, bon, d_list
+
+    kept_idx, norm_vals = compact
+    gamma = draft_tokens.shape[1]
+    p = mx.sum(
+        norm_vals[:, :gamma] * (kept_idx[:, :gamma] == draft_tokens[..., None]),
+        axis=-1,
+    )
+    q = mx.sum(draft_probs * (draft_indices == draft_tokens[..., None]), axis=-1)
+    acc_arr = mx.sum(
+        mx.cumprod((mx.random.uniform(shape=q.shape) * q < p).astype(mx.int32), axis=-1),
+        axis=-1,
+    )[0]
+    to_eval = [acc_arr, kept_idx, norm_vals, draft_tokens, draft_probs, draft_indices]
+    if extra_eval is not None:
+        to_eval.append(extra_eval)
+    mx.eval(*to_eval)
+
+    accepted = int(acc_arr.item())
+    d_list = draft_tokens[0].tolist()
+    if accepted == gamma:
+        last_probs = norm_vals[0, gamma : gamma + 1]
+        j = int(mx.random.categorical(mx.log(mx.maximum(last_probs, 1e-30)))[0].item())
+        return accepted, int(kept_idx[0, gamma, j].item()), d_list
+
+    t_idx = kept_idx[0, accepted]
+    t_val = norm_vals[0, accepted]
+    d_idx = draft_indices[0, accepted]
+    d_val = draft_probs[0, accepted]
+    q_on_t = mx.sum(
+        mx.where(t_idx[:, None] == d_idx[None, :], d_val[None, :], 0.0), axis=-1
+    )
+    residual = mx.maximum(t_val - q_on_t, 0.0)
+    total = mx.sum(residual)
+    res_probs = mx.where(total > 0.0, residual / mx.maximum(total, 1e-30), t_val)
+    j = int(
+        mx.random.categorical(mx.log(mx.maximum(res_probs[None], 1e-30)))[0].item()
+    )
+    return accepted, int(t_idx[j].item()), d_list
+
+
+def _rejection_sample(
+    draft_tokens: mx.array,
+    target_probs: mx.array,
+    draft_probs: mx.array,
+    draft_indices: mx.array,
+) -> tuple[int, int]:
+    gamma = draft_tokens.shape[1]
+    p = mx.take_along_axis(
+        target_probs[:, :gamma], draft_tokens[..., None], axis=-1
+    )[..., 0]
+    q = mx.sum(draft_probs * (draft_indices == draft_tokens[..., None]), axis=-1)
+    accepted = int(
+        mx.sum(
+            mx.cumprod(
+                (mx.random.uniform(shape=q.shape) * q < p).astype(mx.int32), axis=-1
+            ),
+            axis=-1,
+        )[0].item()
+    )
+    if accepted == gamma:
+        return accepted, int(mx.random.categorical(mx.log(mx.maximum(target_probs[:, -1], 1e-30)))[0].item())
+
+    residual = target_probs[0, accepted]
+    indices = draft_indices[0, accepted]
+    values = mx.take(residual, indices) - draft_probs[0, accepted]
+    residual = mx.put_along_axis(
+        residual[None], indices[None], values[None], axis=-1
+    )[0]
+    residual = mx.maximum(residual, 0)
+    total = mx.sum(residual)
+    residual = mx.where(
+        total > 0,
+        residual / mx.maximum(total, 1e-30),
+        target_probs[0, accepted],
+    )
+    bonus = int(
+        mx.random.categorical(mx.log(mx.maximum(residual[None], 1e-30)))[0].item()
+    )
+    return accepted, bonus
+
+
+def prefill_with_capture(
+    bundle: LoadedBundle,
+    prompt_ids: list[int],
+    cache: Inkling2Cache,
+    target_layer_ids: tuple[int, ...],
+    hidden_limit: int = 2047,
+    chunk_size: int = 512,
+) -> tuple[mx.array, mx.array, int]:
+    """Chunked prefill capturing target features up to draft sliding window limit."""
+    total = len(prompt_ids)
+    hidden_chunks: list[mx.array] = []
+    last_logits: Optional[mx.array] = None
+    for start in range(0, total, chunk_size):
+        chunk = prompt_ids[start : start + chunk_size]
+        x = mx.array([chunk], dtype=mx.int32)
+        last_logits, caps = bundle.model(
+            x, cache=cache, last_only=True, capture_layer_ids=target_layer_ids
+        )
+        feat = mx.concatenate(caps, axis=-1)
+        if hidden_chunks:
+            feat = mx.concatenate([hidden_chunks[0], feat], axis=1)
+        hidden_chunks = [feat[:, -hidden_limit:]]
+        to_eval: list[mx.array] = [last_logits, hidden_chunks[0]]
+        for v in cache.visits:
+            if v.kv.keys is not None:
+                to_eval.append(v.kv.keys)
+            if v.kv.values is not None:
+                to_eval.append(v.kv.values)
+            for st in v.conv.states:
+                if st is not None:
+                    to_eval.append(st)
+        mx.eval(*to_eval)
+        if total > chunk_size:
+            mx.clear_cache()
+    assert last_logits is not None and hidden_chunks
+    hidden = hidden_chunks[0]
+    return last_logits, hidden, total - hidden.shape[1]
+
+
+def stream_speculative_generate(
+    bundle: LoadedBundle,
+    draft: DFlash2DraftModel,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    reasoning_effort: str | float = "none",
+    block_size: Optional[int] = None,
+    chunk_size: int = 512,
+    stop_on_end_message: bool = True,
+    adaptive_draft: bool = False,
+    min_tau_threshold: float = 2.3,
+    enable_prompt_lookup: bool = True,
+    draft_head_bits: Optional[int] = None,
+) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
+    """Yield (last_tok_id, text_piece, final_result_or_none) using DFlash 2 drafting."""
+    prompt_text = render_chat_prompt(
+        bundle.chat_template, messages, reasoning_effort=reasoning_effort
+    )
+    prompt_ids = bundle.tokenizer.encode(prompt_text).ids
+    prompt_len = len(prompt_ids)
+
+    draft.bind(bundle.model, draft_head_bits=draft_head_bits)
+    eff_block_size = int(block_size or draft.config.block_size)
+    mask_id = int(draft.config.mask_token_id)
+    target_layer_ids = tuple(draft.config.target_layer_ids)
+    hidden_limit = (
+        (draft.config.sliding_window - 1)
+        if draft.config.sliding_window is not None
+        else 2047
+    )
+
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    target_cache = bundle.model.make_cache()
+    draft_cache = draft.make_cache()
+
+    t_start = time.perf_counter()
+    logits, hidden, hidden_offset = prefill_with_capture(
+        bundle,
+        prompt_ids,
+        target_cache,
+        target_layer_ids,
+        hidden_limit=hidden_limit,
+        chunk_size=chunk_size,
+    )
+    for c in draft_cache:
+        c.offset = hidden_offset
+    first_tok_arr = sample_next_token(logits, temperature=temperature, top_p=top_p)
+    mx.eval(first_tok_arr, hidden)
+    t_first = time.perf_counter()
+
+    prefill_time = t_first - t_start
+    decode_start = t_first
+    first_tok = int(first_tok_arr.item())
+
+    generated_ids: list[int] = []
+    emitted_len = 0
+    stats = SpeculativeStats(block_size=eff_block_size)
+
+    def _decode_piece() -> str:
+        nonlocal emitted_len
+        decoded = bundle.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        if "\ufffd" in decoded[emitted_len:]:
+            return ""
+        piece = decoded[emitted_len:]
+        emitted_len = len(decoded)
+        return piece
+
+    if first_tok not in STOP_TOKEN_IDS and not (
+        stop_on_end_message and first_tok == END_MESSAGE_ID
+    ):
+        generated_ids.append(first_tok)
+        yield first_tok, _decode_piece(), None
+
+        ewma_tau = float(eff_block_size)
+        dflash_emitted_total = 0
+        fallback_to_1tok = False
+
+        use_plookup = enable_prompt_lookup and temperature <= 0.0
+        allow_2gram = prompt_len >= 1024
+        plookup_seq = list(prompt_ids) + [first_tok] if use_plookup else []
+        ngram4_idx: dict[tuple[int, int, int, int], int] = {}
+        ngram3_idx: dict[tuple[int, int, int], int] = {}
+        ngram2_idx: dict[tuple[int, int], int] = {}
+        idx4_end = 0
+        idx3_end = 0
+        idx2_end = 0
+
+        def _sync_ngram() -> None:
+            nonlocal idx4_end, idx3_end, idx2_end
+            n_seq = len(plookup_seq)
+            lim4 = n_seq - 4
+            while idx4_end < lim4:
+                ngram4_idx[
+                    (
+                        plookup_seq[idx4_end],
+                        plookup_seq[idx4_end + 1],
+                        plookup_seq[idx4_end + 2],
+                        plookup_seq[idx4_end + 3],
+                    )
+                ] = idx4_end
+                idx4_end += 1
+            lim3 = n_seq - 3
+            while idx3_end < lim3:
+                ngram3_idx[
+                    (
+                        plookup_seq[idx3_end],
+                        plookup_seq[idx3_end + 1],
+                        plookup_seq[idx3_end + 2],
+                    )
+                ] = idx3_end
+                idx3_end += 1
+            if allow_2gram:
+                lim2 = n_seq - 2
+                while idx2_end < lim2:
+                    ngram2_idx[(plookup_seq[idx2_end], plookup_seq[idx2_end + 1])] = idx2_end
+                    idx2_end += 1
+
+        if use_plookup:
+            _sync_ngram()
+
+        while len(generated_ids) < max_tokens:
+            n_gen = len(generated_ids)
+            bs = min(eff_block_size, max_tokens - n_gen + 1)
+            if bs <= 1:
+                break
+
+            lookup_cand: Optional[list[int]] = None
+            if use_plookup:
+                n_seq = len(plookup_seq)
+                if n_seq >= 7:
+                    pos = ngram4_idx.get(
+                        (plookup_seq[-4], plookup_seq[-3], plookup_seq[-2], plookup_seq[-1])
+                    )
+                    if pos is not None and pos + 7 <= n_seq:
+                        lookup_cand = plookup_seq[pos + 4 : min(n_seq, pos + 4 + bs - 1)]
+                if lookup_cand is None and n_seq >= 6:
+                    pos = ngram3_idx.get(
+                        (plookup_seq[-3], plookup_seq[-2], plookup_seq[-1])
+                    )
+                    if pos is not None and pos + 6 <= n_seq:
+                        lookup_cand = plookup_seq[pos + 3 : min(n_seq, pos + 3 + bs - 1)]
+                if lookup_cand is None and allow_2gram and n_seq >= 5:
+                    pos = ngram2_idx.get((plookup_seq[-2], plookup_seq[-1]))
+                    if pos is not None and pos + 5 <= n_seq:
+                        lookup_cand = plookup_seq[pos + 2 : min(n_seq, pos + 2 + bs - 1)]
+
+            if lookup_cand is not None:
+                used_plookup = True
+                eff_bs = 1 + len(lookup_cand)
+                draft_tokens = mx.array([lookup_cand], dtype=mx.int32)
+                draft_indices = draft_probs = None
+            else:
+                used_plookup = False
+                eff_bs = bs
+                block = mx.array(
+                    [[generated_ids[-1]] + [mask_id] * (eff_bs - 1)], dtype=mx.int32
+                )
+                draft_tokens, draft_indices, draft_probs = draft.propose(
+                    block, hidden, draft_cache, temperature, logits_start=1
+                )
+                trim_n = draft_cache[0].offset - (prompt_len + n_gen - 1)
+                if trim_n > 0:
+                    trim_draft_cache(draft_cache, trim_n)
+                mx.async_eval(draft_tokens)
+
+            target_cache.begin_verify()
+            anchor = mx.array([[generated_ids[-1]]], dtype=mx.int32)
+            verify_input = mx.concatenate([anchor, draft_tokens], axis=1)
+            v_logits, caps = bundle.model(
+                verify_input,
+                cache=target_cache,
+                last_only=False,
+                capture_layer_ids=target_layer_ids,
+            )
+            step_hidden = mx.concatenate(caps, axis=-1)
+
+            if temperature <= 0.0:
+                target_tokens = mx.argmax(v_logits, axis=-1)
+                mx.eval(target_tokens, draft_tokens, step_hidden)
+                d_list = draft_tokens[0].tolist()
+                t_list = target_tokens[0].tolist()
+                accepted = next(
+                    (i for i in range(len(d_list)) if d_list[i] != t_list[i]),
+                    len(d_list),
+                )
+                bonus = int(t_list[accepted])
+            else:
+                assert draft_probs is not None
+                accepted, bonus, d_list = _compact_rejection_sample(
+                    v_logits,
+                    draft_tokens,
+                    draft_probs,
+                    draft_indices,
+                    temperature,
+                    top_p,
+                    extra_eval=step_hidden,
+                )
+
+            raw_new = d_list[:accepted] + [bonus]
+            new_tokens = raw_new[: max_tokens - n_gen]
+            stats.draft_steps += 1
+            stats.total_proposed += len(d_list)
+            stats.total_accepted += accepted
+            stats.total_emitted_in_loop += len(raw_new)
+            if used_plookup:
+                stats.prompt_lookup_steps += 1
+                stats.prompt_lookup_accepted += accepted
+            else:
+                stats.dflash_steps += 1
+                dflash_emitted_total += accepted + 1
+                step_emitted = accepted + 1
+                ewma_tau = (
+                    float(step_emitted)
+                    if stats.dflash_steps == 1
+                    else 0.70 * ewma_tau + 0.30 * step_emitted
+                )
+
+            eos_idx = next(
+                (
+                    i
+                    for i, tid in enumerate(new_tokens)
+                    if tid in STOP_TOKEN_IDS
+                    or (stop_on_end_message and tid == END_MESSAGE_ID)
+                ),
+                None,
+            )
+            if eos_idx is not None:
+                kept = new_tokens[:eos_idx]
+                if kept:
+                    generated_ids.extend(kept)
+                    yield kept[-1], _decode_piece(), None
+                target_cache.commit_verify(accepted + 1, eff_bs)
+                break
+
+            generated_ids.extend(new_tokens)
+            yield new_tokens[-1], _decode_piece(), None
+            if use_plookup:
+                plookup_seq.extend(new_tokens)
+                _sync_ngram()
+
+            n_keep = accepted + 1
+            target_cache.commit_verify(n_keep, eff_bs)
+            kept_hidden = step_hidden[:, :n_keep, :]
+            if used_plookup:
+                hidden = mx.concatenate([hidden, kept_hidden], axis=1)
+                if hidden.shape[1] > hidden_limit:
+                    drop = hidden.shape[1] - hidden_limit
+                    hidden = hidden[:, -hidden_limit:]
+                    for c in draft_cache:
+                        c.offset += drop
+            else:
+                hidden = kept_hidden
+
+            if (
+                adaptive_draft
+                and not used_plookup
+                and stats.dflash_steps >= 3
+                and ewma_tau < min_tau_threshold
+                and (dflash_emitted_total / stats.dflash_steps) < (min_tau_threshold + 0.6)
+            ):
+                fallback_to_1tok = True
+                break
+
+            if len(generated_ids) // 256 > n_gen // 256:
+                mx.clear_cache()
+
+        if fallback_to_1tok and len(generated_ids) < max_tokens:
+            curr_in = mx.array([generated_ids[-1]], dtype=mx.int32)
+            next_logits = bundle.model(curr_in[:, None], cache=target_cache, last_only=True)
+            curr_tok = sample_next_token(
+                next_logits, temperature=temperature, top_p=top_p
+            )
+            mx.async_eval(curr_tok)
+            while len(generated_ids) < max_tokens:
+                next_tok: Optional[mx.array] = None
+                if len(generated_ids) + 1 < max_tokens:
+                    next_logits = bundle.model(
+                        curr_tok[:, None], cache=target_cache, last_only=True
+                    )
+                    next_tok = sample_next_token(
+                        next_logits, temperature=temperature, top_p=top_p
+                    )
+                    mx.async_eval(next_tok)
+
+                tok_id = int(curr_tok.item())
+                if tok_id in STOP_TOKEN_IDS or (
+                    stop_on_end_message and tok_id == END_MESSAGE_ID
+                ):
+                    break
+
+                generated_ids.append(tok_id)
+                stats.fallback_1tok_tokens += 1
+                yield tok_id, _decode_piece(), None
+
+                if len(generated_ids) % 256 == 0:
+                    mx.clear_cache()
+
+                if next_tok is None:
+                    break
+                curr_tok = next_tok
+
+    mx.synchronize()
+    t_end = time.perf_counter()
+    decode_time = max(t_end - decode_start, 1e-9)
+    n_out = len(generated_ids)
+    full_text = bundle.tokenizer.decode(generated_ids, skip_special_tokens=True)
+
+    result = GenerationResult(
+        text=full_text,
+        token_ids=generated_ids,
+        prompt_tokens=prompt_len,
+        completion_tokens=n_out,
+        prefill_time_s=prefill_time,
+        decode_time_s=decode_time,
+        ttft_s=prefill_time,
+        prefill_tps=prompt_len / max(prefill_time, 1e-9),
+        decode_tps=n_out / decode_time,
+        peak_metal_gib=mx.get_peak_memory() / (1024**3),
+        active_metal_gib=mx.get_active_memory() / (1024**3),
+        rss_gib=_get_rss_gib(),
+        spec_stats=stats.to_dict(),
+    )
+    yield -1, "", result
+
+
+def speculative_generate(
+    bundle: LoadedBundle,
+    draft: DFlash2DraftModel,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    reasoning_effort: str | float = "none",
+    block_size: Optional[int] = None,
+    chunk_size: int = 512,
+    adaptive_draft: bool = False,
+    min_tau_threshold: float = 2.3,
+    enable_prompt_lookup: bool = True,
+    draft_head_bits: Optional[int] = None,
+) -> GenerationResult:
+    final: Optional[GenerationResult] = None
+    for _, _, res in stream_speculative_generate(
+        bundle,
+        draft,
+        messages=messages,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        top_p=top_p,
+        reasoning_effort=reasoning_effort,
+        block_size=block_size,
+        chunk_size=chunk_size,
+        adaptive_draft=adaptive_draft,
+        min_tau_threshold=min_tau_threshold,
+        enable_prompt_lookup=enable_prompt_lookup,
+        draft_head_bits=draft_head_bits,
+    ):
+        if res is not None:
+            final = res
+    assert final is not None
+    return final

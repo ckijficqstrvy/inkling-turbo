@@ -1,0 +1,82 @@
+{
+  "model_id": "VisualInference/Inkling-2-Mini-MLX-3bit",
+  "use_fused_kernels": true,
+  "dense_bits": null,
+  "head_bits": null,
+  "weights_gib": 11.593,
+  "load_time_s": 7.573,
+  "device_name": "Apple M5",
+  "mlx_version": "0.32.5",
+  "scenarios": [
+    {
+      "name": "zh_tw",
+      "label": "繁中日常 (t=1.0)",
+      "temperature": 1.0,
+      "prompt_tokens": 55,
+      "completion_tokens": 256,
+      "prefill_tps": 83.65,
+      "decode_tps": 21.61,
+      "ttft_s": 0.658,
+      "peak_metal_gib": 12.078,
+      "active_metal_gib": 11.873,
+      "rss_gib": 7.853,
+      "preview": "以下用繁體中文說明 Mixture of Experts（MoE）模型在 Apple Silicon 本機推論的三大優勢，以及它面對的記憶體頻寬瓶頸。  ## 一、Mixture of Experts 的基本概念  MoE（Mixture of Experts，混合專家模型）是一種稀疏模型架構。不同於一般 dense "
+    },
+    {
+      "name": "code",
+      "label": "寫碼 (t=0.2)",
+      "temperature": 0.2,
+      "prompt_tokens": 42,
+      "completion_tokens": 256,
+      "prefill_tps": 74.93,
+      "decode_tps": 21.7,
+      "ttft_s": 0.561,
+      "peak_metal_gib": 12.077,
+      "active_metal_gib": 11.873,
+      "rss_gib": 7.853,
+      "preview": "Here's a thread-safe LRU cache using `OrderedDict` and a lock:  ```python from collections import OrderedDict from threading import Lock from typing import Gene"
+    },
+    {
+      "name": "math",
+      "label": "數學 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 60,
+      "completion_tokens": 129,
+      "prefill_tps": 78.58,
+      "decode_tps": 22.33,
+      "ttft_s": 0.764,
+      "peak_metal_gib": 12.079,
+      "active_metal_gib": 11.865,
+      "rss_gib": 7.853,
+      "preview": "We need probability both red in two draws without replacement.  Total balls = 5 red + 3 blue = 8.  First draw red probability = 5/8. After removing one red, rem"
+    },
+    {
+      "name": "json",
+      "label": "JSON 輸出 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 107,
+      "completion_tokens": 78,
+      "prefill_tps": 241.27,
+      "decode_tps": 22.55,
+      "ttft_s": 0.443,
+      "peak_metal_gib": 12.079,
+      "active_metal_gib": 11.865,
+      "rss_gib": 7.853,
+      "preview": "{\"city\":\"台北\",\"year\":2026,\"month\":12,\"item\":\"MacBook Pro\",\"quantity\":8,\"chip\":\"M5\",\"memory_gb\":24,\"unit_price_twd\":68900,\"owner\":\"林志明\"}"
+    },
+    {
+      "name": "long_9k6",
+      "label": "9.6K 長文 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 9489,
+      "completion_tokens": 24,
+      "prefill_tps": 476.13,
+      "decode_tps": 18.07,
+      "ttft_s": 19.93,
+      "peak_metal_gib": 13.152,
+      "active_metal_gib": 12.155,
+      "rss_gib": 7.853,
+      "preview": "目標延遲門檻為 11.1 毫秒，快取分頁大小為 1024。"
+    }
+  ]
+}

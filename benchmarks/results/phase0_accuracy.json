@@ -1,0 +1,68 @@
+{
+  "model_id": "VisualInference/Inkling-2-Mini-MLX-3bit",
+  "score": "10/10",
+  "passed": 10,
+  "total": 10,
+  "items": [
+    {
+      "id": 1,
+      "category": "math_word",
+      "passed": true,
+      "detail": "y) + 2y = 170\n420 - 12y + 2y = 170\n420 - 10y = 170\n-10y = -250\ny = 25\n\n代回 x = 140 - 4(25) = 140 - 100 = 40\n\n一本筆記本是 40 元。"
+    },
+    {
+      "id": 2,
+      "category": "math_prob",
+      "passed": true,
+      "detail": "4/7) =20/56=5/14. Need give simplified fraction p/q. Ensure exact. Could mention p/q=5/14. No need extra. Final concise."
+    },
+    {
+      "id": 3,
+      "category": "math_algebra",
+      "passed": true,
+      "detail": "Substitute into the first:\n\n2x + 3(5x - 5) = 19\n2x + 15x - 15 = 19\n17x = 34\nx = 2\n\nThen y = 5(2) - 5 = 5.\n\nx = 2, y = 5."
+    },
+    {
+      "id": 4,
+      "category": "python_lru",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 5,
+      "category": "python_intervals",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 6,
+      "category": "python_bsearch",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 7,
+      "category": "python_dp",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED"
+    },
+    {
+      "id": 8,
+      "category": "zh_json",
+      "passed": true,
+      "detail": "{\"name\": \"陳柏宇\", \"city\": \"新竹\", \"count\": 3, \"price_twd\": 24500}"
+    },
+    {
+      "id": 9,
+      "category": "zh_4k_needle",
+      "passed": true,
+      "detail": "TPE-9042-INKLING"
+    },
+    {
+      "id": 10,
+      "category": "zh_strict_bullets",
+      "passed": true,
+      "detail": "bullets=3 simp_hits=[] | text=1. KV Cache 會把先前生成的 token 對應的 Key 與 Value 儲存起來，避免每次生成新 token 時重複計算整段前文的注意力。\n2. 在自回歸生成時，新 token 只需與已快取的 Key/Value 做注意力運算，"
+    }
+  ]
+}

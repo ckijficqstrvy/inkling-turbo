@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+models/
+data/
+*.safetensors
+*.bin
+*.pt
+*.npz
+.pytest_cache/
+benchmarks/results/*.tmp
+.DS_Store

@@ -1,0 +1,126 @@
+{
+  "model_id": "VisualInference/Inkling-2-Mini-MLX-3bit",
+  "use_fused_kernels": true,
+  "dense_bits": 4,
+  "head_bits": 4,
+  "draft_mode": "dflash2",
+  "draft_bits": 4,
+  "block_size": 8,
+  "draft_gib": 0.416,
+  "weights_gib": 11.076,
+  "load_time_s": 12.783,
+  "device_name": "Apple M5",
+  "mlx_version": "0.32.5",
+  "scenarios": [
+    {
+      "name": "zh_tw",
+      "label": "繁中日常 (t=1.0)",
+      "temperature": 1.0,
+      "prompt_tokens": 55,
+      "completion_tokens": 256,
+      "prefill_tps": 76.29,
+      "decode_tps": 14.34,
+      "ttft_s": 0.721,
+      "peak_metal_gib": 11.925,
+      "active_metal_gib": 11.804,
+      "rss_gib": 7.376,
+      "spec_stats": {
+        "block_size": 8,
+        "draft_steps": 137,
+        "total_proposed": 949,
+        "total_accepted": 118,
+        "mean_accept_len": 1.861,
+        "accept_rate": 0.1243
+      },
+      "preview": "以下是繁體中文說明：  **1) 三大優勢**  - **高效利用稀疏計算**：MoE 模型把輸入路由到少數幾個「專家」子網路，每個 token 只需激活一小部分參數，因此在推論時可在不增加等比例運算量的情況下，提升模型容量與表現。 - **適合 Apple Silicon 的統一記憶體架構**：Apple Silic"
+    },
+    {
+      "name": "code",
+      "label": "寫碼 (t=0.2)",
+      "temperature": 0.2,
+      "prompt_tokens": 42,
+      "completion_tokens": 256,
+      "prefill_tps": 106.91,
+      "decode_tps": 40.88,
+      "ttft_s": 0.393,
+      "peak_metal_gib": 11.924,
+      "active_metal_gib": 11.791,
+      "rss_gib": 7.376,
+      "spec_stats": {
+        "block_size": 8,
+        "draft_steps": 49,
+        "total_proposed": 341,
+        "total_accepted": 207,
+        "mean_accept_len": 5.224,
+        "accept_rate": 0.607
+      },
+      "preview": "Here's a clean, thread-safe LRU cache using `OrderedDict`:  ```python from collections import OrderedDict from threading import Lock from typing import Generic,"
+    },
+    {
+      "name": "math",
+      "label": "數學 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 60,
+      "completion_tokens": 128,
+      "prefill_tps": 79.2,
+      "decode_tps": 39.38,
+      "ttft_s": 0.758,
+      "peak_metal_gib": 11.925,
+      "active_metal_gib": 11.779,
+      "rss_gib": 7.376,
+      "spec_stats": {
+        "block_size": 8,
+        "draft_steps": 26,
+        "total_proposed": 182,
+        "total_accepted": 105,
+        "mean_accept_len": 5.038,
+        "accept_rate": 0.5769
+      },
+      "preview": "We need probability both red in two draws without replacement.  Total balls = 5 red + 3 blue = 8.  First draw red probability = 5/8. After removing one red, rem"
+    },
+    {
+      "name": "json",
+      "label": "JSON 輸出 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 107,
+      "completion_tokens": 78,
+      "prefill_tps": 354.95,
+      "decode_tps": 64.79,
+      "ttft_s": 0.301,
+      "peak_metal_gib": 11.928,
+      "active_metal_gib": 11.78,
+      "rss_gib": 7.376,
+      "spec_stats": {
+        "block_size": 8,
+        "draft_steps": 11,
+        "total_proposed": 77,
+        "total_accepted": 70,
+        "mean_accept_len": 7.364,
+        "accept_rate": 0.9091
+      },
+      "preview": "{\"city\":\"台北\",\"year\":2026,\"month\":12,\"item\":\"MacBook Pro\",\"quantity\":8,\"chip\":\"M5\",\"memory_gb\":24,\"unit_price_twd\":68900,\"owner\":\"林志明\"}"
+    },
+    {
+      "name": "long_9k6",
+      "label": "9.6K 長文 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 9489,
+      "completion_tokens": 24,
+      "prefill_tps": 525.42,
+      "decode_tps": 29.71,
+      "ttft_s": 18.06,
+      "peak_metal_gib": 13.105,
+      "active_metal_gib": 12.113,
+      "rss_gib": 7.376,
+      "spec_stats": {
+        "block_size": 8,
+        "draft_steps": 6,
+        "total_proposed": 42,
+        "total_accepted": 20,
+        "mean_accept_len": 4.333,
+        "accept_rate": 0.4762
+      },
+      "preview": "目標延遲門檻為 11.1 毫秒，快取分頁大小為 1024。"
+    }
+  ]
+}

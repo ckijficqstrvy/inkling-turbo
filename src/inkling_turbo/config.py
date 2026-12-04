@@ -1,0 +1,153 @@
+"""Configuration dataclasses for Inkling-2-Mini (inkling2_loop) and runtime options."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+
+@dataclass(frozen=True)
+class LoopConfig:
+    core_start: int = 6
+    core_end: int = 18
+    num_passes: int = 3
+    gate_rank: int = 64
+    is_varloop: bool = False
+
+
+@dataclass
+class TextConfig:
+    model_type: str = "inkling2_loop_text"
+    hidden_size: int = 2304
+    num_hidden_layers: int = 24
+    vocab_size: int = 201024
+    unpadded_vocab_size: Optional[int] = 200058
+    rms_norm_eps: float = 1e-6
+    max_position_embeddings: int = 1048576
+    num_attention_heads: int = 24
+    num_key_value_heads: int = 8
+    head_dim: int = 128
+    swa_num_attention_heads: int = 24
+    swa_num_key_value_heads: int = 8
+    swa_head_dim: int = 128
+    sliding_window_size: int = 1024
+    local_layer_ids: Optional[list[int]] = None
+    layer_types: Optional[list[str]] = None
+    d_rel: int = 16
+    rel_extent: int = 1024
+    log_scaling_n_floor: Optional[int] = 8192
+    log_scaling_alpha: float = 0.1
+    sconv_kernel_size: int = 4
+    intermediate_size: int = 1152
+    n_routed_experts: int = 128
+    num_experts_per_tok: int = 8
+    n_shared_experts: int = 0
+    route_scale: float = 8.0
+    use_gate_bias: bool = True
+    qk_l2_clip_threshold: float = 22.627416997969522
+    rel_l2_clip_threshold: float = 8.0
+    n_layers_per_attn_res_block: int = 6
+    attn_res_normalize_values: bool = True
+    use_value_norm_no_gamma: bool = True
+    mlp_gate_softcap: float = 4.0
+    mlp_up_softcap: float = 25.0
+    final_logit_softcapping: float = 30.0
+    loop_config: Optional[LoopConfig] = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "TextConfig":
+        valid_fields = cls.__dataclass_fields__.keys()
+        filtered = {k: v for k, v in data.items() if k in valid_fields}
+        if "loop_config" in filtered and isinstance(filtered["loop_config"], dict):
+            filtered["loop_config"] = LoopConfig(**filtered["loop_config"])
+        return cls(**filtered)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.loop_config, dict):
+            self.loop_config = LoopConfig(**self.loop_config)
+        if self.loop_config is None and self.model_type == "inkling2_loop_text":
+            self.loop_config = LoopConfig()
+
+    @property
+    def loop_start(self) -> int:
+        return self.loop_config.core_start if self.loop_config else 0
+
+    @property
+    def loop_end(self) -> int:
+        return self.loop_config.core_end if self.loop_config else 0
+
+    @property
+    def num_passes(self) -> int:
+        return self.loop_config.num_passes if self.loop_config else 1
+
+    @property
+    def gate_rank(self) -> int:
+        return self.loop_config.gate_rank if self.loop_config else 0
+
+    @property
+    def num_loop_layers(self) -> int:
+        return self.loop_end - self.loop_start
+
+    @property
+    def layer_indices(self) -> tuple[int, ...]:
+        indices = tuple(range(self.num_hidden_layers))
+        loop = self.loop_config
+        if loop is None:
+            return indices
+        return (
+            indices[: loop.core_start]
+            + indices[loop.core_start : loop.core_end] * loop.num_passes
+            + indices[loop.core_end :]
+        )
+
+    def layer_is_sliding(self, index: int) -> bool:
+        if self.layer_types is not None:
+            return self.layer_types[index] == "hybrid_sliding"
+        if self.local_layer_ids is not None:
+            return index in self.local_layer_ids
+        return (index + 1) % 6 != 0
+
+
+@dataclass
+class Inkling2Config:
+    model_type: str = "inkling2_loop"
+    text_config: TextConfig = field(default_factory=TextConfig)
+    eos_token_id: int = 200006
+    image_token_id: int = 200054
+    quantization: Optional[dict[str, Any]] = None
+    quantization_config: Optional[dict[str, Any]] = None
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Inkling2Config":
+        text_data = data.get("text_config", data)
+        text_cfg = TextConfig.from_dict(text_data)
+        return cls(
+            model_type=data.get("model_type", "inkling2_loop"),
+            text_config=text_cfg,
+            eos_token_id=data.get("eos_token_id", 200006),
+            image_token_id=data.get("image_token_id", 200054),
+            quantization=data.get("quantization"),
+            quantization_config=data.get("quantization_config"),
+        )
+
+
+@dataclass
+class RuntimeConfig:
+    """Feature toggles for Phase 1-3 optimizations."""
+
+    chunk_size: int = 512
+    use_fused_kernels: bool = True
+    dense_bits: Optional[int] = None
+    head_bits: Optional[int] = None
+    moe_top_k: int = 8
+    moe_core_top_k: Optional[int] = None
+    moe_pass3_top_k: Optional[int] = None
+    moe_top_p: Optional[float] = None
+    moe_min_k: int = 2
+    varloop_mode: str = "off"
+    varloop_cos_thresh: float = 0.72
+    varloop_pass3_k: int = 0
+    varloop_max_passes: int = 3
+    enable_early_exit: bool = False
+    capture_target_layers: tuple[int, ...] = ()
+    profile: bool = False

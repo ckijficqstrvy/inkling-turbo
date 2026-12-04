@@ -1,0 +1,126 @@
+{
+  "model_id": "VisualInference/Inkling-2-Mini-MLX-3bit",
+  "use_fused_kernels": true,
+  "dense_bits": 4,
+  "head_bits": 4,
+  "draft_mode": "dflash2",
+  "draft_bits": 4,
+  "block_size": 6,
+  "draft_gib": 0.416,
+  "weights_gib": 11.076,
+  "load_time_s": 14.571,
+  "device_name": "Apple M5",
+  "mlx_version": "0.32.5",
+  "scenarios": [
+    {
+      "name": "zh_tw",
+      "label": "繁中日常 (t=1.0)",
+      "temperature": 1.0,
+      "prompt_tokens": 55,
+      "completion_tokens": 256,
+      "prefill_tps": 16.4,
+      "decode_tps": 11.3,
+      "ttft_s": 3.355,
+      "peak_metal_gib": 11.925,
+      "active_metal_gib": 11.796,
+      "rss_gib": 7.691,
+      "spec_stats": {
+        "block_size": 6,
+        "draft_steps": 151,
+        "total_proposed": 750,
+        "total_accepted": 104,
+        "mean_accept_len": 1.689,
+        "accept_rate": 0.1387
+      },
+      "preview": "以下是用繁體中文的說明：  **MoE 的三大優勢**  1. **參數利用率高、計算成本相對較低**      MoE 模型透過「每個 token 只啟用一部分 Experts」的方式，讓總參數量可以很大，但推論時每個輸入只需計算少數 expert。這可在保持較高模型容量的同時，降低單次推論的計算負擔。  2. **"
+    },
+    {
+      "name": "code",
+      "label": "寫碼 (t=0.2)",
+      "temperature": 0.2,
+      "prompt_tokens": 42,
+      "completion_tokens": 256,
+      "prefill_tps": 98.45,
+      "decode_tps": 38.51,
+      "ttft_s": 0.427,
+      "peak_metal_gib": 11.924,
+      "active_metal_gib": 11.783,
+      "rss_gib": 7.691,
+      "spec_stats": {
+        "block_size": 6,
+        "draft_steps": 58,
+        "total_proposed": 287,
+        "total_accepted": 198,
+        "mean_accept_len": 4.414,
+        "accept_rate": 0.6899
+      },
+      "preview": "Here's a clean, thread-safe LRU cache using `OrderedDict`:  ```python from collections import OrderedDict from threading import Lock from typing import Generic,"
+    },
+    {
+      "name": "math",
+      "label": "數學 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 60,
+      "completion_tokens": 100,
+      "prefill_tps": 94.69,
+      "decode_tps": 37.48,
+      "ttft_s": 0.634,
+      "peak_metal_gib": 11.925,
+      "active_metal_gib": 11.781,
+      "rss_gib": 7.691,
+      "spec_stats": {
+        "block_size": 6,
+        "draft_steps": 24,
+        "total_proposed": 120,
+        "total_accepted": 78,
+        "mean_accept_len": 4.25,
+        "accept_rate": 0.65
+      },
+      "preview": "We need the probability that both drawn balls are red.  Total balls: 5 red + 3 blue = 8.  Probability first red: 5/8. After removing one red, 4 red remain out o"
+    },
+    {
+      "name": "json",
+      "label": "JSON 輸出 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 107,
+      "completion_tokens": 78,
+      "prefill_tps": 336.23,
+      "decode_tps": 54.7,
+      "ttft_s": 0.318,
+      "peak_metal_gib": 11.928,
+      "active_metal_gib": 11.781,
+      "rss_gib": 7.691,
+      "spec_stats": {
+        "block_size": 6,
+        "draft_steps": 14,
+        "total_proposed": 70,
+        "total_accepted": 67,
+        "mean_accept_len": 5.786,
+        "accept_rate": 0.9571
+      },
+      "preview": "{\"city\":\"台北\",\"year\":2026,\"month\":12,\"item\":\"MacBook Pro\",\"quantity\":8,\"chip\":\"M5\",\"memory_gb\":24,\"unit_price_twd\":68900,\"owner\":\"林志明\"}"
+    },
+    {
+      "name": "long_9k6",
+      "label": "9.6K 長文 (t=0.0)",
+      "temperature": 0.0,
+      "prompt_tokens": 9489,
+      "completion_tokens": 24,
+      "prefill_tps": 504.36,
+      "decode_tps": 18.23,
+      "ttft_s": 18.814,
+      "peak_metal_gib": 13.105,
+      "active_metal_gib": 12.117,
+      "rss_gib": 7.691,
+      "spec_stats": {
+        "block_size": 6,
+        "draft_steps": 9,
+        "total_proposed": 45,
+        "total_accepted": 17,
+        "mean_accept_len": 2.889,
+        "accept_rate": 0.3778
+      },
+      "preview": "目標延遲門檻為 11.1 毫秒，快取分頁大小為 1024。"
+    }
+  ]
+}

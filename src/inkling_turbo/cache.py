@@ -1,0 +1,403 @@
+"""KV, Ring SWA, and ShortConv state caches with exact snapshot/rollback support."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Optional
+
+import mlx.core as mx
+
+
+def _clone_array(arr: Optional[mx.array]) -> Optional[mx.array]:
+    return None if arr is None else mx.array(arr)
+
+
+class SinkKVCache:
+    """Global-attention FP16/BF16 KV cache with a permanently zeroed trailing sink slot."""
+
+    step: int = 256
+
+    def __init__(self) -> None:
+        self.keys: Optional[mx.array] = None
+        self.values: Optional[mx.array] = None
+        self.offset: int = 0
+        self._verify_pre_offset: Optional[int] = None
+
+    def update_and_fetch_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        prev = self.offset
+        seq_len = keys.shape[2]
+        need = prev + seq_len + 1
+        if self.keys is None or need > self.keys.shape[2]:
+            b, h, _, d = keys.shape
+            have = 0 if self.keys is None else prev
+            n_steps = (need - have + self.step - 1) // self.step
+            new_k = mx.zeros((b, h, n_steps * self.step, d), keys.dtype)
+            new_v = mx.zeros((b, h, n_steps * self.step, values.shape[3]), values.dtype)
+            if self.keys is None:
+                self.keys, self.values = new_k, new_v
+            else:
+                self.keys = mx.concatenate([self.keys[..., :prev, :], new_k], axis=2)
+                self.values = mx.concatenate([self.values[..., :prev, :], new_v], axis=2)
+
+        self.offset += seq_len
+        self.keys[..., prev : self.offset, :] = keys
+        self.values[..., prev : self.offset, :] = values
+        # Keep the slot immediately after valid entries zeroed for the attention sink.
+        self.keys[..., self.offset : self.offset + 1, :] = 0
+        self.values[..., self.offset : self.offset + 1, :] = 0
+        return self.keys[..., : self.offset + 1, :], self.values[..., : self.offset + 1, :]
+
+    def trim(self, n: int) -> int:
+        if n <= 0:
+            return 0
+        trimmed = min(self.offset, n)
+        self.offset -= trimmed
+        if self.keys is not None:
+            self.keys[..., self.offset : self.offset + 1, :] = 0
+            self.values[..., self.offset : self.offset + 1, :] = 0
+        return trimmed
+
+    def snapshot(self) -> dict[str, Any]:
+        # Global KV appends monotonically, so saving offset suffices for rollback;
+        # we still zero the sink slot on restore.
+        return {"offset": self.offset}
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self.offset = snap["offset"]
+        if self.keys is not None:
+            self.keys[..., self.offset : self.offset + 1, :] = 0
+            self.values[..., self.offset : self.offset + 1, :] = 0
+
+    @property
+    def nbytes(self) -> int:
+        if self.keys is None:
+            return 0
+        return int(self.keys.nbytes + self.values.nbytes)
+
+
+class SinkRingKVCache:
+    """Fixed-window (W=1024) rotating FP16/BF16 KV cache with permanent zero sink at slot W."""
+
+    def __init__(self, max_size: int) -> None:
+        self.max_size = max_size
+        self.keys: Optional[mx.array] = None
+        self.values: Optional[mx.array] = None
+        self.offset: int = 0
+        self._idx: int = 0
+        self._verify_backup: Optional[
+            tuple[int, int, int, int, Optional[mx.array], Optional[mx.array]]
+        ] = None
+        self._last_overwritten: tuple[Optional[mx.array], Optional[mx.array], int] = (
+            None,
+            None,
+            0,
+        )
+
+    def _temporal_order(self, v: mx.array) -> mx.array:
+        w = self.max_size
+        if self.offset <= w:
+            return v[..., : self.offset, :]
+        idx = self._idx
+        if idx == 0:
+            return v[..., :w, :]
+        return mx.concatenate([v[..., idx:w, :], v[..., :idx, :]], axis=2)
+
+    def _rebuild(self, chrono_k: mx.array, chrono_v: mx.array) -> None:
+        w = self.max_size
+        n = chrono_k.shape[2]
+        keep = min(n, w)
+        b, h, _, d = chrono_k.shape
+        pad = w + 1 - keep
+        self.keys = mx.concatenate(
+            [chrono_k[..., n - keep :, :], mx.zeros((b, h, pad, d), chrono_k.dtype)],
+            axis=2,
+        )
+        self.values = mx.concatenate(
+            [
+                chrono_v[..., n - keep :, :],
+                mx.zeros((b, h, pad, chrono_v.shape[3]), chrono_v.dtype),
+            ],
+            axis=2,
+        )
+        self._idx = keep % w
+
+    def update_and_fetch_chrono_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        """Multi-token update (prefill / verify): returns chronological [entries, sink]."""
+        w = self.max_size
+        seq_len = keys.shape[2]
+        if self.keys is None or self.offset == 0:
+            out_k, out_v = keys, values
+            all_k, all_v = keys, values
+        else:
+            old_k = self._temporal_order(self.keys)
+            old_v = self._temporal_order(self.values)
+            ctx = min(old_k.shape[2], w - 1)
+            all_k = mx.concatenate([old_k, keys], axis=2)
+            all_v = mx.concatenate([old_v, values], axis=2)
+            start = old_k.shape[2] - ctx
+            out_k, out_v = all_k[..., start:, :], all_v[..., start:, :]
+
+        self.offset += seq_len
+        self._rebuild(all_k, all_v)
+
+        b, h, _, d = out_k.shape
+        zero_k = mx.zeros((b, h, 1, d), out_k.dtype)
+        zero_v = mx.zeros((b, h, 1, out_v.shape[3]), out_v.dtype)
+        return mx.concatenate([out_k, zero_k], axis=2), mx.concatenate(
+            [out_v, zero_v], axis=2
+        )
+
+    def update_and_fetch_ring_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array, int, int]:
+        """Single-token in-place ring write: returns (keys, values, oldest_slot, valid_count)."""
+        w = self.max_size
+        if self.keys is None:
+            b, h, _, d = keys.shape
+            self.keys = mx.zeros((b, h, w + 1, d), keys.dtype)
+            self.values = mx.zeros((b, h, w + 1, values.shape[3]), values.dtype)
+            self._idx = 0
+
+        slot = self._idx
+        self.keys[..., slot : slot + 1, :] = keys
+        self.values[..., slot : slot + 1, :] = values
+        self.offset += 1
+        self._idx = (slot + 1) % w
+        return self.keys, self.values, self._idx, min(self.offset, w)
+
+    def _read_ring_slots(self, buf: mx.array, start: int, length: int) -> mx.array:
+        w = self.max_size
+        if start + length <= w:
+            return mx.array(buf[..., start : start + length, :])
+        first = w - start
+        return mx.concatenate(
+            [buf[..., start:w, :], buf[..., : length - first, :]], axis=2
+        )
+
+    def _write_ring_slots(
+        self, buf: mx.array, src: mx.array, start: int, length: int
+    ) -> None:
+        w = self.max_size
+        if start + length <= w:
+            buf[..., start : start + length, :] = src
+        else:
+            first = w - start
+            buf[..., start:w, :] = src[..., :first, :]
+            buf[..., : length - first, :] = src[..., first:length, :]
+
+    def update_and_fetch_ring_block(
+        self, keys: mx.array, values: mx.array, record_backup: bool = False
+    ) -> tuple[mx.array, mx.array, int, int]:
+        """Multi-token (1 <= L <= W) in-place ring write with optional O(L) verify backup."""
+        w = self.max_size
+        length = keys.shape[2]
+        if length > w:
+            raise ValueError(f"Ring block length {length} exceeds max_size {w}")
+        if self.keys is None:
+            b, h, _, d = keys.shape
+            self.keys = mx.zeros((b, h, w + 1, d), keys.dtype)
+            self.values = mx.zeros((b, h, w + 1, values.shape[3]), values.dtype)
+            self._idx = 0
+
+        start = self._idx
+        if self.offset + length > w:
+            old_k = self._read_ring_slots(self.keys, start, length)
+            old_v = self._read_ring_slots(self.values, start, length)
+            n_over_valid = min(length, self.offset + length - w)
+            old_valid_start = length - n_over_valid
+        else:
+            old_k = old_v = None
+            old_valid_start = length
+        self._last_overwritten = (old_k, old_v, old_valid_start)
+
+        if record_backup:
+            self._verify_backup = (start, self.offset, self._idx, length, old_k, old_v)
+
+        self._write_ring_slots(self.keys, keys, start, length)
+        self._write_ring_slots(self.values, values, start, length)
+        self.offset += length
+        self._idx = (start + length) % w
+        return self.keys, self.values, self._idx, min(self.offset, w)
+
+    def commit_verify(self, n_keep: int) -> None:
+        """Roll back rejected suffix slots in O(L - n_keep) without full buffer copy."""
+        backup = self._verify_backup
+        self._verify_backup = None
+        if backup is None:
+            return
+        start, old_offset, old_idx, length, old_k, old_v = backup
+        n_trim = length - n_keep
+        if n_trim <= 0:
+            return
+        w = self.max_size
+        self.offset = old_offset + n_keep
+        self._idx = (old_idx + n_keep) % w
+        if old_k is not None and old_v is not None and self.keys is not None and self.values is not None:
+            restore_start = (start + n_keep) % w
+            self._write_ring_slots(self.keys, old_k[..., n_keep:, :], restore_start, n_trim)
+            self._write_ring_slots(self.values, old_v[..., n_keep:, :], restore_start, n_trim)
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "keys": _clone_array(self.keys),
+            "values": _clone_array(self.values),
+            "offset": self.offset,
+            "idx": self._idx,
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self.keys = _clone_array(snap["keys"])
+        self.values = _clone_array(snap["values"])
+        self.offset = snap["offset"]
+        self._idx = snap["idx"]
+
+    @property
+    def nbytes(self) -> int:
+        if self.keys is None:
+            return 0
+        return int(self.keys.nbytes + self.values.nbytes)
+
+
+class ConvStateCache:
+    """Holds the 4 short-conv rolling states (k_sconv, v_sconv, attn_sconv, mlp_sconv) for one visit."""
+
+    def __init__(self, num_slots: int = 4) -> None:
+        self.states: list[Optional[mx.array]] = [None] * num_slots
+        self.offset: int = 0
+        self.recording: bool = False
+        self._verify_records: dict[int, tuple[mx.array, mx.array]] = {}
+        self._verify_pre_offset: Optional[int] = None
+
+    def __getitem__(self, idx: int) -> Optional[mx.array]:
+        return self.states[idx]
+
+    def __setitem__(self, idx: int, val: Optional[mx.array]) -> None:
+        self.states[idx] = val
+
+    def advance(self, n: int) -> None:
+        self.offset += n
+
+    def record_input(self, idx: int, prev_state: mx.array, x: mx.array) -> None:
+        if self.recording:
+            self._verify_records[idx] = (prev_state, x)
+
+    def commit_verify(self, n_keep: int, block_len: int) -> None:
+        self.recording = False
+        records = self._verify_records
+        self._verify_records = {}
+        pre_offset = self._verify_pre_offset
+        self._verify_pre_offset = None
+        if pre_offset is not None and self.offset <= pre_offset:
+            return
+        n_trim = block_len - n_keep
+        if n_trim <= 0:
+            return
+        for idx, (prev_state, x) in records.items():
+            ctx = mx.concatenate(
+                [prev_state.astype(mx.float32), x.astype(mx.float32)], axis=1
+            )
+            self.states[idx] = ctx[:, n_keep : n_keep + 3, :]
+        self.offset -= n_trim
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "states": [_clone_array(s) for s in self.states],
+            "offset": self.offset,
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self.states = [_clone_array(s) for s in snap["states"]]
+        self.offset = snap["offset"]
+
+    @property
+    def nbytes(self) -> int:
+        return sum(int(s.nbytes) for s in self.states if s is not None)
+
+
+@dataclass
+class VisitCache:
+    """Combined KV + ShortConv state for a single logical layer visit (0..47)."""
+
+    kv: SinkKVCache | SinkRingKVCache
+    conv: ConvStateCache
+
+    def snapshot(self) -> dict[str, Any]:
+        return {
+            "kv": self.kv.snapshot(),
+            "conv": self.conv.snapshot(),
+        }
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self.kv.restore(snap["kv"])
+        self.conv.restore(snap["conv"])
+
+    @property
+    def nbytes(self) -> int:
+        return self.kv.nbytes + self.conv.nbytes
+
+
+class Inkling2Cache:
+    """Full 48-visit cache manager with atomic snapshot/rollback for speculative decoding."""
+
+    def __init__(self, visits: list[VisitCache]) -> None:
+        self.visits = visits
+
+    def __len__(self) -> int:
+        return len(self.visits)
+
+    def __getitem__(self, idx: int) -> VisitCache:
+        return self.visits[idx]
+
+    @property
+    def offset(self) -> int:
+        return self.visits[0].kv.offset if self.visits else 0
+
+    def snapshot(self) -> list[dict[str, Any]]:
+        snaps = [v.snapshot() for v in self.visits]
+        arrays: list[mx.array] = []
+        for s in snaps:
+            for sub in (s["kv"], s["conv"]):
+                for val in sub.values():
+                    if isinstance(val, mx.array):
+                        arrays.append(val)
+                    elif isinstance(val, list):
+                        arrays.extend(a for a in val if isinstance(a, mx.array))
+        if arrays:
+            mx.eval(arrays)
+        return snaps
+
+    def restore(self, snaps: list[dict[str, Any]]) -> None:
+        for visit, snap in zip(self.visits, snaps):
+            visit.restore(snap)
+
+    def begin_verify(self) -> None:
+        for visit in self.visits:
+            if isinstance(visit.kv, SinkKVCache):
+                visit.kv._verify_pre_offset = visit.kv.offset
+            visit.conv.recording = True
+            visit.conv._verify_records.clear()
+            visit.conv._verify_pre_offset = visit.conv.offset
+
+    def commit_verify(self, n_keep: int, block_len: int) -> None:
+        n_trim = block_len - n_keep
+        for visit in self.visits:
+            if isinstance(visit.kv, SinkRingKVCache):
+                visit.kv.commit_verify(n_keep)
+            else:
+                pre = visit.kv._verify_pre_offset
+                visit.kv._verify_pre_offset = None
+                if pre is not None:
+                    n_trim_kv = max(0, visit.kv.offset - (pre + n_keep))
+                    if n_trim_kv > 0:
+                        visit.kv.trim(n_trim_kv)
+                elif n_trim > 0:
+                    visit.kv.trim(n_trim)
+            visit.conv.commit_verify(n_keep, block_len)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(v.nbytes for v in self.visits)
