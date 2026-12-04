@@ -328,7 +328,7 @@ inkling-turbo/
 
 ### 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`31 passed in 145.04s`**（涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`）：
+最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`35 passed in 156.09s`**（涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_env_config`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`）：
 
 ```bash
 .venv/bin/pytest tests/ -v
