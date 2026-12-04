@@ -204,7 +204,7 @@ flowchart TD
 | `Target verify (L=8, k5_core3)` | ~`101 ms` (k8) | 最低 **`59.03 ms`** | 透過 `k5_core3` + block MSL 融合核實現 |
 
 ### 4. Phase 3A / 3B 帕累托校準摘要（擷取關鍵候選）
-完整記錄於 [`benchmarks/results/phase3_calibration.json`](benchmarks/results/phase3_calibration.json) 與 [`benchmarks/results/phase3b_calibration.json`](benchmarks/results/phase3b_calibration.json)：
+完整歷史紀錄留存於 Git 歷史（以下擷取核心結論表）：
 
 | 候選配置 | 10 項準確度 | 失敗題號 | 短序列平均速度 | 備註 |
 |---|---:|---|---:|---|
@@ -324,9 +324,7 @@ inkling-turbo/
 │   ├── speed_bench.py          # 5 場景測速腳本
 │   ├── accuracy_eval.py        # 10 項自動化評測（數學×3 / Python 單測×4 / JSON+4K大海撈針×2 / 繁中零簡體×1）
 │   ├── profile_decode.py       # 細顆粒微算子延遲拆解工具
-│   ├── calibrate_phase3.py     # Phase 3A VarLoop / MoE top-k 帕累托校準
-│   ├── calibrate_phase3b.py    # Phase 3B Top-p / Pass-3 校準
-│   └── results/                # Phase 0 → Phase 5 實測數據 JSON 與 Markdown 報告
+│   └── results/                # Phase 0 基線與最新 Phase 5 實測報告（JSON / Markdown）
 ├── scripts/
 │   └── distill_dflash2.py      # DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
 └── tests/
@@ -337,7 +335,7 @@ inkling-turbo/
 
 ### 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`80 passed in 162.10s`**（涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_env_config`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`、`test_phase5_omlx_kernels`）：
+最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`78 passed, 1 skipped in 120.06s`**（唯一 skipped 為選配的本地蒸餾檢查點測試，涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_env_config`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`、`test_phase5_omlx_kernels`）：
 
 ```bash
 .venv/bin/pytest tests/ -v

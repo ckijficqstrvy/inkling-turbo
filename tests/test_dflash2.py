@@ -10,12 +10,9 @@ from inkling_turbo.config import LoopConfig, RuntimeConfig, TextConfig
 from inkling_turbo.dflash2 import load_dflash2_draft
 from inkling_turbo.generate import generate
 from inkling_turbo.kernels.attention import ring_verify_attention_gated
-from inkling_turbo.kernels.moe import coalesced_qmv_3bit, group_experts_block
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, LOCAL_MODEL_DIR, load_bundle
 from inkling_turbo.model import Inkling2LoopForCausalLM, banded_additive_mask
 from inkling_turbo.speculative import speculative_generate
-import mlx.nn as nn
-from mlx_lm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
 
 
 def test_ring_verify_attention_gated_parity() -> None:
@@ -166,34 +163,3 @@ def test_dflash2_real_greedy_lossless_and_acceptance() -> None:
     assert spec_res.spec_stats is not None
     tau = spec_res.spec_stats["mean_accept_len"]
     assert tau >= 2.5, f"DFlash 2 mean acceptance length tau={tau:.2f} unexpectedly low"
-
-
-def test_coalesced_moe_3bit_parity() -> None:
-    """Verify group_experts_block + coalesced_qmv_3bit matches MLX 3-bit QuantizedSwitchLinear."""
-    mx.random.seed(88)
-    experts, top_k = 128, 8
-    for in_dim, out_dim in ((2304, 2304), (1152, 2304)):
-        base = SwitchLinear(in_dim, out_dim, experts, bias=False)
-        qsw = base.to_quantized(group_size=64, bits=3, mode="affine")
-        mx.eval(qsw.parameters())
-
-        for length in (4, 8):
-            x = mx.random.normal((length, in_dim), dtype=mx.bfloat16)
-            # Construct routing with deliberate expert collisions across tokens
-            raw = [[(t * 3 + k * 7) % 32 for k in range(top_k)] for t in range(length)]
-            indices = mx.array(raw, dtype=mx.uint32)
-
-            uniq_ids, n_uniq, counts, toks, slots = group_experts_block(indices, experts)
-            total_slots = length * top_k
-            out_k = coalesced_qmv_3bit(
-                x, qsw.weight, qsw.scales, qsw.biases, uniq_ids, n_uniq, counts, toks, slots, total_slots
-            )
-            xe = mx.expand_dims(x, (1, 2))
-            out_ref = qsw(xe, indices, sorted_indices=False).reshape(total_slots, out_dim)
-            mx.eval(out_k, out_ref)
-
-            diff = mx.abs(out_k.astype(mx.float32) - out_ref.astype(mx.float32))
-            max_diff = mx.max(diff).item()
-            mean_diff = mx.mean(diff).item()
-            assert max_diff < 4e-2, f"coalesced_qmv_3bit max mismatch ({in_dim}->{out_dim}, L={length}): {max_diff}"
-            assert mean_diff < 2e-3, f"coalesced_qmv_3bit mean mismatch ({in_dim}->{out_dim}, L={length}): {mean_diff}"

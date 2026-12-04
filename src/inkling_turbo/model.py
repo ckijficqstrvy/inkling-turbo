@@ -12,7 +12,6 @@ from mlx_lm.models.switch_layers import (
     QuantizedSwitchLinear,
     SwitchGLU,
     SwitchLinear,
-    _gather_sort,
     _scatter_unsort,
 )
 
@@ -35,7 +34,6 @@ from .kernels.attention import (
     full_decode_attention_gated,
     nax_available,
     ring_decode_attention_1pass_gated,
-    ring_decode_attention_gated,
     ring_verify_attention_gated,
     swa_sconv_attn_prep_1tok,
     swa_sconv_attn_prep_block,
