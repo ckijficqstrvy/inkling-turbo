@@ -135,7 +135,7 @@ class Inkling2Config:
 class RuntimeConfig:
     """Feature toggles for Phase 1-3 optimizations."""
 
-    chunk_size: int = 512
+    chunk_size: int = 2048
     use_fused_kernels: bool = True
     dense_bits: Optional[int] = None
     head_bits: Optional[int] = None

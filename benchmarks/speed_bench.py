@@ -70,6 +70,7 @@ def run_speed_benchmark(
                 adaptive_draft=adaptive_draft,
                 min_tau_threshold=min_tau_threshold,
                 draft_head_bits=draft_head_bits,
+                chunk_size=runtime.chunk_size,
             )
         return generate(
             bundle,
@@ -77,6 +78,7 @@ def run_speed_benchmark(
             max_tokens=max_tokens,
             temperature=temperature,
             reasoning_effort="none",
+            chunk_size=runtime.chunk_size,
         )
 
     # Warmup passes for both greedy (t=0.0) and stochastic (t=1.0) code paths

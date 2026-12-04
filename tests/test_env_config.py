@@ -64,7 +64,7 @@ def test_default_settings(tmp_path: Path, monkeypatch) -> None:
     assert s.chat_template_path is None
     assert s.distill_cache_dir == Path("data/dflash2_distill_cache")
     assert s.distill_out_dir == Path("models/inkling2-dflash2-zhtw")
-    assert s.chunk_size == 512
+    assert s.chunk_size == 2048
     assert s.use_fused_kernels is True
     assert s.dense_bits is None
     assert s.head_bits is None
@@ -74,7 +74,7 @@ def test_default_settings(tmp_path: Path, monkeypatch) -> None:
     assert s.moe_core_top_k is None
 
     rt = s.to_runtime_config()
-    assert rt.chunk_size == 512
+    assert rt.chunk_size == 2048
     assert rt.use_fused_kernels is True
     assert rt.moe_top_k == 8
     # summary_dict must be cleanly JSON-serializable

@@ -228,7 +228,7 @@ def prefill_with_capture(
     cache: Inkling2Cache,
     target_layer_ids: tuple[int, ...],
     hidden_limit: int = 2047,
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
 ) -> tuple[mx.array, mx.array, int]:
     """Chunked prefill capturing target features up to draft sliding window limit."""
     total = len(prompt_ids)
@@ -270,7 +270,7 @@ def stream_speculative_generate(
     top_p: float = 0.95,
     reasoning_effort: str | float = "none",
     block_size: Optional[int] = None,
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
     stop_on_end_message: bool = True,
     adaptive_draft: bool = False,
     min_tau_threshold: float = 2.3,
@@ -598,7 +598,7 @@ def speculative_generate(
     top_p: float = 0.95,
     reasoning_effort: str | float = "none",
     block_size: Optional[int] = None,
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
     adaptive_draft: bool = False,
     min_tau_threshold: float = 2.3,
     enable_prompt_lookup: bool = True,

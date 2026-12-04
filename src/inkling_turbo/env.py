@@ -239,7 +239,7 @@ class Settings:
             distill_cache_dir=distill_cache_dir,
             distill_out_dir=distill_out_dir,
             hf_hub_disable_xet=hf_hub_disable_xet,
-            chunk_size=_get_int("INKLING_CHUNK_SIZE", 512, dotenv),
+            chunk_size=_get_int("INKLING_CHUNK_SIZE", 2048, dotenv),
             use_fused_kernels=_get_bool("INKLING_USE_FUSED_KERNELS", True, dotenv),
             dense_bits=_get_opt_int("INKLING_DENSE_BITS", None, dotenv),
             head_bits=_get_opt_int("INKLING_HEAD_BITS", None, dotenv),

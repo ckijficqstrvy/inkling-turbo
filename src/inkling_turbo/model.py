@@ -18,7 +18,16 @@ from mlx_lm.models.switch_layers import (
 
 from .cache import ConvStateCache, Inkling2Cache, SinkKVCache, SinkRingKVCache, VisitCache
 from .config import RuntimeConfig, TextConfig
-from .kernels import kernels_available
+from .kernels import (
+    gather_qmv,
+    identity_inverse,
+    kernels_available,
+    pair_order,
+    sort_routes,
+    sorted_gather_qmm_nax,
+    sorted_gather_qmm_softcapped_swiglu_nax,
+    verify_gather_supported,
+)
 from .kernels.attention import (
     attn_prep,
     band_attention_nax,
@@ -997,17 +1006,93 @@ class SparseMoE(nn.Module):
 
         sw = self.switch_mlp
         xe = mx.expand_dims(x, (-2, -3))
+        num_experts = sw.down_proj.weight.shape[0]
+        pairs = tokens * eff_k
         grouped = tokens > 1
-        if grouped:
-            xe, idx, inverse = _gather_sort(xe, indices)
-        else:
-            idx = indices
-        gate_up = sw.gate_up(xe, idx, sorted_indices=grouped)
-        if kernels_available():
+
+        if tokens == 1:
+            idx = indices.astype(mx.uint32)
+            gate_up = sw.gate_up(xe, idx, sorted_indices=False)
+            if kernels_available():
+                act = softcapped_swiglu_fused(
+                    gate_up, self.inter, self.gate_cap, self.up_cap
+                )
+            else:
+                act = sw.activation(gate_up[..., self.inter :], gate_up[..., : self.inter])
+            out = sw.down_proj(act, idx, sorted_indices=False)
+            inverse = None
+        elif (
+            pairs < 4 * num_experts
+            and pairs <= 1024
+            and kernels_available()
+            and verify_gather_supported(sw.gate_up, x.dtype)
+            and verify_gather_supported(sw.down_proj, x.dtype)
+        ):
+            flat_pairs = indices.reshape(-1).astype(mx.uint32)
+            order = pair_order(flat_pairs)
+            gate_up = gather_qmv(sw.gate_up, x.reshape(tokens, -1), flat_pairs, eff_k, order)
             act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
+            out = gather_qmv(sw.down_proj, act, flat_pairs, 1, order)
+            inverse = identity_inverse(pairs)
         else:
-            act = sw.activation(gate_up[..., self.inter :], gate_up[..., : self.inter])
-        out = sw.down_proj(act, idx, sorted_indices=grouped)
+            x_tok, row_map, idx, inverse = sort_routes(xe, indices)
+            act = None
+            gate_up = None
+            nax_ok = (
+                kernels_available()
+                and isinstance(sw.gate_up, QuantizedSwitchLinear)
+                and isinstance(sw.down_proj, QuantizedSwitchLinear)
+                and getattr(sw.gate_up, "mode", "affine") == "affine"
+                and getattr(sw.down_proj, "mode", "affine") == "affine"
+            )
+            if nax_ok:
+                act = sorted_gather_qmm_softcapped_swiglu_nax(
+                    x_tok,
+                    sw.gate_up.weight,
+                    sw.gate_up.scales,
+                    sw.gate_up.biases,
+                    idx,
+                    group_size=sw.gate_up.group_size,
+                    bits=sw.gate_up.bits,
+                    gate_cap=self.gate_cap,
+                    up_cap=self.up_cap,
+                    row_map=row_map,
+                )
+                if act is None:
+                    gate_up = sorted_gather_qmm_nax(
+                        x_tok,
+                        sw.gate_up.weight,
+                        sw.gate_up.scales,
+                        sw.gate_up.biases,
+                        idx,
+                        group_size=sw.gate_up.group_size,
+                        bits=sw.gate_up.bits,
+                        row_map=row_map,
+                    )
+            if act is None:
+                if gate_up is None:
+                    gate_up = sw.gate_up(x_tok[row_map], idx, sorted_indices=True)
+                if kernels_available():
+                    act = softcapped_swiglu_fused(
+                        gate_up, self.inter, self.gate_cap, self.up_cap
+                    )
+                else:
+                    act = sw.activation(
+                        gate_up[..., self.inter :], gate_up[..., : self.inter]
+                    )
+            out = None
+            if nax_ok:
+                out = sorted_gather_qmm_nax(
+                    act,
+                    sw.down_proj.weight,
+                    sw.down_proj.scales,
+                    sw.down_proj.biases,
+                    idx,
+                    group_size=sw.down_proj.group_size,
+                    bits=sw.down_proj.bits,
+                )
+            if out is None:
+                out = sw.down_proj(act, idx, sorted_indices=True)
         if kernels_available():
             if tokens == 1 and sconv is not None:
                 state, cw, residual = sconv
@@ -1015,7 +1100,7 @@ class SparseMoE(nn.Module):
                     out.reshape(eff_k, x.shape[-1]), weights, state, cw, residual
                 )
                 return comb, nstate, None
-            if not grouped:
+            if inverse is None:
                 inverse = mx.arange(out.size // x.shape[-1], dtype=mx.uint32)
             if block_sconv is not None and 1 < tokens <= 16:
                 state, cw, residual, return_comb = block_sconv

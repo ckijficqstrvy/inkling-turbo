@@ -119,6 +119,7 @@ def run_accuracy_eval(
                 adaptive_draft=adaptive_draft,
                 min_tau_threshold=min_tau_threshold,
                 draft_head_bits=draft_head_bits,
+                chunk_size=runtime.chunk_size,
             ).text
         return generate(
             bundle,
@@ -126,6 +127,7 @@ def run_accuracy_eval(
             max_tokens=max_tokens,
             temperature=0.0,
             reasoning_effort="none",
+            chunk_size=runtime.chunk_size,
         ).text
 
     # 1. Math: word problem

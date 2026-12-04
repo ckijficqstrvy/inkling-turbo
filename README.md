@@ -9,7 +9,7 @@
 - [一、專案目的與前因後果](#一專案目的與前因後果)
 - [二、第一性原理：Apple M5 Roofline 物理牆推導](#二第一性原理apple-m5-roofline-物理牆推導)
 - [三、模型架構與整體推論管線](#三模型架構與整體推論管線)
-- [四、Phase 0 → Phase 4B 演進方法與核心做法](#四phase-0--phase-4b-演進方法與核心做法)
+- [四、Phase 0 → Phase 5 演進方法與核心做法](#四phase-0--phase-5-演進方法與核心做法)
 - [五、實機完整測試數據（Apple M5 24 GB）](#五實機完整測試數據apple-m5-24-gb)
 - [六、實測證偽／放棄方案與物理牆結論](#六實測證偽放棄方案與物理牆結論)
 - [七、快速開始與 CLI 使用指南](#七快速開始與-cli-使用指南)
@@ -100,7 +100,7 @@ flowchart TD
 
 ---
 
-## 四、Phase 0 → Phase 4B 演進方法與核心做法
+## 四、Phase 0 → Phase 5 演進方法與核心做法
 
 整個工程嚴格遵循「**先對齊數值，再寫算子融合、再疊加平行區塊草稿與 MoE 裁剪、最後以微秒級 Profiling 打穿瓶頸**」的紀律推進：
 
@@ -150,6 +150,12 @@ flowchart TD
 - **改良 EWMA + 雙溫度 Warmup**：修正 Code 場景第 22 步誤觸 fallback 問題（達成 `fallback_1tok_tokens = 0`，寫碼推升至 **`66.02 tok/s`**、數學達 **`74.52 tok/s`**）。
 - **零計算分層 `4→3→2-gram` Prompt Lookup**：直接在生成期從上下文擷取重複片語提出草稿，將 9.6K 長文 Decode 由 `31.53 tok/s` 大幅拉升至 **`42.87 tok/s`**（`τ=4.80`），Prefill 達 **`730.6 p/s`**。
 
+### Phase 5 — 整合 `oMLX` 無損 Metal 4 / M5 MoE 核心與最佳化 Chunked Prefill
+借鏡並改寫自開源推論引擎 [**oMLX v0.8.5**](https://github.com/jundot/omlx)（`Apache-2.0` 授權）專為 Apple Silicon 驗證區塊與 M5 NAX 打造的兩大 **100% 位元等價（Bit-Exact）無損核心**：
+- **Verify L2 快取專家聚合核**（[`src/inkling_turbo/kernels/moe_verify.py`](src/inkling_turbo/kernels/moe_verify.py)，改寫自 `omlx/patches/moe_verify_gather.py`）：針對 `tokens > 1` 且總對數 `< 4 * num_experts` 的投機驗證區塊（`L <= 8`），以 `pair_order` 在 GPU 上穩定依專家排序調度 threadgroup，讓共用專家的輸出 tile 連續命中 L2 cache，並直接寫回未排序順序（省去 `_gather_sort` / 兩次 `argsort` / 複製 `[P, 1, K]` 張量）。實測與原生 `gather_qmm(..., sorted_indices=False)` **bit-exact**（`L=8, k=5` MoE 算子從 `1.883 ms → 1.496 ms`）。
+- **M5 NAX 分段排序 MoE + `row_map` 原地讀取 + 融合 Softcapped SwiGLU Epilogue**（[`src/inkling_turbo/kernels/moe_nax.py`](src/inkling_turbo/kernels/moe_nax.py)，改寫自 `omlx/patches/m5_gather_qmm_nax.py` 與 `moe_routes.py`）：在 Prefill / 大批次階段透過 1-TG tile scan 切成單專家 `BM x 64` 瓦片交給 M5 NAX 矩陣單元運算，`row_map` 原地讀取 token 向量省去巨型激活複製，並加入專為 Inkling-2-Mini 客製的 softcapped SwiGLU epilogue（`EPI=4`），全程透過內建 Canary 自檢確保位元等價。
+- **Chunked Prefill `chunk_size` 預設升級為 `2048`**，並修補基準與評測腳本正確傳遞 `runtime.chunk_size`；實測 `k5_core3` 下 9.6K Prefill 推升至 **`922.3 p/s`**（`+46.5%`）、JSON 衝上 **`122.15 tok/s`**（`+55.6%`）、Math **`74.03 tok/s`**、Code **`69.65 tok/s`**、9.6K Decode **`54.19 tok/s`**，且無損 `top-8` 與 `k5_core3` 雙雙維持 **`10 / 10 PASS`**。
+
 ---
 
 ## 五、實機完整測試數據（Apple M5 24 GB）
@@ -157,20 +163,20 @@ flowchart TD
 測試環境：**Apple M5（24 GB Unified Memory）· macOS 27.3 · MLX `0.32.5`**  
 目標模型：`VisualInference/Inkling-2-Mini-MLX-3bit`（`11.593 GiB` → `d4h4` `11.076 GiB`）｜草稿模型：`incoai/Inkling-2-Mini-DFlash2`（4-bit trunk `0.416 GiB`）
 
-### 1. Phase 0 → Phase 4B 五大場景演進總表（對照 Strata `0.1.72`）
+### 1. Phase 0 → Phase 5 五大場景演進總表（對照 Strata `0.1.72`）
 
-| 場景 | Strata `0.1.72` | Phase 0 | Phase 1c (`d4h4`) | Phase 2 (`b=8`) | Phase 3A (`k5_core3`) | Phase 3B (`k5_core3`) | Phase 4 (`k5_core3`) | Phase 4B (`k5_core3`) | Peak Metal |
+| 場景 | Strata `0.1.72` | Phase 0 | Phase 1c (`d4h4`) | Phase 2 (`b=8`) | Phase 3A (`k5_core3`) | Phase 4 (`k5_core3`) | **Phase 5 無損 `k8`** | **Phase 5 (`k5_core3`)** | Peak Metal |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **繁中日常 (`t=1.0`)** | 32.7–32.9 tok/s | 15.77 | 32.62 | 14.34 (`τ=1.86`) | 41.17 (`τ=2.00`) | 35.19 (`τ=2.00`) | **41.40** (`τ=1.67`) | 35.76 (`τ=1.67`) | 11.92 GiB |
-| **寫碼 (`t=0.2`)** | 32.8–32.9 tok/s | 16.54 | 32.85 | 40.88 (`τ=5.22`) | 62.16 (`τ=5.57`) | 39.52 (`τ=4.68`) | **66.02** (`τ=5.22`) | 51.74 (`τ=4.92`) | 11.92 GiB |
-| **數學 (`t=0.0`)** | 32.3–32.5 tok/s | 15.69 | 34.48 | 39.38 (`τ=5.04`) | 65.38 (`τ=5.67`) | 58.75 (`τ=5.67`) | **74.52** (`τ=5.67`) | 69.39 (`τ=5.67`) | 11.93 GiB |
-| **JSON 輸出 (`t=0.0`)** | — | 16.35 | 35.11 | 64.79 (`τ=7.36`) | **97.46** (`τ=7.27`) | 68.42 (`τ=7.27`) | 78.20 (`τ=7.18`) | 75.73 (`τ=7.18`) | 11.93 GiB |
-| **9.6K 長文 Prefill** | 477.9 p/s | 197.0 | 556.2 | 525.4 | 715.9 | 662.3 | **730.6 p/s** | 631.8 p/s | 13.06 GiB |
-| **9.6K 長文 Decode** | 29.2–29.5 tok/s | 13.14 | 22.04 | 29.71 (`τ=4.33`) | 31.53 (`τ=2.75`) | 30.97 (`τ=2.75`) | **42.87** (`τ=4.80`) | 39.16 (`τ=4.80`) | 13.06 GiB |
+| **繁中日常 (`t=1.0`)** | 32.7–32.9 tok/s | 15.77 | 32.62 | 14.34 (`τ=1.86`) | 41.17 (`τ=2.00`) | **41.40** (`τ=1.67`) | 31.70 (`τ=2.67`) | **39.89** (`τ=1.67`) | 11.92 GiB |
+| **寫碼 (`t=0.2`)** | 32.8–32.9 tok/s | 16.54 | 32.85 | 40.88 (`τ=5.22`) | 62.16 (`τ=5.57`) | 66.02 (`τ=5.22`) | 52.36 (`τ=5.57`) | **69.65** (`τ=4.92`) | 11.92 GiB |
+| **數學 (`t=0.0`)** | 32.3–32.5 tok/s | 15.69 | 34.48 | 39.38 (`τ=5.04`) | 65.38 (`τ=5.67`) | **74.52** (`τ=5.67`) | 30.90 (`τ=1.67`) | **74.03** (`τ=5.67`) | 11.93 GiB |
+| **JSON 輸出 (`t=0.0`)** | — | 16.35 | 35.11 | 64.79 (`τ=7.36`) | 97.46 (`τ=7.27`) | 78.20 (`τ=7.18`) | 67.51 (`τ=6.23`) | **122.15** (`τ=7.18`) | 11.93 GiB |
+| **9.6K 長文 Prefill** | 477.9 p/s | 197.0 | 556.2 | 525.4 | 715.9 | 730.6 p/s | **720.1 p/s** | **922.3 p/s** | 13.72–13.73 GiB |
+| **9.6K 長文 Decode** | 29.2–29.5 tok/s | 13.14 | 22.04 | 29.71 (`τ=4.33`) | 31.53 (`τ=2.75`) | 42.87 (`τ=4.80`) | 49.03 (`τ=6.50`) | **54.19** (`τ=4.80`) | 13.72–13.73 GiB |
 | **10 項精度評測** | Baseline | **10 / 10** | **10 / 10** | **10 / 10** | **10 / 10** | **10 / 10** | **10 / 10** | **10 / 10** | — |
 
 > [!NOTE]
-> 所有階段完整 JSON 與 Markdown 原始報告均保留於 [`benchmarks/results/`](benchmarks/results/)。其中 **Phase 4** 在端到端 5 場景全面奪冠（`繁中 41.40 / 寫碼 66.02 / 數學 74.52 / 9.6K Decode 42.87 tok/s / 9.6K Prefill 730.6 p/s`）；**Phase 4B** 新增了 `swa_sconv_attn_prep_block` 與分層 `4→3→2-gram` lookup，在個別微算子延遲進一步壓低，但受限於緊湊機身熱時脈波動與 block 核暫存器壓力，短序列總牆上時間略低於 Phase 4 的峰值紀錄。
+> 所有階段完整 JSON 與 Markdown 原始報告均保留於 [`benchmarks/results/`](benchmarks/results/)（包含 Phase 5 的 `phase5_lossless_k8`、`phase5_k5_core3` 與雙組 `10/10` 準確率報告）。Phase 5 透過 `oMLX` 無損算子融合＋`chunk_size=2048`，將核心 `k5_core3` 的 **JSON 推上 `122.15 tok/s`、寫碼推上 `69.65 tok/s`、9.6K 長文 Prefill 推進至 `922.3 p/s`、Decode 推進至 `54.19 tok/s`**，並使完全無剪枝的 **`k8` 長文表現（`720.1 p/s / 49.03 tok/s`）也大幅超越早期全部設定**。
 
 ### 2. 精度與數值退化實測（525 tokens 跨 4 領域，對照原生 Full-k8 基線）
 
@@ -227,7 +233,7 @@ flowchart TD
 
 ### 誠實的物理結論：距離「全場景 90+ tok/s」還差哪最後一哩路？
 在 Apple M5 `153 GB/s` 的物理牆下：
-- 目前我們已在低/中熵與長文結構化場景逼近或突破極限：**JSON `78.2–97.5 tok/s`、Math `74.5 tok/s`、Code `66.0 tok/s`、9.6K Decode `42.9 tok/s`（較 Strata `+46%`）、9.6K Prefill `730.6 p/s`（較 Strata `+53%`）、繁中日常 `41.4 tok/s`（較 Strata `+26%`）**，且記憶體壓在 `11.9–13.1 GiB`、`10/10` 全過。
+- 目前我們已在低/中熵與長文結構化場景全面超車或突破極限：**JSON `122.15 tok/s`、Math `74.03–74.52 tok/s`、Code `69.65 tok/s`、9.6K Decode `54.19 tok/s`（較 Strata `+85%`）、9.6K Prefill `922.3 p/s`（較 Strata `+93%`）、繁中日常 `39.89–41.40 tok/s`（較 Strata `+22–26%`）**，且記憶體壓在 `11.9–13.7 GiB`、`10/10` 全過。
 - 繁體中文（`t=1.0`）單靠純算子與運行期技巧已碰觸邊際極限——瓶頸主因在於 **DFlash 2 繁中 `τ` 僅約 `1.67–2.31`**（高隨機採樣下區塊擴散猜中率不足以攤平 K=8 驗證成本，因而觸發 1-token fallback 退回單 token `~41 tok/s` 物理牆）。
 - 若要讓**繁體中文、寫碼、數學與長文全數穩站 `90+ tok/s`**，下一步必須走「訓練級」突破：
   1. 使用大規模（10,000–50,000 筆繁中＋程式碼軌跡）重新蒸餾/預訓練 `DFlash 2`，把繁中接受長度從 `2.0` 推升至 **`≥ 5.0`**；
@@ -311,6 +317,8 @@ inkling-turbo/
 │       ├── conv.py             # short_conv (4-tap), dynamic_conv
 │       ├── depth.py            # depth_mix, attention_residual, message_gates
 │       ├── moe.py              # route_decode, softcapped_swiglu_fused, combine_routes_sconv_*
+│       ├── moe_nax.py          # M5 NAX segmented sorted gather, row_map, Softcapped SwiGLU epilogue (Apache-2.0)
+│       ├── moe_verify.py       # Verify-block L2-cache expert-ordered affine QMV (Apache-2.0)
 │       └── draft.py            # vocab_top16_fused, candidate_select_path_fused
 ├── benchmarks/
 │   ├── speed_bench.py          # 5 場景測速腳本
@@ -318,17 +326,18 @@ inkling-turbo/
 │   ├── profile_decode.py       # 細顆粒微算子延遲拆解工具
 │   ├── calibrate_phase3.py     # Phase 3A VarLoop / MoE top-k 帕累托校準
 │   ├── calibrate_phase3b.py    # Phase 3B Top-p / Pass-3 校準
-│   └── results/                # Phase 0 → Phase 4B 實測數據 JSON 與 Markdown 報告
+│   └── results/                # Phase 0 → Phase 5 實測數據 JSON 與 Markdown 報告
 ├── scripts/
 │   └── distill_dflash2.py      # DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
 └── tests/
     ├── test_env_config.py      # .env 解析、優先序與 CLI 預設覆寫測試
+    ├── test_phase5_omlx_kernels.py # Phase 5 moe_verify & moe_nax 位元等價測試
     └── ...                     # 數值對齊、O(1) 回滾與 Metal kernel 回歸測試
 ```
 
 ### 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`35 passed in 156.09s`**（涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_env_config`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`）：
+最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`80 passed in 162.10s`**（涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_env_config`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`、`test_phase5_omlx_kernels`）：
 
 ```bash
 .venv/bin/pytest tests/ -v

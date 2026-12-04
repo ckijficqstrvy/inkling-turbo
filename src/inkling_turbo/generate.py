@@ -108,7 +108,7 @@ def prefill_prompt(
     bundle: LoadedBundle,
     prompt_ids: list[int],
     cache: Inkling2Cache,
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
 ) -> mx.array:
     """Chunked prefill returning logits of shape [1, 1, V] for the final prompt token."""
     total = len(prompt_ids)
@@ -140,7 +140,7 @@ def stream_generate(
     temperature: float = 0.0,
     top_p: float = 0.95,
     reasoning_effort: str | float = "none",
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
     stop_on_end_message: bool = True,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (token_id, text_piece, final_result_or_none) with async-pipelined MLX decode."""
@@ -222,7 +222,7 @@ def generate(
     temperature: float = 0.0,
     top_p: float = 0.95,
     reasoning_effort: str | float = "none",
-    chunk_size: int = 512,
+    chunk_size: int = 2048,
 ) -> GenerationResult:
     final: Optional[GenerationResult] = None
     for _, _, res in stream_generate(
