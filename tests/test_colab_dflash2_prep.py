@@ -49,9 +49,58 @@ def test_colab_notebook_valid_nbformat() -> None:
     assert all("".join(c["source"]).strip() for c in code_cells)
     full_src = "\n".join("".join(c["source"]) for c in data["cells"])
     assert "dflash2_zhtw_finetune.py" in full_src
+    assert "free -h && df -h /content" in full_src
     assert "--stage generate" in full_src
     assert "--stage extract" in full_src
+    assert "--shard-dtype int8" in full_src
     assert "--stage train" in full_src
+    assert "--max-cached-shards" in full_src
+
+
+def test_hidden_int8_shard_roundtrip(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    from safetensors.torch import save_file
+
+    from dflash2_zhtw_finetune import (
+        _ShardSampleStore,
+        _collate_anchor_batch,
+        _dequantize_hidden_int8,
+        _quantize_hidden_int8,
+    )
+
+    torch.manual_seed(7)
+    scales = torch.tensor([1.0, 50.0, 0.2, 10.0], dtype=torch.float32).view(1, 4, 1)
+    raw = (torch.randn(16, 4, 64) * scales).reshape(16, 256).to(torch.bfloat16)
+    q, sc = _quantize_hidden_int8(raw, n_layers=4)
+    assert q.dtype == torch.int8
+    assert sc.dtype == torch.float16 and sc.shape == (16, 4)
+
+    dq = _dequantize_hidden_int8(q, sc)
+    assert dq.dtype == torch.bfloat16 and dq.shape == raw.shape
+    rel_err = ((dq.float() - raw.float()).abs().mean() / raw.float().abs().mean()).item()
+    assert rel_err < 0.015
+
+    split_dir = tmp_path / "train"
+    split_dir.mkdir(parents=True)
+    save_file(
+        {
+            "s0000.token_ids": torch.arange(16, dtype=torch.int32),
+            "s0000.target_hidden": q,
+            "s0000.target_hidden_scale": sc,
+            "s0000.top16_ids": torch.zeros((10, 16), dtype=torch.int32),
+            "s0000.top16_logits": torch.zeros((10, 16), dtype=torch.float16),
+            "s0000.meta": torch.tensor([6, 0, 1, 0], dtype=torch.int32),
+        },
+        str(split_dir / "shard_0000.safetensors"),
+    )
+    store = _ShardSampleStore(split_dir, max_cached_shards=2)
+    rec = store.get(0)
+    assert rec["target_hidden"].dtype == torch.int8
+    batch = _collate_anchor_batch([(rec, 6)], mask_id=200056, block_size=8, max_ctx=8, device=torch.device("cpu"))
+    assert batch["ctx_hidden"].dtype == torch.bfloat16
+    assert batch["ctx_hidden"].shape == (1, 6, 256)
+    max_diff = (batch["ctx_hidden"][0] - dq[:6]).abs().max().item()
+    assert max_diff == 0.0
 
 
 def test_dflash2_pytorch_mlx_key_and_forward_parity() -> None:

@@ -158,6 +158,24 @@ def stage_generate(args: argparse.Namespace) -> None:
                 )
 
 
+def _quantize_hidden_int8(h: torch.Tensor, n_layers: int = 4) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize concatenated `[T, n_layers * H]` target hidden states per-token per-layer to INT8."""
+    t_len, flat_dim = h.shape
+    h_f = h.float().reshape(t_len, n_layers, flat_dim // n_layers)
+    amax = h_f.abs().amax(dim=-1, keepdim=True)
+    scale = (amax / 127.0).clamp(min=1e-6)
+    q = torch.round(h_f / scale).clamp(-127, 127).to(torch.int8).reshape(t_len, flat_dim).contiguous()
+    return q, scale.squeeze(-1).to(torch.float16).contiguous()
+
+
+def _dequantize_hidden_int8(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    """Dequantize `[T, n_layers * H]` INT8 hidden states using `[T, n_layers]` FP16 scales."""
+    t_len, flat_dim = q.shape
+    n_layers = scale.shape[-1]
+    dq = q.reshape(t_len, n_layers, flat_dim // n_layers).float() * scale.float().unsqueeze(-1)
+    return dq.reshape(t_len, flat_dim).to(torch.bfloat16)
+
+
 def _extract_split(
     teacher: Inkling2TeacherPT,
     traj_path: Path,
@@ -168,6 +186,7 @@ def _extract_split(
     shard_size: int,
     batch_size: int,
     top_k: int,
+    shard_dtype: str = "int8",
 ) -> int:
     records = _load_jsonl(traj_path)
     usable = []
@@ -222,7 +241,13 @@ def _extract_split(
 
                 key_pre = f"s{local_idx:04d}"
                 tensors[f"{key_pre}.token_ids"] = torch.tensor(r["full_ids"], dtype=torch.int32)
-                tensors[f"{key_pre}.target_hidden"] = target_hidden[bi, :total_l].cpu().to(torch.bfloat16).contiguous()
+                th_slice = target_hidden[bi, :total_l]
+                if shard_dtype == "int8":
+                    q_h, s_h = _quantize_hidden_int8(th_slice)
+                    tensors[f"{key_pre}.target_hidden"] = q_h.cpu()
+                    tensors[f"{key_pre}.target_hidden_scale"] = s_h.cpu()
+                else:
+                    tensors[f"{key_pre}.target_hidden"] = th_slice.cpu().to(torch.bfloat16).contiguous()
                 tensors[f"{key_pre}.top16_ids"] = top_ids[0].cpu()
                 tensors[f"{key_pre}.top16_logits"] = top_vals[0].cpu()
                 is_zh = 1 if str(r["domain"]).startswith("zh_tw") else 0
@@ -266,6 +291,7 @@ def stage_extract(args: argparse.Namespace) -> None:
             shard_size=args.shard_size,
             batch_size=args.extract_batch_size,
             top_k=16,
+            shard_dtype=args.shard_dtype,
         )
     if train_traj.exists():
         _extract_split(
@@ -277,13 +303,14 @@ def stage_extract(args: argparse.Namespace) -> None:
             shard_size=args.shard_size,
             batch_size=args.extract_batch_size,
             top_k=16,
+            shard_dtype=args.shard_dtype,
         )
 
 
 class _ShardSampleStore:
     """Memory-bounded LRU cache over extracted safetensors shards."""
 
-    def __init__(self, split_dir: Path, max_cached_shards: int = 8) -> None:
+    def __init__(self, split_dir: Path, max_cached_shards: int = 4) -> None:
         self.split_dir = split_dir
         self.max_cached_shards = max_cached_shards
         self._cache: OrderedDict[Path, dict[str, torch.Tensor]] = OrderedDict()
@@ -319,7 +346,7 @@ class _ShardSampleStore:
     def get(self, idx: int) -> dict[str, torch.Tensor | int | bool | float]:
         sf, pre, p_len, total_len, is_zh, temp = self.index[idx]
         d = self._load_shard(sf)
-        return {
+        rec: dict[str, Any] = {
             "token_ids": d[f"{pre}.token_ids"],
             "target_hidden": d[f"{pre}.target_hidden"],
             "top16_ids": d[f"{pre}.top16_ids"],
@@ -329,6 +356,10 @@ class _ShardSampleStore:
             "is_zh": is_zh,
             "temperature": temp,
         }
+        scale_key = f"{pre}.target_hidden_scale"
+        if scale_key in d:
+            rec["target_hidden_scale"] = d[scale_key]
+        return rec
 
 
 def _collate_anchor_batch(
@@ -354,6 +385,9 @@ def _collate_anchor_batch(
         gen_off = anchor - p_len
         ctx_start = max(0, anchor - max_ctx)
         ch = rec["target_hidden"][ctx_start:anchor]  # [C_i, 4*H]
+        th_scale = rec.get("target_hidden_scale")
+        if th_scale is not None:
+            ch = _dequantize_hidden_int8(ch, th_scale[ctx_start:anchor])
         ctxs.append(ch)
         ctx_lens.append(ch.shape[0])
 
@@ -529,8 +563,8 @@ def stage_train(args: argparse.Namespace) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    train_store = _ShardSampleStore(shard_root / "train")
-    val_store = _ShardSampleStore(shard_root / "val")
+    train_store = _ShardSampleStore(shard_root / "train", max_cached_shards=args.max_cached_shards)
+    val_store = _ShardSampleStore(shard_root / "val", max_cached_shards=max(2, args.max_cached_shards // 2))
     if not train_store.index or not val_store.index:
         raise RuntimeError(f"Empty train/val shards under {shard_root}. Run --stage extract first.")
 
@@ -693,6 +727,7 @@ def main() -> None:
     parser.add_argument("--max-seq-len", type=int, default=640)
     parser.add_argument("--shard-size", type=int, default=250)
     parser.add_argument("--extract-batch-size", type=int, default=4)
+    parser.add_argument("--shard-dtype", choices=["int8", "bf16"], default="int8")
 
     # Stage 3 (draft training)
     parser.add_argument("--mode", choices=["full", "lora"], default="full")
@@ -706,6 +741,7 @@ def main() -> None:
     parser.add_argument("--zh-ratio", type=float, default=0.65)
     parser.add_argument("--pos-decay", type=float, default=0.15)
     parser.add_argument("--val-every", type=int, default=250)
+    parser.add_argument("--max-cached-shards", type=int, default=4)
     parser.add_argument("--freeze-convs", action="store_true")
     parser.add_argument("--train-codebooks", action="store_true")
     parser.add_argument("--no-resume", action="store_true")
