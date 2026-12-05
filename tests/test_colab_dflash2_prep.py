@@ -55,6 +55,10 @@ def test_colab_notebook_valid_nbformat() -> None:
     assert "--shard-dtype int8" in full_src
     assert "--stage train" in full_src
     assert "--max-cached-shards" in full_src
+    colab_meta = data["metadata"].get("colab", {})
+    assert "machine_shape" not in colab_meta
+    assert "gpuType" not in colab_meta
+    assert "accelerator" not in data["metadata"]
 
 
 def test_hidden_int8_shard_roundtrip(tmp_path: Path) -> None:
