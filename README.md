@@ -296,7 +296,33 @@ cp .env.example .env
 
 ---
 
-## 八、DFlash 2 繁體中文蒸餾準備（Colab G4 / CUDA 三階段）
+## 八、原生 Swift macOS 控制台與多協定 Agent / Magpie 閘道
+
+為取代瀏覽器 WebView 佔用，本專案內建輕量化原生 SwiftUI macOS 應用程式 [**`Inkling Turbo 控制台.app`**](app/InklingTurboConsole/)（Apple Silicon 發行版約 `2.0 MB`），搭配零 MLX 相依的背景守護程式（`inkling-turbo daemon`）與獨立 MLX 引擎行程（`inkling-turbo engine`）：
+
+### 1. 編譯與啟動控制台 App
+
+```bash
+./scripts/build_macos_app.sh
+open "Inkling Turbo 控制台.app"
+```
+
+或使用無頭背景伺服器模式（自動開啟閘道＋預載模型）：
+
+```bash
+.venv/bin/inkling-turbo serve --control-port 18088
+```
+
+### 2. 核心功能與極低資源設計
+- **完全隔離推論記憶體**：Swift 控制台與 `daemon`（`127.0.0.1:18088`）皆不載入 MLX / Metal，按「停止引擎」即完整結束 `engine` 子行程並 100% 歸還統一記憶體；視窗最小化／隱藏即自動暫停輪詢。
+- **三選一安全關閉對話框**：按關閉可選擇「取消」、「僅關閉控制台（保留背景服務與 MenuBar 狀態列）」或「停止引擎與閘道並關閉」。
+- **掛載參數與一鍵預設**：支援 `8K / 16K / 32K / 64K / 128K` 上下文長度調整（附即時 Metal 記憶體預估）、Base / DFlash 2 模型切換、`dense_bits` / `head_bits` / `chunk_size` / `block_size` / `adaptive_draft` / `moe_top_k` / `fuse` / `caffeinate` 防休眠調校。
+- **對外多協定閘道（預設 `:11435`）**：支援 **OpenAI / Magpie**（`/v1/models` 含完整 `supported_reasoning_levels`、`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/props`）、**Ollama**（`/api/tags`、`/api/ps`、`/api/show`、`/api/chat`、`/api/generate`）與 **Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`），可選 `127.0.0.1`、Tailscale IP 或 `0.0.0.0`、API Key 保護、JIT 自動喚醒、閒置自動卸載與 7 級全域思考政策。
+- **完整可觀測性（不含測試頁籤）**：即時顯示引擎相位（`idle / prefill / decode`）、Metal 4 Active/Peak/Cache 記憶體、系統 `vm_stat`、Decode `tok/s` 與 Metal 趨勢圖、Prometheus `/metrics`、最近 100 筆請求追蹤與即時日誌過濾。
+
+---
+
+## 九、DFlash 2 繁體中文蒸餾準備（Colab G4 / CUDA 三階段）
 
 針對繁體中文長句與程式碼領域的 DFlash 2 草稿微調，套件庫已包含資料前處理腳本與可直接遷移至 Google Colab（推薦 **G4 96 GB / A100**）執行的 PyTorch / CUDA 三階段蒸餾程式：
 
@@ -312,14 +338,18 @@ cp .env.example .env
 
 ---
 
-## 九、專案結構與自動化測試
+## 十、專案結構與自動化測試
 
 ```text
 inkling-turbo/
 ├── .env.example                # 環境變數、目錄路徑與推論預設範本
+├── app/InklingTurboConsole/    # 原生 SwiftUI macOS 14+ 控制台 App（Package.swift + SwiftUI Views）
 ├── src/inkling_turbo/
-│   ├── cli.py                  # CLI 入口 (--env-file / info / chat / bench / eval)
+│   ├── cli.py                  # CLI 入口 (info / chat / bench / eval / engine / daemon / serve)
 │   ├── config.py               # Inkling-2-Mini (inkling2_loop) 與 RuntimeConfig 規格
+│   ├── dialect.py              # Inkling channel/tool 解析器、7 級思考正規化與 SSRF 防護
+│   ├── engine_server.py        # 獨立 MLX/Metal 推論引擎行程與 /health /metrics 端點
+│   ├── gateway.py              # 零 MLX 四協定 Agent/Magpie 閘道、JIT 喚醒與控制守護程式
 │   ├── env.py                  # 集中式 .env 解析與預設參數載入模組
 │   ├── loader.py               # 純文字選擇性載入與執行期 d4h4 混合量化
 │   ├── model.py                # 48-visit Looped Transformer、MoE 排序與融合調度
@@ -347,10 +377,12 @@ inkling-turbo/
 │   ├── dflash2_zhtw_finetune.py    # generate → extract → train 三階段 Colab 斷點續訓腳本
 │   └── dflash2_zhtw_finetune.ipynb # Colab G4 (96 GB) / A100 / L4 開箱即用 Notebook
 ├── scripts/
+│   ├── build_macos_app.sh      # 編譯 Swift 控制台並封裝簽署 Inkling Turbo 控制台.app
 │   ├── distill_dflash2.py      # 本機 MLX DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
 │   └── prepare_dflash2_dataset.py  # 繁中 / Code / Math / JSON 語料下載清理與去污管線
 └── tests/
     ├── test_env_config.py      # .env 解析、優先序與 CLI 預設覆寫測試
+    ├── test_server_gateway.py  # Channel 解析、SSRF 防護、四協定 Magpie 閘道與遙測 API 測試
     ├── test_colab_dflash2_prep.py  # 資料清理去污、Notebook 格式與 PyTorch/MLX 對齊測試
     ├── test_phase5_omlx_kernels.py # Phase 5 moe_verify & moe_nax 位元等價測試
     └── ...                     # 數值對齊、O(1) 回滾與 Metal kernel 回歸測試
@@ -358,7 +390,7 @@ inkling-turbo/
 
 ### 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`80 passed, 2 skipped in 111.03s`**（兩項 skipped 分別為選配的本地蒸餾檢查點測試，以及本機精簡 `.venv` 未安裝 PyTorch 時跳過的 PyTorch/MLX 對齊測試 — 該項已於臨時 PyTorch 環境以 `3 passed` 並對實權重驗證通過）：
+最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`84 passed, 3 skipped in 138.62s`**（3 項 skipped 分別為選配的本地蒸餾檢查點測試，以及本機精簡 `.venv` 未安裝 PyTorch 時跳過的兩項 PyTorch 驗證測試 — 該兩項皆已於獨立驗證環境通過）：
 
 ```bash
 .venv/bin/pytest tests/ -v

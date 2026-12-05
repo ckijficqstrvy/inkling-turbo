@@ -6,6 +6,7 @@ import json
 import re
 import resource
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
@@ -13,8 +14,18 @@ from typing import Any, Iterator, Optional
 import jinja2
 import mlx.core as mx
 
+import numpy as np
+
 from .cache import Inkling2Cache
+from .dialect import extract_message_images
 from .loader import LoadedBundle
+from .vision import (
+    build_chunk_inputs_embeds,
+    count_image_grid_tokens,
+    decode_image_bytes,
+    decode_image_uri,
+    preprocess_images,
+)
 
 
 STOP_TOKEN_IDS = {200006, 199999}  # <|content_model_end_sampling|>, <|endoftext|>
@@ -56,6 +67,7 @@ def render_chat_prompt(
     messages: list[dict[str, Any]],
     reasoning_effort: str | float = "none",
     add_generation_prompt: bool = True,
+    tools: Optional[list[dict[str, Any]]] = None,
 ) -> str:
     env = jinja2.Environment(autoescape=False)
     env.filters["tojson"] = lambda v, **kw: json.dumps(
@@ -67,11 +79,11 @@ def render_chat_prompt(
     rendered = tmpl.render(
         messages=messages,
         reasoning_effort=reasoning_effort,
-        tools=None,
+        tools=tools or None,
     )
     if add_generation_prompt:
         is_none = str(reasoning_effort).strip().lower() in ("none", "0", "0.0", "off", "false")
-        rendered += MODEL_ROLE_PREFIX if is_none else "<|message_model|>"
+        rendered += MODEL_ROLE_PREFIX if (is_none and not tools) else "<|message_model|>"
     return rendered
 
 
@@ -104,19 +116,133 @@ def sample_next_token(
     return mx.random.categorical(scaled)
 
 
+def _expand_image_tokens(
+    prompt_ids: list[int], image_grid_thw: np.ndarray, image_token_id: int
+) -> list[int]:
+    expanded: list[int] = []
+    img_idx = 0
+    n_imgs = int(image_grid_thw.shape[0])
+    for tid in prompt_ids:
+        if tid == image_token_id:
+            if img_idx >= n_imgs:
+                raise ValueError("Image placeholder count in template exceeds decoded image count")
+            cnt = int(image_grid_thw[img_idx].prod())
+            expanded.extend([image_token_id] * cnt)
+            img_idx += 1
+        else:
+            expanded.append(tid)
+    if img_idx != n_imgs:
+        raise ValueError(
+            f"Image placeholder count ({img_idx}) does not match decoded images ({n_imgs})"
+        )
+    return expanded
+
+
+def count_expanded_prompt_tokens(
+    bundle: LoadedBundle,
+    messages: list[dict[str, Any]],
+    *,
+    reasoning_effort: str | float = "none",
+    tools: Optional[list[dict[str, Any]]] = None,
+    vision_max_side: int = 1280,
+    allow_local_image_paths: bool = False,
+) -> int:
+    """Compute exact prompt token count including expanded visual token slots without running ViT."""
+    prompt_text = render_chat_prompt(
+        bundle.chat_template, messages, reasoning_effort=reasoning_effort, tools=tools
+    )
+    base_len = len(bundle.tokenizer.encode(prompt_text).ids)
+    image_uris = extract_message_images(messages)
+    if not image_uris:
+        return base_len
+    if bundle.vision is None or bundle.config.vision_config is None:
+        return base_len
+    vc = bundle.config.vision_config
+    extra = 0
+    for uri in image_uris:
+        raw = decode_image_uri(uri, allow_local_paths=allow_local_image_paths)
+        t, r, c = count_image_grid_tokens(
+            raw,
+            patch_size=vc.native_patch_size,
+            merge_size=vc.adapter_merge_size,
+            max_side=vision_max_side,
+        )
+        extra += (t * r * c) - 1
+    return base_len + extra
+
+
+def prepare_multimodal_prompt(
+    bundle: LoadedBundle,
+    messages: list[dict[str, Any]],
+    *,
+    reasoning_effort: str | float = "none",
+    tools: Optional[list[dict[str, Any]]] = None,
+    vision_max_side: int = 1280,
+    allow_local_image_paths: bool = False,
+) -> tuple[list[int], Optional[mx.array]]:
+    """Render prompt, decode/encode images if present, and expand visual token slots."""
+    prompt_text = render_chat_prompt(
+        bundle.chat_template, messages, reasoning_effort=reasoning_effort, tools=tools
+    )
+    prompt_ids = bundle.tokenizer.encode(prompt_text).ids
+    image_uris = extract_message_images(messages)
+    if not image_uris:
+        return prompt_ids, None
+
+    if bundle.vision is None or bundle.config.vision_config is None:
+        raise ValueError(
+            "vision_disabled: 引擎目前未啟用視覺模組，請在控制台開啟「接入視覺模組」或加上 --vision 後重啟引擎。"
+        )
+
+    vc = bundle.config.vision_config
+    decoded_imgs = [
+        decode_image_bytes(decode_image_uri(uri, allow_local_paths=allow_local_image_paths))
+        for uri in image_uris
+    ]
+    pixel_values, image_grid_thw = preprocess_images(
+        decoded_imgs,
+        patch_size=vc.native_patch_size,
+        merge_size=vc.adapter_merge_size,
+        max_side=vision_max_side,
+    )
+    del decoded_imgs
+
+    expanded_ids = _expand_image_tokens(
+        prompt_ids, image_grid_thw, int(bundle.config.image_token_id)
+    )
+    image_embeds = bundle.vision(pixel_values, image_grid_thw)
+    mx.eval(image_embeds)
+    del pixel_values
+    mx.clear_cache()
+    return expanded_ids, image_embeds
+
+
 def prefill_prompt(
     bundle: LoadedBundle,
     prompt_ids: list[int],
     cache: Inkling2Cache,
     chunk_size: int = 2048,
+    image_embeds: Optional[mx.array] = None,
 ) -> mx.array:
     """Chunked prefill returning logits of shape [1, 1, V] for the final prompt token."""
     total = len(prompt_ids)
     last_logits: Optional[mx.array] = None
+    img_cursor = 0
+    image_token_id = int(bundle.config.image_token_id)
     for start in range(0, total, chunk_size):
         chunk = prompt_ids[start : start + chunk_size]
-        x = mx.array([chunk], dtype=mx.int32)
-        last_logits = bundle.model(x, cache=cache, last_only=True)
+        if image_embeds is not None and image_token_id in chunk:
+            chunk_embeds, img_cursor = build_chunk_inputs_embeds(
+                bundle.model.model.embed,
+                chunk,
+                image_embeds,
+                img_cursor,
+                image_token_id=image_token_id,
+            )
+            last_logits = bundle.model(cache=cache, last_only=True, inputs_embeds=chunk_embeds)
+        else:
+            x = mx.array([chunk], dtype=mx.int32)
+            last_logits = bundle.model(x, cache=cache, last_only=True)
         to_eval: list[mx.array] = [last_logits]
         for v in cache.visits:
             if v.kv.keys is not None:
@@ -127,7 +253,7 @@ def prefill_prompt(
                 if st is not None:
                     to_eval.append(st)
         mx.eval(*to_eval)
-        if total > chunk_size:
+        if total > chunk_size or image_embeds is not None:
             mx.clear_cache()
     assert last_logits is not None
     return last_logits
@@ -142,19 +268,38 @@ def stream_generate(
     reasoning_effort: str | float = "none",
     chunk_size: int = 2048,
     stop_on_end_message: bool = True,
+    tools: Optional[list[dict[str, Any]]] = None,
+    skip_special_tokens: bool = True,
+    max_context: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
+    vision_max_side: int = 1280,
+    allow_local_image_paths: bool = False,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (token_id, text_piece, final_result_or_none) with async-pipelined MLX decode."""
-    prompt_text = render_chat_prompt(
-        bundle.chat_template, messages, reasoning_effort=reasoning_effort
-    )
-    prompt_ids = bundle.tokenizer.encode(prompt_text).ids
-
     mx.clear_cache()
     mx.reset_peak_memory()
+    prompt_ids, image_embeds = prepare_multimodal_prompt(
+        bundle,
+        messages,
+        reasoning_effort=reasoning_effort,
+        tools=tools,
+        vision_max_side=vision_max_side,
+        allow_local_image_paths=allow_local_image_paths,
+    )
+    if max_context is not None:
+        if len(prompt_ids) >= max_context:
+            raise ValueError(
+                f"context_length_exceeded: prompt has {len(prompt_ids)} tokens, limit is {max_context}"
+            )
+        max_tokens = min(max_tokens, max(1, max_context - len(prompt_ids)))
+
     cache = bundle.model.make_cache()
 
     t_start = time.perf_counter()
-    logits = prefill_prompt(bundle, prompt_ids, cache, chunk_size=chunk_size)
+    logits = prefill_prompt(
+        bundle, prompt_ids, cache, chunk_size=chunk_size, image_embeds=image_embeds
+    )
+    image_embeds = None
     first_tok = sample_next_token(logits, temperature=temperature, top_p=top_p)
     mx.eval(first_tok)
     t_first = time.perf_counter()
@@ -166,6 +311,8 @@ def stream_generate(
 
     curr_tok = first_tok
     for step in range(max_tokens):
+        if cancel_event is not None and cancel_event.is_set():
+            break
         # Launch next step asynchronously before Python detokenizes current token.
         next_tok: Optional[mx.array] = None
         if step + 1 < max_tokens:
@@ -180,7 +327,9 @@ def stream_generate(
             break
 
         generated_ids.append(tok_id)
-        decoded_so_far = bundle.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        decoded_so_far = bundle.tokenizer.decode(
+            generated_ids, skip_special_tokens=skip_special_tokens
+        )
         if "\ufffd" in decoded_so_far[emitted_len:]:
             piece = ""
         else:
@@ -196,7 +345,9 @@ def stream_generate(
     t_end = time.perf_counter()
     decode_time = max(t_end - decode_start, 1e-9)
     n_gen = len(generated_ids)
-    full_text = bundle.tokenizer.decode(generated_ids, skip_special_tokens=True)
+    full_text = bundle.tokenizer.decode(
+        generated_ids, skip_special_tokens=skip_special_tokens
+    )
 
     result = GenerationResult(
         text=full_text,

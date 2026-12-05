@@ -12,6 +12,10 @@ data/
 *.pt
 *.npz
 .pytest_cache/
+app/InklingTurboConsole/.build/
+Inkling Turbo 控制台.app/
+logs/
+server-config.json
 benchmarks/results/*.tmp
 .DS_Store
 .env

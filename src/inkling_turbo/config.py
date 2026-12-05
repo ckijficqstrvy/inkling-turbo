@@ -109,9 +109,56 @@ class TextConfig:
 
 
 @dataclass
+class VisionConfig:
+    model_type: str = "inkling2_vision"
+    hidden_size: int = 1024
+    num_hidden_layers: int = 23
+    num_attention_heads: int = 16
+    mlp_ratio: float = 4.0
+    intermediate_size: Optional[int] = None
+    num_channels: int = 3
+    native_patch_size: int = 20
+    adapter_merge_size: int = 2
+    posemb_grid_size: int = 32
+    projection_hidden_dim: int = 4096
+    projector_bias: bool = False
+    text_hidden_size: int = 2304
+    layer_norm_eps: float = 1e-5
+    rope_theta: float = 10000.0
+    layer_scale_init_value: float = 0.1
+    hidden_act: str = "gelu"
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "VisionConfig":
+        raw = dict(data)
+        if "patch_size" in raw and "native_patch_size" not in raw:
+            raw["native_patch_size"] = raw["patch_size"]
+        if "spatial_merge_size" in raw and "adapter_merge_size" not in raw:
+            raw["adapter_merge_size"] = raw["spatial_merge_size"]
+        if isinstance(raw.get("rope_parameters"), dict) and "rope_theta" not in raw:
+            raw["rope_theta"] = float(raw["rope_parameters"].get("rope_theta", 10000.0))
+        valid_fields = cls.__dataclass_fields__.keys()
+        filtered = {k: v for k, v in raw.items() if k in valid_fields}
+        return cls(**filtered)
+
+    def __post_init__(self) -> None:
+        if self.intermediate_size is None:
+            self.intermediate_size = int(self.hidden_size * self.mlp_ratio)
+
+    @property
+    def patch_size(self) -> int:
+        return self.native_patch_size
+
+    @property
+    def spatial_merge_size(self) -> int:
+        return self.adapter_merge_size
+
+
+@dataclass
 class Inkling2Config:
     model_type: str = "inkling2_loop"
     text_config: TextConfig = field(default_factory=TextConfig)
+    vision_config: Optional[VisionConfig] = None
     eos_token_id: int = 200006
     image_token_id: int = 200054
     quantization: Optional[dict[str, Any]] = None
@@ -121,9 +168,12 @@ class Inkling2Config:
     def from_dict(cls, data: dict[str, Any]) -> "Inkling2Config":
         text_data = data.get("text_config", data)
         text_cfg = TextConfig.from_dict(text_data)
+        vision_raw = data.get("vision_config")
+        vision_cfg = VisionConfig.from_dict(vision_raw) if isinstance(vision_raw, dict) else None
         return cls(
             model_type=data.get("model_type", "inkling2_loop"),
             text_config=text_cfg,
+            vision_config=vision_cfg,
             eos_token_id=data.get("eos_token_id", 200006),
             image_token_id=data.get("image_token_id", 200054),
             quantization=data.get("quantization"),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Iterator, Optional
@@ -15,10 +16,12 @@ from .generate import (
     STOP_TOKEN_IDS,
     GenerationResult,
     _get_rss_gib,
+    prepare_multimodal_prompt,
     render_chat_prompt,
     sample_next_token,
 )
 from .loader import LoadedBundle
+from .vision import build_chunk_inputs_embeds
 
 
 @dataclass
@@ -229,17 +232,35 @@ def prefill_with_capture(
     target_layer_ids: tuple[int, ...],
     hidden_limit: int = 2047,
     chunk_size: int = 2048,
+    image_embeds: Optional[mx.array] = None,
 ) -> tuple[mx.array, mx.array, int]:
     """Chunked prefill capturing target features up to draft sliding window limit."""
     total = len(prompt_ids)
     hidden_chunks: list[mx.array] = []
     last_logits: Optional[mx.array] = None
+    img_cursor = 0
+    image_token_id = int(bundle.config.image_token_id)
     for start in range(0, total, chunk_size):
         chunk = prompt_ids[start : start + chunk_size]
-        x = mx.array([chunk], dtype=mx.int32)
-        last_logits, caps = bundle.model(
-            x, cache=cache, last_only=True, capture_layer_ids=target_layer_ids
-        )
+        if image_embeds is not None and image_token_id in chunk:
+            chunk_embeds, img_cursor = build_chunk_inputs_embeds(
+                bundle.model.model.embed,
+                chunk,
+                image_embeds,
+                img_cursor,
+                image_token_id=image_token_id,
+            )
+            last_logits, caps = bundle.model(
+                cache=cache,
+                last_only=True,
+                capture_layer_ids=target_layer_ids,
+                inputs_embeds=chunk_embeds,
+            )
+        else:
+            x = mx.array([chunk], dtype=mx.int32)
+            last_logits, caps = bundle.model(
+                x, cache=cache, last_only=True, capture_layer_ids=target_layer_ids
+            )
         feat = mx.concatenate(caps, axis=-1)
         if hidden_chunks:
             feat = mx.concatenate([hidden_chunks[0], feat], axis=1)
@@ -254,7 +275,7 @@ def prefill_with_capture(
                 if st is not None:
                     to_eval.append(st)
         mx.eval(*to_eval)
-        if total > chunk_size:
+        if total > chunk_size or image_embeds is not None:
             mx.clear_cache()
     assert last_logits is not None and hidden_chunks
     hidden = hidden_chunks[0]
@@ -276,13 +297,31 @@ def stream_speculative_generate(
     min_tau_threshold: float = 2.3,
     enable_prompt_lookup: bool = True,
     draft_head_bits: Optional[int] = None,
+    tools: Optional[list[dict[str, Any]]] = None,
+    skip_special_tokens: bool = True,
+    max_context: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
+    vision_max_side: int = 1280,
+    allow_local_image_paths: bool = False,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (last_tok_id, text_piece, final_result_or_none) using DFlash 2 drafting."""
-    prompt_text = render_chat_prompt(
-        bundle.chat_template, messages, reasoning_effort=reasoning_effort
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    prompt_ids, image_embeds = prepare_multimodal_prompt(
+        bundle,
+        messages,
+        reasoning_effort=reasoning_effort,
+        tools=tools,
+        vision_max_side=vision_max_side,
+        allow_local_image_paths=allow_local_image_paths,
     )
-    prompt_ids = bundle.tokenizer.encode(prompt_text).ids
     prompt_len = len(prompt_ids)
+    if max_context is not None:
+        if prompt_len >= max_context:
+            raise ValueError(
+                f"context_length_exceeded: prompt has {prompt_len} tokens, limit is {max_context}"
+            )
+        max_tokens = min(max_tokens, max(1, max_context - prompt_len))
 
     draft.bind(bundle.model, draft_head_bits=draft_head_bits)
     eff_block_size = int(block_size or draft.config.block_size)
@@ -294,8 +333,6 @@ def stream_speculative_generate(
         else 2047
     )
 
-    mx.clear_cache()
-    mx.reset_peak_memory()
     target_cache = bundle.model.make_cache()
     draft_cache = draft.make_cache()
 
@@ -307,7 +344,9 @@ def stream_speculative_generate(
         target_layer_ids,
         hidden_limit=hidden_limit,
         chunk_size=chunk_size,
+        image_embeds=image_embeds,
     )
+    image_embeds = None
     for c in draft_cache:
         c.offset = hidden_offset
     first_tok_arr = sample_next_token(logits, temperature=temperature, top_p=top_p)
@@ -324,7 +363,9 @@ def stream_speculative_generate(
 
     def _decode_piece() -> str:
         nonlocal emitted_len
-        decoded = bundle.tokenizer.decode(generated_ids, skip_special_tokens=True)
+        decoded = bundle.tokenizer.decode(
+            generated_ids, skip_special_tokens=skip_special_tokens
+        )
         if "\ufffd" in decoded[emitted_len:]:
             return ""
         piece = decoded[emitted_len:]
@@ -385,6 +426,8 @@ def stream_speculative_generate(
             _sync_ngram()
 
         while len(generated_ids) < max_tokens:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             n_gen = len(generated_ids)
             bs = min(eff_block_size, max_tokens - n_gen + 1)
             if bs <= 1:
@@ -538,6 +581,8 @@ def stream_speculative_generate(
             )
             mx.async_eval(curr_tok)
             while len(generated_ids) < max_tokens:
+                if cancel_event is not None and cancel_event.is_set():
+                    break
                 next_tok: Optional[mx.array] = None
                 if len(generated_ids) + 1 < max_tokens:
                     next_logits = bundle.model(
@@ -569,7 +614,9 @@ def stream_speculative_generate(
     t_end = time.perf_counter()
     decode_time = max(t_end - decode_start, 1e-9)
     n_out = len(generated_ids)
-    full_text = bundle.tokenizer.decode(generated_ids, skip_special_tokens=True)
+    full_text = bundle.tokenizer.decode(
+        generated_ids, skip_special_tokens=skip_special_tokens
+    )
 
     result = GenerationResult(
         text=full_text,

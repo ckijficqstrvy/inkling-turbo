@@ -177,6 +177,8 @@ class Settings:
     varloop_cos_thresh: float
     varloop_pass3_k: int
     varloop_max_passes: int
+    vision_enabled: bool = False
+    vision_max_side: int = 1280
 
     @classmethod
     def load(cls, env_file: Optional[Path | str] = None) -> "Settings":
@@ -258,6 +260,8 @@ class Settings:
             varloop_cos_thresh=_get_float("INKLING_VARLOOP_THRESH", 0.72, dotenv),
             varloop_pass3_k=_get_int("INKLING_VARLOOP_PASS3_K", 0, dotenv),
             varloop_max_passes=_get_int("INKLING_VARLOOP_MAX_PASSES", 3, dotenv),
+            vision_enabled=_get_bool("INKLING_VISION", False, dotenv),
+            vision_max_side=_get_int("INKLING_VISION_MAX_SIDE", 1280, dotenv),
         )
 
     def to_runtime_config(self) -> RuntimeConfig:
@@ -315,6 +319,8 @@ class Settings:
             "varloop_cos_thresh": self.varloop_cos_thresh,
             "varloop_pass3_k": self.varloop_pass3_k,
             "varloop_max_passes": self.varloop_max_passes,
+            "vision_enabled": self.vision_enabled,
+            "vision_max_side": self.vision_max_side,
         }
 
 

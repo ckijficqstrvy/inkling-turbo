@@ -1664,23 +1664,34 @@ class TextModel(nn.Module):
 
     def __call__(
         self,
-        input_ids: mx.array,
+        input_ids: Optional[mx.array] = None,
         cache: Optional[Inkling2Cache] = None,
         capture_layer_ids: Optional[tuple[int, ...]] = None,
         profile_stats: Optional[dict[str, float]] = None,
         use_fused: bool = False,
         runtime: Optional[RuntimeConfig] = None,
+        inputs_embeds: Optional[mx.array] = None,
     ) -> tuple[mx.array, Optional[list[mx.array]]]:
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+
         requested = set(capture_layer_ids or ())
         captures: dict[int, mx.array] = {}
 
-        x = self.embed(input_ids)
-        tokens = input_ids.shape[0] * input_ids.shape[1]
+        if inputs_embeds is not None:
+            x = inputs_embeds
+            batch_size, seq_len = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
+        else:
+            assert input_ids is not None
+            x = self.embed(input_ids)
+            batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+
+        tokens = batch_size * seq_len
         fused_active = use_fused and self._fused and kernels_available()
         norm_cache = NormCache() if (fused_active and tokens <= 8) else None
 
         step_metas: Optional[dict[str, Any]] = None
-        if fused_active and input_ids.shape[0] == 1 and input_ids.shape[1] == 1 and cache is not None:
+        if fused_active and batch_size == 1 and seq_len == 1 and cache is not None:
             step_metas = {}
             kv_r = next((vc.kv for vc in cache if isinstance(vc.kv, SinkRingKVCache)), None)
             if kv_r is not None:
@@ -1812,7 +1823,7 @@ class TextModel(nn.Module):
                 moe_top_p=layer_top_p,
                 moe_min_k=layer_min_k,
             )
-            if input_ids.shape[1] > 32 and (visit + 1) % 2 == 0:
+            if seq_len > 32 and (visit + 1) % 2 == 0:
                 mx.eval(x)
             if profile_stats is not None:
                 mx.eval(x)
@@ -1888,11 +1899,12 @@ class Inkling2LoopForCausalLM(nn.Module):
 
     def __call__(
         self,
-        input_ids: mx.array,
+        input_ids: Optional[mx.array] = None,
         cache: Optional[Inkling2Cache] = None,
         last_only: bool = True,
         capture_layer_ids: Optional[tuple[int, ...]] = None,
         profile_stats: Optional[dict[str, float]] = None,
+        inputs_embeds: Optional[mx.array] = None,
     ) -> mx.array | tuple[mx.array, list[mx.array]]:
         normed, captured = self.model(
             input_ids,
@@ -1901,6 +1913,7 @@ class Inkling2LoopForCausalLM(nn.Module):
             profile_stats=profile_stats,
             use_fused=self.runtime.use_fused_kernels,
             runtime=self.runtime,
+            inputs_embeds=inputs_embeds,
         )
         if last_only:
             normed = normed[:, -1:]

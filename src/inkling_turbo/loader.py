@@ -19,6 +19,7 @@ from .config import Inkling2Config, RuntimeConfig
 from .env import get_settings
 from .kernels import kernels_available
 from .model import Inkling2LoopForCausalLM
+from .vision import Inkling2VisionModel
 
 
 _SETTINGS = get_settings()
@@ -35,6 +36,8 @@ class LoadedBundle:
     model_dir: Path
     load_time_s: float
     weights_gb: float
+    vision: Optional[Inkling2VisionModel] = None
+    vision_gb: float = 0.0
 
 
 def resolve_model_dir(model_id_or_path: str | Path) -> Path:
@@ -120,6 +123,74 @@ def _load_text_weights(model_dir: Path) -> dict[str, mx.array]:
     return weights
 
 
+def _load_vision_weights(model_dir: Path) -> dict[str, mx.array]:
+    """Load `vision_tower.*` tensors from safetensors shards when vision mode is enabled."""
+    index_path = model_dir / "model.safetensors.index.json"
+    weights: dict[str, mx.array] = {}
+
+    if index_path.exists():
+        index_data = json.loads(index_path.read_text(encoding="utf-8"))
+        weight_map: dict[str, str] = index_data["weight_map"]
+        needed_shards = sorted(
+            {
+                shard
+                for key, shard in weight_map.items()
+                if key.startswith("vision_tower.") or key.startswith("model.vision_tower.")
+            }
+        )
+        for shard_name in needed_shards:
+            shard_weights = mx.load(str(model_dir / shard_name))
+            for k, v in shard_weights.items():
+                if k.startswith("vision_tower.") or k.startswith("model.vision_tower."):
+                    weights[k] = v
+    else:
+        for shard_path in sorted(model_dir.glob("model*.safetensors")):
+            shard_weights = mx.load(str(shard_path))
+            for k, v in shard_weights.items():
+                if k.startswith("vision_tower.") or k.startswith("model.vision_tower."):
+                    weights[k] = v
+
+    return weights
+
+
+def _apply_vision_quantization(
+    vision: Inkling2VisionModel,
+    quant_cfg: dict[str, Any],
+    weight_keys: set[str],
+) -> None:
+    """Quantize only vision modules whose `.scales` tensor exists in the checkpoint."""
+    default_bits = quant_cfg.get("bits", 8)
+    default_gs = quant_cfg.get("group_size", 64)
+    default_mode = quant_cfg.get("mode", "affine")
+
+    def class_predicate(path: str, module: nn.Module):
+        if not isinstance(module, nn.Linear):
+            return False
+        full_key = f"vision_tower.{path}"
+        if (
+            f"{full_key}.scales" not in weight_keys
+            and f"model.{full_key}.scales" not in weight_keys
+            and f"{path}.scales" not in weight_keys
+        ):
+            return False
+        spec = quant_cfg.get(full_key) or quant_cfg.get(path) or {}
+        if spec is False:
+            return False
+        return {
+            "bits": spec.get("bits", default_bits),
+            "group_size": spec.get("group_size", default_gs),
+            "mode": spec.get("mode", default_mode),
+        }
+
+    nn.quantize(
+        vision,
+        group_size=default_gs,
+        bits=default_bits,
+        mode=default_mode,
+        class_predicate=class_predicate,
+    )
+
+
 def _requantize_linear(
     module: nn.Module, bits: int, group_size: int = 64, mode: str = "affine"
 ) -> nn.QuantizedLinear:
@@ -152,6 +223,7 @@ def load_bundle(
     model_id_or_path: str | Path = DEFAULT_MODEL_REPO,
     runtime: Optional[RuntimeConfig] = None,
     template_override_path: Optional[Path] = None,
+    load_vision: bool = False,
 ) -> LoadedBundle:
     t0 = time.perf_counter()
     runtime = runtime or RuntimeConfig()
@@ -200,6 +272,34 @@ def load_bundle(
     mx.clear_cache()
     model.eval()
 
+    vision_model: Optional[Inkling2VisionModel] = None
+    vision_gb = 0.0
+    if load_vision and cfg.vision_config is not None:
+        raw_v = _load_vision_weights(model_dir)
+        if raw_v:
+            vision_model = Inkling2VisionModel(cfg.vision_config)
+            if quant_cfg:
+                _apply_vision_quantization(vision_model, quant_cfg, set(raw_v.keys()))
+            remapped_v: dict[str, mx.array] = {}
+            for k, v in raw_v.items():
+                ck = k
+                if ck.startswith("model.vision_tower."):
+                    ck = ck[len("model.vision_tower.") :]
+                elif ck.startswith("vision_tower."):
+                    ck = ck[len("vision_tower.") :]
+                if ck.startswith("merger.linear_1."):
+                    ck = "proj_in." + ck[len("merger.linear_1.") :]
+                elif ck.startswith("merger.linear_2."):
+                    ck = "proj_out." + ck[len("merger.linear_2.") :]
+                remapped_v[ck] = v
+            del raw_v
+            vision_model.load_weights(list(remapped_v.items()), strict=True)
+            del remapped_v
+            mx.eval(vision_model.parameters())
+            vision_model.eval()
+            mx.clear_cache()
+            vision_gb = sum(v.nbytes for _, v in tree_flatten(vision_model.parameters())) / (1024**3)
+
     tokenizer = Tokenizer.from_file(str(model_dir / "tokenizer.json"))
 
     template_path = template_override_path or (model_dir / "chat_template.jinja")
@@ -228,4 +328,6 @@ def load_bundle(
         model_dir=model_dir,
         load_time_s=load_time_s,
         weights_gb=weights_gb,
+        vision=vision_model,
+        vision_gb=vision_gb,
     )

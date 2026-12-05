@@ -8,15 +8,9 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-import mlx.core as mx
-
 from .config import RuntimeConfig
-from .dflash2 import load_dflash2_draft
 from .dflash2_inspect import inspect_safetensors_header
 from .env import Settings, get_settings, reload_settings
-from .generate import generate, stream_generate
-from .loader import load_bundle
-from .speculative import stream_speculative_generate
 
 
 def _ensure_repo_root_on_path() -> None:
@@ -145,6 +139,18 @@ def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
         default=settings.varloop_max_passes,
         help="Max loop passes when varloop=pass_exit (env: INKLING_VARLOOP_MAX_PASSES)",
     )
+    p.add_argument(
+        "--vision",
+        action=argparse.BooleanOptionalAction,
+        default=settings.vision_enabled,
+        help="Enable Inkling2 vision tower for image inputs (env: INKLING_VISION)",
+    )
+    p.add_argument(
+        "--vision-max-side",
+        type=int,
+        default=settings.vision_max_side,
+        help="Max image pixel budget side length sqrt(max_pixels) (env: INKLING_VISION_MAX_SIDE)",
+    )
 
 
 def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser:
@@ -164,6 +170,7 @@ def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser
     p_chat = sub.add_parser("chat", help="Run single prompt generation")
     p_chat.add_argument("--model", default=cfg.model_repo)
     p_chat.add_argument("--prompt", required=True)
+    p_chat.add_argument("--image", action="append", default=None, help="Optional image file path(s) for multimodal chat")
     p_chat.add_argument("--max-tokens", type=int, default=256)
     p_chat.add_argument("--temp", type=float, default=0.0)
     p_chat.add_argument("--effort", default="none")
@@ -179,6 +186,22 @@ def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser
     p_eval.add_argument("--out", type=Path, default=cfg.results_dir / "phase1_accuracy.json")
     _add_runtime_args(p_eval, cfg)
 
+    p_eng = sub.add_parser("engine", help="Run isolated MLX HTTP engine worker")
+    p_eng.add_argument("--host", default="127.0.0.1")
+    p_eng.add_argument("--port", type=int, default=8081)
+    p_eng.add_argument("--model", default=cfg.model_repo)
+    p_eng.add_argument("--max-context", type=int, default=32768)
+    _add_runtime_args(p_eng, cfg)
+
+    p_daemon = sub.add_parser("daemon", help="Run zero-MLX control, observability & Agent gateway daemon")
+    p_daemon.add_argument("--control-port", type=int, default=18088)
+    p_daemon.add_argument("--auto-start-engine", action="store_true")
+    p_daemon.add_argument("--no-gateway", action="store_true")
+
+    p_serve = sub.add_parser("serve", help="Start daemon + Agent gateway + engine (alias for daemon --auto-start-engine)")
+    p_serve.add_argument("--control-port", type=int, default=18088)
+    p_serve.add_argument("--no-gateway", action="store_true")
+
     return parser
 
 
@@ -190,6 +213,28 @@ def main(argv: Optional[list[str]] = None) -> None:
 
     parser = build_parser(settings)
     args = parser.parse_args(argv)
+
+    if args.cmd == "daemon":
+        from .gateway import run_daemon
+
+        run_daemon(
+            control_port=args.control_port,
+            auto_start_engine=args.auto_start_engine,
+            start_gateway=not args.no_gateway,
+        )
+        return
+
+    if args.cmd == "serve":
+        from .gateway import run_daemon
+
+        run_daemon(
+            control_port=args.control_port,
+            auto_start_engine=True,
+            start_gateway=not args.no_gateway,
+        )
+        return
+
+    import mlx.core as mx
 
     if args.cmd == "info":
         print("MLX version:", mx.__version__)
@@ -233,10 +278,39 @@ def main(argv: Optional[list[str]] = None) -> None:
     adaptive_draft = getattr(args, "adaptive_draft", settings.adaptive_draft)
     min_tau_threshold = getattr(args, "min_tau_threshold", settings.min_tau_threshold)
 
+    if args.cmd == "engine":
+        from .engine_server import run_engine_server
+
+        run_engine_server(
+            host=args.host,
+            port=args.port,
+            model_id=args.model,
+            runtime=runtime,
+            draft_mode=draft_mode,
+            draft_model_id=draft_model_id,
+            draft_bits=draft_bits,
+            draft_head_bits=draft_head_bits,
+            block_size=block_size,
+            adaptive_draft=adaptive_draft,
+            min_tau_threshold=min_tau_threshold,
+            max_context=args.max_context,
+            vision_enabled=bool(getattr(args, "vision", settings.vision_enabled)),
+            vision_max_side=int(getattr(args, "vision_max_side", settings.vision_max_side)),
+        )
+        return
+
     if args.cmd == "chat":
-        bundle = load_bundle(args.model, runtime=runtime)
+        from .dflash2 import load_dflash2_draft
+        from .generate import stream_generate
+        from .loader import load_bundle
+        from .speculative import stream_speculative_generate
+
+        vision_on = bool(getattr(args, "vision", settings.vision_enabled)) or bool(args.image)
+        vision_max_side = int(getattr(args, "vision_max_side", settings.vision_max_side))
+        bundle = load_bundle(args.model, runtime=runtime, load_vision=vision_on)
+        vis_s = f" (+ {bundle.vision_gb:.2f} GiB vision)" if bundle.vision is not None else ""
         print(
-            f"Loaded {bundle.weights_gb:.2f} GiB weights in {bundle.load_time_s:.2f}s",
+            f"Loaded {bundle.weights_gb:.2f} GiB weights{vis_s} in {bundle.load_time_s:.2f}s",
             flush=True,
         )
         draft = None
@@ -246,7 +320,14 @@ def main(argv: Optional[list[str]] = None) -> None:
                 f"Loaded DFlash2 draft ({d_gib:.2f} GiB) in {d_load:.2f}s",
                 flush=True,
             )
-        messages = [{"role": "user", "content": args.prompt}]
+        if args.image:
+            parts: list[dict[str, object]] = [
+                {"type": "image_url", "image_url": {"url": p}} for p in args.image
+            ]
+            parts.append({"type": "text", "text": args.prompt})
+            messages = [{"role": "user", "content": parts}]
+        else:
+            messages = [{"role": "user", "content": args.prompt}]
         final = None
         gen_iter = (
             stream_speculative_generate(
@@ -260,6 +341,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                 adaptive_draft=adaptive_draft,
                 min_tau_threshold=min_tau_threshold,
                 draft_head_bits=draft_head_bits,
+                vision_max_side=vision_max_side,
+                allow_local_image_paths=bool(args.image),
             )
             if draft is not None
             else stream_generate(
@@ -268,6 +351,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                 max_tokens=args.max_tokens,
                 temperature=args.temp,
                 reasoning_effort=args.effort,
+                vision_max_side=vision_max_side,
+                allow_local_image_paths=bool(args.image),
             )
         )
         for _, piece, res in gen_iter:
