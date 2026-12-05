@@ -296,7 +296,23 @@ cp .env.example .env
 
 ---
 
-## 八、專案結構與自動化測試
+## 八、DFlash 2 繁體中文蒸餾準備（Colab G4 / CUDA 三階段）
+
+針對繁體中文長句與程式碼領域的 DFlash 2 草稿微調，套件庫已包含資料前處理腳本與可直接遷移至 Google Colab（推薦 **G4 96 GB / A100**）執行的 PyTorch / CUDA 三階段蒸餾程式：
+
+1. **本機語料清理與去重（已就緒規則）**：
+   ```bash
+   .venv/bin/python scripts/prepare_dflash2_dataset.py
+   ```
+   產出隔離測試集的乾淨語料（`25,000` 筆訓練 prompt：`zh_tw 17,500` + `code 4,500` + `math 2,500` + `json 500`；`454` 筆驗證 prompt，不重疊校驗 `disjoint_check: true`）。
+2. **Colab 執行 [`colab/dflash2_zhtw_finetune.ipynb`](colab/dflash2_zhtw_finetune.ipynb)** 或直接執行三階段管線：
+   - **Stage 1 (`--stage generate`)**：以 vLLM 高吞吐採樣 Teacher 軌跡（`--gen-chunk-size 500 --max-gen-tokens 256`）。
+   - **Stage 2 (`--stage extract`)**：純 PyTorch `Inkling2TeacherPT`（支援 `NVFP4` / `MXFP8` 動態反量化及 `--offload-experts`）萃取 `[5, 23, 41, 48]` 隱藏特徵與 Softcapped Top-16 logits 存成 safetensors 分片。
+   - **Stage 3 (`--stage train`)**：凍結 Teacher Embedding/Head，對 `DFlash2DraftModelPT` 進行 Full FT 或 LoRA 蒸餾（KL + CE + CandidateSelector 邊校正），即時監控 `val_tau_zh`、`val_tau_zh_t1` 與 `val_tau_rep`，並匯出與 MLX 完全對齊的 81 張量 BF16 `model.safetensors`（可無縫接回本機 `inkling-turbo`）。
+
+---
+
+## 九、專案結構與自動化測試
 
 ```text
 inkling-turbo/
@@ -325,17 +341,24 @@ inkling-turbo/
 │   ├── accuracy_eval.py        # 10 項自動化評測（數學×3 / Python 單測×4 / JSON+4K大海撈針×2 / 繁中零簡體×1）
 │   ├── profile_decode.py       # 細顆粒微算子延遲拆解工具
 │   └── results/                # Phase 0 基線與最新 Phase 5 實測報告（JSON / Markdown）
+├── colab/
+│   ├── dflash2_pt.py           # PyTorch / CUDA DFlash 2 Drafter 與 LoRA / BF16 匯出模組
+│   ├── inkling2_teacher_pt.py  # 48-visit Inkling-2-Mini PyTorch Teacher（NVFP4 / MXFP8 反量化）
+│   ├── dflash2_zhtw_finetune.py    # generate → extract → train 三階段 Colab 斷點續訓腳本
+│   └── dflash2_zhtw_finetune.ipynb # Colab G4 (96 GB) / A100 / L4 開箱即用 Notebook
 ├── scripts/
-│   └── distill_dflash2.py      # DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
+│   ├── distill_dflash2.py      # 本機 MLX DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
+│   └── prepare_dflash2_dataset.py  # 繁中 / Code / Math / JSON 語料下載清理與去污管線
 └── tests/
     ├── test_env_config.py      # .env 解析、優先序與 CLI 預設覆寫測試
+    ├── test_colab_dflash2_prep.py  # 資料清理去污、Notebook 格式與 PyTorch/MLX 對齊測試
     ├── test_phase5_omlx_kernels.py # Phase 5 moe_verify & moe_nax 位元等價測試
     └── ...                     # 數值對齊、O(1) 回滾與 Metal kernel 回歸測試
 ```
 
 ### 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`78 passed, 1 skipped in 120.06s`**（唯一 skipped 為選配的本地蒸餾檢查點測試，涵蓋 `test_parity`、`test_cache_rollback`、`test_metal_kernel`、`test_env_config`、`test_phase1_kernels`、`test_dflash2`、`test_phase3_varloop`、`test_phase3b`、`test_phase4_targeted`、`test_phase4b`、`test_phase5_omlx_kernels`）：
+最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`80 passed, 2 skipped in 111.03s`**（兩項 skipped 分別為選配的本地蒸餾檢查點測試，以及本機精簡 `.venv` 未安裝 PyTorch 時跳過的 PyTorch/MLX 對齊測試 — 該項已於臨時 PyTorch 環境以 `3 passed` 並對實權重驗證通過）：
 
 ```bash
 .venv/bin/pytest tests/ -v
