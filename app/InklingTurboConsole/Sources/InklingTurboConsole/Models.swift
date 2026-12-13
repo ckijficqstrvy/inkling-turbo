@@ -20,6 +20,8 @@ struct ServerConfig: Codable, Equatable {
     var varloop: String
     var vision: Bool
     var visionMaxSide: Int
+    var prefixCache: Bool
+    var prefixCacheMaxGib: Double
     var enginePort: Int
     var keepAwake: Bool
 
@@ -35,6 +37,8 @@ struct ServerConfig: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case model, draft, fuse, varloop, vision
         case visionMaxSide = "vision_max_side"
+        case prefixCache = "prefix_cache"
+        case prefixCacheMaxGib = "prefix_cache_max_gib"
         case draftModel = "draft_model"
         case maxContext = "max_context"
         case chunkSize = "chunk_size"
@@ -81,6 +85,8 @@ struct ServerConfig: Codable, Equatable {
         varloop = try c.decode(String.self, forKey: .varloop)
         vision = try c.decodeIfPresent(Bool.self, forKey: .vision) ?? false
         visionMaxSide = try c.decodeIfPresent(Int.self, forKey: .visionMaxSide) ?? 1280
+        prefixCache = try c.decodeIfPresent(Bool.self, forKey: .prefixCache) ?? true
+        prefixCacheMaxGib = try c.decodeIfPresent(Double.self, forKey: .prefixCacheMaxGib) ?? 2.0
         enginePort = try c.decode(Int.self, forKey: .enginePort)
         keepAwake = try c.decode(Bool.self, forKey: .keepAwake)
         gatewayEnabled = try c.decode(Bool.self, forKey: .gatewayEnabled)
@@ -170,6 +176,7 @@ struct EngineHealth: Codable {
     let cacheMetalGib: Double
     let rssGib: Double
     let maxContext: Int
+    let prefixCache: PrefixCacheStats?
     let stats: EngineStats
 
     enum CodingKeys: String, CodingKey {
@@ -187,6 +194,26 @@ struct EngineHealth: Codable {
         case cacheMetalGib = "cache_metal_gib"
         case rssGib = "rss_gib"
         case maxContext = "max_context"
+        case prefixCache = "prefix_cache"
+    }
+}
+
+struct PrefixCacheStats: Codable {
+    let enabled: Bool
+    let entries: Int
+    let hits: Int
+    let misses: Int
+    let exactHits: Int
+    let savedTokens: Int
+    let memoryGib: Double
+    let maxGib: Double
+
+    enum CodingKeys: String, CodingKey {
+        case enabled, entries, hits, misses
+        case exactHits = "exact_hits"
+        case savedTokens = "saved_tokens"
+        case memoryGib = "memory_gib"
+        case maxGib = "max_gib"
     }
 }
 
@@ -367,6 +394,7 @@ struct RequestTraceItem: Codable, Identifiable {
     let status: Int
     let finishReason: String
     let promptTokens: Int
+    let cachedPromptTokens: Int?
     let completionTokens: Int
     let ttftMs: Double
     let prefillTps: Double
@@ -382,6 +410,7 @@ struct RequestTraceItem: Codable, Identifiable {
         case reasoningEffort = "reasoning_effort"
         case finishReason = "finish_reason"
         case promptTokens = "prompt_tokens"
+        case cachedPromptTokens = "cached_prompt_tokens"
         case completionTokens = "completion_tokens"
         case ttftMs = "ttft_ms"
         case prefillTps = "prefill_tps"

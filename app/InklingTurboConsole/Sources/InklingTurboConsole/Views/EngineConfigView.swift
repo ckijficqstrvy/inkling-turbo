@@ -260,6 +260,35 @@ struct EngineConfigView: View {
                             .padding(.leading, 149)
                     }
                 }
+
+                Divider()
+
+                // Multi-checkpoint Prefix KV Cache
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("前綴快取 (Prefix KV)")
+                            .frame(width: 145, alignment: .leading)
+                        Toggle("啟用多點 Prefix KV + DFlash2 狀態快取（Agent 多輪零重複 Prefill）", isOn: cfg.prefixCache)
+                    }
+
+                    if cfg.wrappedValue.prefixCache {
+                        HStack {
+                            Text("快取記憶體上限")
+                                .frame(width: 145, alignment: .leading)
+                            Picker("", selection: cfg.prefixCacheMaxGib) {
+                                Text("1 GiB").tag(1.0)
+                                Text("2 GiB").tag(2.0)
+                                Text("4 GiB").tag(4.0)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 260)
+                        }
+                        Text("自動快取系統工具前綴與多輪對話狀態；工具呼叫 / 續聊直接接續計算。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.leading, 149)
+                    }
+                }
             }
             .padding(.top, 4)
         }

@@ -139,6 +139,8 @@ class _MockEngineHandler(BaseHTTPRequestHandler):
         self._send_json(404, {})
 
     def do_POST(self) -> None:
+        if self.path == "/internal/cache/clear":
+            return self._send_json(200, {"ok": True, "cleared": 2})
         ln = int(self.headers.get("Content-Length") or "0")
         req = json.loads(self.rfile.read(ln).decode("utf-8"))
         _MockEngineHandler.last_payload = req
@@ -160,6 +162,7 @@ class _MockEngineHandler(BaseHTTPRequestHandler):
             "content": "繁中回覆 OK",
             "tool_calls": [],
             "prompt_tokens": 12,
+            "cached_prompt_tokens": 8,
             "completion_tokens": 6,
             "prefill_time_s": 0.02,
             "decode_time_s": 0.12,
@@ -175,7 +178,7 @@ class _MockEngineHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/x-ndjson")
         self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
-        lines = []
+        lines = [{"type": "progress", "prefilled": 8, "total": 12}]
         if done["reasoning"]:
             lines.append({"type": "reasoning", "text": done["reasoning"]})
         lines.append({"type": "content", "text": "繁中"})
@@ -286,6 +289,7 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
             headers=auth_h,
         )
         assert st == 200 and "data: [DONE]" in txt and '"completion_tokens": 6' in txt
+        assert ": keepalive" in txt
 
         # 3b. OpenAI /v1/completions, /v1/responses, LM Studio /api/v0/models, context overflow 400
         st, txt = _http_call(
@@ -345,7 +349,13 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
         st, txt = _http_call(ctrl_port, "GET", "/api/status")
         assert st == 200 and json.loads(txt)["config"]["max_context"] == 65536
         st, txt = _http_call(ctrl_port, "GET", "/api/requests")
-        assert st == 200 and len(json.loads(txt)["requests"]) >= 4
+        assert st == 200
+        reqs_json = json.loads(txt)["requests"]
+        assert len(reqs_json) >= 4
+        assert any(r.get("cached_prompt_tokens") == 8 for r in reqs_json)
+
+        st, txt = _http_call(ctrl_port, "POST", "/api/cache/clear", {}, headers={"X-Inkling-GUI": "1"})
+        assert st == 200 and json.loads(txt).get("ok") is True
 
         # Control CSRF defense: POST without X-Inkling-GUI must 403
         st, _ = _http_call(ctrl_port, "POST", "/api/config", {"max_context": 16384})

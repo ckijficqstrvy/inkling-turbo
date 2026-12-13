@@ -25,12 +25,16 @@ from .generate import (
     stream_generate,
 )
 from .loader import LoadedBundle, load_bundle
+from .prefix_cache import PrefixCacheManager
 from .speculative import stream_speculative_generate
 
 
 def _rss_gib() -> float:
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / (1024**3) if sys.platform == "darwin" else rss / (1024**2)
+
+
+CACHE_CLEAR_WAIT_S = 2.0
 
 
 class EngineWorkerState:
@@ -51,6 +55,8 @@ class EngineWorkerState:
         max_context: int,
         vision_enabled: bool = False,
         vision_max_side: int = 1280,
+        prefix_cache_enabled: bool = True,
+        prefix_cache_max_gib: float = 2.0,
     ) -> None:
         self.model_id = model_id
         self.runtime = runtime
@@ -64,6 +70,13 @@ class EngineWorkerState:
         self.max_context = max_context
         self.vision_enabled = bool(vision_enabled)
         self.vision_max_side = int(vision_max_side)
+        self.prefix_cache_enabled = bool(prefix_cache_enabled)
+        self.prefix_cache_max_gib = float(prefix_cache_max_gib)
+        self.prefix_cache: Optional[PrefixCacheManager] = (
+            PrefixCacheManager(max_gib=self.prefix_cache_max_gib)
+            if self.prefix_cache_enabled
+            else None
+        )
         self.started_at = time.time()
 
         self.gpu_lock = threading.Lock()
@@ -132,6 +145,8 @@ class EngineWorkerState:
             "varloop": self.runtime.varloop_mode,
             "vision": self.vision_enabled,
             "vision_max_side": self.vision_max_side,
+            "prefix_cache": self.prefix_cache_enabled,
+            "prefix_cache_max_gib": self.prefix_cache_max_gib,
         }
 
     def health_dict(self) -> dict[str, Any]:
@@ -159,6 +174,24 @@ class EngineWorkerState:
                 "vision_enabled": bool(self.bundle.vision is not None),
                 "images": bool(self.bundle.vision is not None),
                 "vision_max_side": self.vision_max_side,
+                "prefix_cache": (
+                    self.prefix_cache.stats_dict()
+                    if self.prefix_cache is not None
+                    else {
+                        "enabled": False,
+                        "entries": 0,
+                        "hits": 0,
+                        "misses": 0,
+                        "exact_hits": 0,
+                        "saved_tokens": 0,
+                        "stores": 0,
+                        "evictions": 0,
+                        "memory_bytes": 0,
+                        "memory_gib": 0.0,
+                        "max_gib": round(self.prefix_cache_max_gib, 2),
+                        "min_cache_tokens": 512,
+                    }
+                ),
                 "load_time_s": round(self.load_time_s, 3),
                 "active_metal_gib": round(active_metal, 3),
                 "peak_metal_gib": round(peak_metal, 3),
@@ -225,6 +258,15 @@ class EngineWorkerState:
             "# HELP inkling_dflash2_avg_accept_len Average DFlash 2 block acceptance length",
             "# TYPE inkling_dflash2_avg_accept_len gauge",
             f"inkling_dflash2_avg_accept_len {s['avg_mean_accept_len']}",
+            "# HELP inkling_prefix_cache_hits_total Prefix KV cache hits",
+            "# TYPE inkling_prefix_cache_hits_total counter",
+            f"inkling_prefix_cache_hits_total {h['prefix_cache']['hits']}",
+            "# HELP inkling_prefix_cache_saved_tokens_total Total prompt tokens skipped via Prefix KV cache",
+            "# TYPE inkling_prefix_cache_saved_tokens_total counter",
+            f"inkling_prefix_cache_saved_tokens_total {h['prefix_cache']['saved_tokens']}",
+            "# HELP inkling_prefix_cache_bytes Bytes used by Prefix KV cache",
+            "# TYPE inkling_prefix_cache_bytes gauge",
+            f"inkling_prefix_cache_bytes {h['prefix_cache']['memory_bytes']}",
         ]
         return "\n".join(lines) + "\n"
 
@@ -322,6 +364,19 @@ class _EngineHandler(BaseHTTPRequestHandler):
             self._handle_generate()
             return
 
+        if path == "/internal/cache/clear":
+            # Answer quickly while a generation holds the GPU instead of letting the client time out.
+            if not self.state.gpu_lock.acquire(timeout=CACHE_CLEAR_WAIT_S):
+                self._send_json(409, {"ok": False, "error": "引擎正在生成，請等這次回覆結束後再清除快取"})
+                return
+            try:
+                cleared = self.state.prefix_cache.clear() if self.state.prefix_cache is not None else 0
+                mx.clear_cache()
+            finally:
+                self.state.gpu_lock.release()
+            self._send_json(200, {"ok": True, "cleared": cleared})
+            return
+
         self._send_json(404, {"error": "not_found"})
 
     def _handle_generate(self) -> None:
@@ -400,6 +455,15 @@ class _EngineHandler(BaseHTTPRequestHandler):
                 }
             try:
                 st = self.state
+
+                def _on_progress(done_n: int, total_n: int) -> bool:
+                    with self.state.stats_lock:
+                        if self.state.active_request is not None:
+                            self.state.active_request["prefill_progress"] = f"{done_n}/{total_n}"
+                    if stream:
+                        return _write_ndjson({"type": "progress", "prefilled": done_n, "total": total_n})
+                    return True
+
                 if st.draft is not None:
                     gen_iter = stream_speculative_generate(
                         st.bundle,
@@ -420,6 +484,8 @@ class _EngineHandler(BaseHTTPRequestHandler):
                         max_context=max_ctx,
                         cancel_event=cancel_ev,
                         vision_max_side=st.vision_max_side,
+                        prefix_cache=st.prefix_cache,
+                        on_prefill_progress=_on_progress,
                     )
                 else:
                     gen_iter = stream_generate(
@@ -436,6 +502,8 @@ class _EngineHandler(BaseHTTPRequestHandler):
                         max_context=max_ctx,
                         cancel_event=cancel_ev,
                         vision_max_side=st.vision_max_side,
+                        prefix_cache=st.prefix_cache,
+                        on_prefill_progress=_on_progress,
                     )
 
                 gen_toks = 0
@@ -509,6 +577,7 @@ class _EngineHandler(BaseHTTPRequestHandler):
                     "content": "".join(text_acc),
                     "tool_calls": tool_acc,
                     "prompt_tokens": final_res.prompt_tokens if final_res else 0,
+                    "cached_prompt_tokens": final_res.cached_prompt_tokens if final_res else 0,
                     "completion_tokens": final_res.completion_tokens if final_res else gen_toks,
                     "prefill_time_s": round(final_res.prefill_time_s, 4) if final_res else 0.0,
                     "decode_time_s": round(final_res.decode_time_s, 4) if final_res else round(max(time.perf_counter() - t_req0, 1e-6), 4),
@@ -595,11 +664,14 @@ def run_engine_server(
     max_context: int = 32768,
     vision_enabled: bool = False,
     vision_max_side: int = 1280,
+    prefix_cache_enabled: bool = True,
+    prefix_cache_max_gib: float = 2.0,
 ) -> None:
     print(
         f"[engine] Loading model={model_id} draft={draft_mode} ctx={max_context} "
         f"chunk={runtime.chunk_size} d{runtime.dense_bits}h{runtime.head_bits} "
-        f"vision={'on' if vision_enabled else 'off'}({vision_max_side}) on {host}:{port}",
+        f"vision={'on' if vision_enabled else 'off'}({vision_max_side}) "
+        f"prefix_cache={'on' if prefix_cache_enabled else 'off'}({prefix_cache_max_gib:.1f}G) on {host}:{port}",
         flush=True,
     )
     state = EngineWorkerState(
@@ -615,6 +687,8 @@ def run_engine_server(
         max_context=max_context,
         vision_enabled=vision_enabled,
         vision_max_side=vision_max_side,
+        prefix_cache_enabled=prefix_cache_enabled,
+        prefix_cache_max_gib=prefix_cache_max_gib,
     )
     print(
         f"[engine] Ready in {state.load_time_s + state.draft_load_time_s:.2f}s | "

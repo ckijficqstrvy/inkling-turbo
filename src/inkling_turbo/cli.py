@@ -151,6 +151,18 @@ def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
         default=settings.vision_max_side,
         help="Max image pixel budget side length sqrt(max_pixels) (env: INKLING_VISION_MAX_SIDE)",
     )
+    p.add_argument(
+        "--prefix-cache",
+        action=argparse.BooleanOptionalAction,
+        default=settings.prefix_cache,
+        help="Enable/disable multi-checkpoint Prefix KV cache (env: INKLING_PREFIX_CACHE)",
+    )
+    p.add_argument(
+        "--prefix-cache-max-gib",
+        type=float,
+        default=settings.prefix_cache_max_gib,
+        help="Max Prefix KV cache RAM budget in GiB (env: INKLING_PREFIX_CACHE_MAX_GIB)",
+    )
 
 
 def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser:
@@ -296,6 +308,10 @@ def main(argv: Optional[list[str]] = None) -> None:
             max_context=args.max_context,
             vision_enabled=bool(getattr(args, "vision", settings.vision_enabled)),
             vision_max_side=int(getattr(args, "vision_max_side", settings.vision_max_side)),
+            prefix_cache_enabled=bool(getattr(args, "prefix_cache", settings.prefix_cache)),
+            prefix_cache_max_gib=float(
+                getattr(args, "prefix_cache_max_gib", settings.prefix_cache_max_gib)
+            ),
         )
         return
 

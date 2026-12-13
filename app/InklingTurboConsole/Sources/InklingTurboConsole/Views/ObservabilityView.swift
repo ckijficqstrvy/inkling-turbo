@@ -101,7 +101,40 @@ struct ObservabilityView: View {
                 sub: String(format: "最近接受率 %.1f%% · 1-tok退回 %d", (st?.lastAcceptRate ?? 0.0) * 100.0, st?.fallback1TokTokens ?? 0),
                 tint: .indigo
             )
+            prefixCacheCard(eng: eng, pc: h?.prefixCache)
         }
+    }
+
+    private func prefixCacheCard(eng: EngineStatus?, pc: PrefixCacheStats?) -> some View {
+        let hits = pc?.hits ?? 0
+        let totalLookups = hits + (pc?.misses ?? 0)
+        let rate = totalLookups > 0 ? (Double(hits) / Double(totalLookups) * 100.0) : 0.0
+        let memText = String(format: "%.2f / %.1f GiB · 省 %d tok", pc?.memoryGib ?? 0.0, pc?.maxGib ?? 2.0, pc?.savedTokens ?? 0)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text("Prefix KV 前綴快取").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                if eng?.state == "running" && (pc?.enabled ?? false) {
+                    Button("清除快取") {
+                        store.clearPrefixCache()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+            Text(String(format: "%.0f%% (%d 命中)", rate, hits))
+                .font(.title3.bold().monospacedDigit())
+                .foregroundStyle((pc?.enabled ?? true) ? .cyan : .secondary)
+            Text(memText)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(Color.primary.opacity(0.04))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.secondary.opacity(0.16), lineWidth: 1))
+        .clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
     private func phaseTitle(eng: EngineStatus?, health: EngineHealth?) -> String {
@@ -199,6 +232,15 @@ struct ObservabilityView: View {
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                if let cached = item.cachedPromptTokens, cached > 0 {
+                                    Text("KV命中 \(cached)")
+                                        .font(.caption2.monospaced().bold())
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 2)
+                                        .background(Color.cyan.opacity(0.18))
+                                        .foregroundStyle(.cyan)
+                                        .clipShape(Capsule())
+                                }
                                 Text("in \(item.promptTokens) / out \(item.completionTokens)")
                                     .font(.caption.monospacedDigit())
                                 Text(String(format: "%.1f tok/s", item.decodeTps))

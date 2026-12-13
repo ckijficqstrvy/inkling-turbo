@@ -318,6 +318,7 @@ open "Inkling Turbo 控制台.app"
 - **三選一安全關閉對話框**：按關閉可選擇「取消」、「僅關閉控制台（保留背景服務與 MenuBar 狀態列）」或「停止引擎與閘道並關閉」。
 - **掛載參數與一鍵預設**：支援 `8K / 16K / 32K / 64K / 128K` 上下文長度調整（附即時 Metal 記憶體預估）、Base / DFlash 2 模型切換、`dense_bits` / `head_bits` / `chunk_size` / `block_size` / `adaptive_draft` / `moe_top_k` / `fuse` / `caffeinate` 防休眠調校。
 - **對外多協定閘道（預設 `:11435`）**：支援 **OpenAI / Magpie**（`/v1/models` 含完整 `supported_reasoning_levels`、`/v1/chat/completions`、`/v1/completions`、`/v1/responses`、`/props`）、**Ollama**（`/api/tags`、`/api/ps`、`/api/show`、`/api/chat`、`/api/generate`）與 **Anthropic**（`/v1/messages`、`/v1/messages/count_tokens`），可選 `127.0.0.1`、Tailscale IP 或 `0.0.0.0`、API Key 保護、JIT 自動喚醒、閒置自動卸載與 7 級全域思考政策。
+- **前綴快取（Prefix KV，預設開啟）**：續聊與共用同一組系統提示的新對話會直接沿用已算好的狀態。以 `--prefix-cache / --no-prefix-cache`、`--prefix-cache-max-gib`（預設 `2.0`）或 `INKLING_PREFIX_CACHE`、`INKLING_PREFIX_CACHE_MAX_GIB` 調整；在預設 2 GiB 下，約 6 萬 tokens 以上的單一前綴會超過上限而不快取。
 - **完整可觀測性（不含測試頁籤）**：即時顯示引擎相位（`idle / prefill / decode`）、Metal 4 Active/Peak/Cache 記憶體、系統 `vm_stat`、Decode `tok/s` 與 Metal 趨勢圖、Prometheus `/metrics`、最近 100 筆請求追蹤與即時日誌過濾。
 
 ---

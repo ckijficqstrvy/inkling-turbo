@@ -179,6 +179,8 @@ class Settings:
     varloop_max_passes: int
     vision_enabled: bool = False
     vision_max_side: int = 1280
+    prefix_cache: bool = True
+    prefix_cache_max_gib: float = 2.0
 
     @classmethod
     def load(cls, env_file: Optional[Path | str] = None) -> "Settings":
@@ -262,6 +264,8 @@ class Settings:
             varloop_max_passes=_get_int("INKLING_VARLOOP_MAX_PASSES", 3, dotenv),
             vision_enabled=_get_bool("INKLING_VISION", False, dotenv),
             vision_max_side=_get_int("INKLING_VISION_MAX_SIDE", 1280, dotenv),
+            prefix_cache=_get_bool("INKLING_PREFIX_CACHE", True, dotenv),
+            prefix_cache_max_gib=_get_float("INKLING_PREFIX_CACHE_MAX_GIB", 2.0, dotenv),
         )
 
     def to_runtime_config(self) -> RuntimeConfig:
@@ -321,6 +325,8 @@ class Settings:
             "varloop_max_passes": self.varloop_max_passes,
             "vision_enabled": self.vision_enabled,
             "vision_max_side": self.vision_max_side,
+            "prefix_cache": self.prefix_cache,
+            "prefix_cache_max_gib": self.prefix_cache_max_gib,
         }
 
 

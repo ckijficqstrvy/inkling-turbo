@@ -88,7 +88,8 @@ final class ConsoleStore: ObservableObject {
             }
             cur = cur.deletingLastPathComponent()
         }
-        return "/Users/ethan/Documents/inkling-turbo"
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Documents/inkling-turbo").path
     }
 
     func start() {
@@ -325,6 +326,18 @@ final class ConsoleStore: ObservableObject {
                 showToast("對外閘道已關閉")
             } else {
                 errorBanner = res?.error ?? "關閉閘道失敗"
+            }
+            await refreshStatus()
+        }
+    }
+
+    func clearPrefixCache() {
+        Task {
+            let res = await postJSON(path: "/api/cache/clear")
+            if res?.ok == true {
+                showToast("已清除 Prefix KV 前綴快取並釋放顯存")
+            } else {
+                errorBanner = res?.error ?? "清除快取失敗"
             }
             await refreshStatus()
         }

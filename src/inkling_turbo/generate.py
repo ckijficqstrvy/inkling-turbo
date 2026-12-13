@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 import jinja2
 import mlx.core as mx
@@ -19,6 +19,7 @@ import numpy as np
 from .cache import Inkling2Cache
 from .dialect import extract_message_images
 from .loader import LoadedBundle
+from .prefix_cache import PrefixCacheManager, find_system_prefix_boundary
 from .vision import (
     build_chunk_inputs_embeds,
     count_image_grid_tokens,
@@ -53,6 +54,7 @@ class GenerationResult:
     active_metal_gib: float
     rss_gib: float
     spec_stats: Optional[dict[str, Any]] = None
+    cached_prompt_tokens: int = 0
 
 
 def _get_rss_gib() -> float:
@@ -217,20 +219,48 @@ def prepare_multimodal_prompt(
     return expanded_ids, image_embeds
 
 
+def build_prefill_ranges(
+    start_offset: int,
+    total: int,
+    chunk_size: int,
+    checkpoint_at: Optional[int] = None,
+) -> list[tuple[int, int]]:
+    """Build `[start, end)` chunk ranges, splitting at `checkpoint_at` when inside `[start_offset, total)`."""
+    ranges: list[tuple[int, int]] = []
+    pos = start_offset
+    while pos < total:
+        end = min(total, pos + chunk_size)
+        if checkpoint_at is not None and pos < checkpoint_at < end:
+            end = checkpoint_at
+        ranges.append((pos, end))
+        pos = end
+    return ranges
+
+
 def prefill_prompt(
     bundle: LoadedBundle,
     prompt_ids: list[int],
     cache: Inkling2Cache,
     chunk_size: int = 2048,
     image_embeds: Optional[mx.array] = None,
+    *,
+    start_offset: int = 0,
+    checkpoint_at: Optional[int] = None,
+    on_checkpoint: Optional[Callable[[int, Inkling2Cache, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
 ) -> mx.array:
     """Chunked prefill returning logits of shape [1, 1, V] for the final prompt token."""
     total = len(prompt_ids)
+    if start_offset == 0:
+        cache.reserve(total + 256)
     last_logits: Optional[mx.array] = None
     img_cursor = 0
     image_token_id = int(bundle.config.image_token_id)
-    for start in range(0, total, chunk_size):
-        chunk = prompt_ids[start : start + chunk_size]
+    for start, end in build_prefill_ranges(start_offset, total, chunk_size, checkpoint_at):
+        if cancel_event is not None and cancel_event.is_set():
+            break
+        chunk = prompt_ids[start:end]
         if image_embeds is not None and image_token_id in chunk:
             chunk_embeds, img_cursor = build_chunk_inputs_embeds(
                 bundle.model.model.embed,
@@ -255,6 +285,20 @@ def prefill_prompt(
         mx.eval(*to_eval)
         if total > chunk_size or image_embeds is not None:
             mx.clear_cache()
+
+        if checkpoint_at is not None and end == checkpoint_at and on_checkpoint is not None:
+            on_checkpoint(end, cache, "system")
+
+        if on_prefill_progress is not None and not on_prefill_progress(end, total):
+            if cancel_event is not None:
+                cancel_event.set()
+            if end < total and on_checkpoint is not None:
+                on_checkpoint(end, cache, "partial")
+            break
+        if cancel_event is not None and cancel_event.is_set():
+            if end < total and on_checkpoint is not None:
+                on_checkpoint(end, cache, "partial")
+            break
     assert last_logits is not None
     return last_logits
 
@@ -274,6 +318,8 @@ def stream_generate(
     cancel_event: Optional[threading.Event] = None,
     vision_max_side: int = 1280,
     allow_local_image_paths: bool = False,
+    prefix_cache: Optional[PrefixCacheManager] = None,
+    on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (token_id, text_piece, final_result_or_none) with async-pipelined MLX decode."""
     mx.clear_cache()
@@ -294,12 +340,90 @@ def stream_generate(
         max_tokens = min(max_tokens, max(1, max_context - len(prompt_ids)))
 
     cache = bundle.model.make_cache()
+    image_token_id = int(bundle.config.image_token_id)
+    cached_prompt_tokens = 0
+    start_offset = 0
+    logits: Optional[mx.array] = None
 
     t_start = time.perf_counter()
-    logits = prefill_prompt(
-        bundle, prompt_ids, cache, chunk_size=chunk_size, image_embeds=image_embeds
-    )
-    image_embeds = None
+    if prefix_cache is not None:
+        hit = prefix_cache.match(
+            prompt_ids, image_token_id=image_token_id, require_hidden=False
+        )
+        if hit is not None:
+            hit_len = len(hit.token_ids)
+            _, cached_logits = prefix_cache.restore(
+                hit, cache, target_len=len(prompt_ids) + max_tokens + 16
+            )
+            cached_prompt_tokens = hit_len
+            start_offset = hit_len
+            if hit_len == len(prompt_ids) and cached_logits is not None:
+                logits = cached_logits
+
+    if logits is None:
+        sys_boundary: Optional[int] = None
+        if prefix_cache is not None:
+            cand = find_system_prefix_boundary(
+                prompt_ids,
+                image_token_id=image_token_id,
+                min_tokens=prefix_cache.min_cache_tokens,
+            )
+            if cand is not None and cand > start_offset:
+                sys_boundary = cand
+
+        def _on_ckpt(boundary: int, c: Inkling2Cache, kind: str) -> None:
+            if prefix_cache is not None and boundary > start_offset:
+                prefix_cache.store(
+                    prompt_ids[:boundary],
+                    c,
+                    kind=kind,
+                    image_token_id=image_token_id,
+                )
+
+        logits = prefill_prompt(
+            bundle,
+            prompt_ids,
+            cache,
+            chunk_size=chunk_size,
+            image_embeds=image_embeds,
+            start_offset=start_offset,
+            checkpoint_at=sys_boundary,
+            on_checkpoint=_on_ckpt if prefix_cache is not None else None,
+            cancel_event=cancel_event,
+            on_prefill_progress=on_prefill_progress,
+        )
+        image_embeds = None
+        if not (cancel_event is not None and cancel_event.is_set()):
+            if prefix_cache is not None and cache.offset == len(prompt_ids) and image_token_id not in prompt_ids:
+                prefix_cache.store(
+                    prompt_ids,
+                    cache,
+                    kind="prompt",
+                    last_logits=logits,
+                    image_token_id=image_token_id,
+                )
+    else:
+        image_embeds = None
+
+    if (cancel_event is not None and cancel_event.is_set()) or (cache.offset < len(prompt_ids)):
+        t_first = time.perf_counter()
+        yield -1, "", GenerationResult(
+            text="",
+            token_ids=[],
+            prompt_tokens=len(prompt_ids),
+            completion_tokens=0,
+            prefill_time_s=t_first - t_start,
+            decode_time_s=1e-9,
+            ttft_s=t_first - t_start,
+            prefill_tps=0.0,
+            decode_tps=0.0,
+            peak_metal_gib=mx.get_peak_memory() / (1024**3),
+            active_metal_gib=mx.get_active_memory() / (1024**3),
+            rss_gib=_get_rss_gib(),
+            cached_prompt_tokens=cached_prompt_tokens,
+        )
+        return
+
     first_tok = sample_next_token(logits, temperature=temperature, top_p=top_p)
     mx.eval(first_tok)
     t_first = time.perf_counter()
@@ -349,6 +473,7 @@ def stream_generate(
         generated_ids, skip_special_tokens=skip_special_tokens
     )
 
+    computed_tokens = max(0, len(prompt_ids) - cached_prompt_tokens)
     result = GenerationResult(
         text=full_text,
         token_ids=generated_ids,
@@ -357,11 +482,12 @@ def stream_generate(
         prefill_time_s=prefill_time,
         decode_time_s=decode_time,
         ttft_s=prefill_time,
-        prefill_tps=len(prompt_ids) / max(prefill_time, 1e-9),
+        prefill_tps=(computed_tokens / max(prefill_time, 1e-9)) if computed_tokens > 0 else 0.0,
         decode_tps=n_gen / decode_time,
         peak_metal_gib=mx.get_peak_memory() / (1024**3),
         active_metal_gib=mx.get_active_memory() / (1024**3),
         rss_gib=_get_rss_gib(),
+        cached_prompt_tokens=cached_prompt_tokens,
     )
     yield -1, "", result
 

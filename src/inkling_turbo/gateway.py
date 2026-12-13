@@ -73,6 +73,8 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "varloop": cfg.varloop_mode,
         "vision": cfg.vision_enabled,
         "vision_max_side": cfg.vision_max_side,
+        "prefix_cache": cfg.prefix_cache,
+        "prefix_cache_max_gib": cfg.prefix_cache_max_gib,
         "engine_port": 8081,
         "keep_awake": True,
         # External Agent / Magpie gateway parameters
@@ -123,6 +125,8 @@ def normalize_server_config(raw: dict[str, Any], settings: Optional[Settings] = 
     merged["draft"] = "dflash2" if str(merged.get("draft")) == "dflash2" else "off"
     merged["vision"] = bool(merged.get("vision", False))
     merged["vision_max_side"] = max(448, min(2048, int(merged.get("vision_max_side") or 1280)))
+    merged["prefix_cache"] = bool(merged.get("prefix_cache", True))
+    merged["prefix_cache_max_gib"] = max(0.5, min(8.0, float(merged.get("prefix_cache_max_gib") or 2.0)))
     merged["engine_port"] = int(merged.get("engine_port") or 8081)
     merged["keep_awake"] = bool(merged.get("keep_awake", True))
     merged["gateway_enabled"] = bool(merged.get("gateway_enabled", True))
@@ -648,6 +652,9 @@ class EngineManager:
                 "--vision" if cfg.get("vision", False) else "--no-vision",
                 "--vision-max-side",
                 str(int(cfg.get("vision_max_side") or 1280)),
+                "--prefix-cache" if cfg.get("prefix_cache", True) else "--no-prefix-cache",
+                "--prefix-cache-max-gib",
+                str(float(cfg.get("prefix_cache_max_gib") or 2.0)),
             ]
             if cfg.get("moe_core_k"):
                 cmd.extend(["--moe-core-k", str(int(cfg["moe_core_k"]))])
@@ -725,6 +732,34 @@ class EngineManager:
                 pass
             self._status_cache["ts"] = 0.0
             return {"ok": True, "engine": self.status(force=True)}
+
+    def clear_prefix_cache(self) -> dict[str, Any]:
+        st = self.status(force=True)
+        if st["state"] != "running":
+            return {"ok": True, "cleared": 0}
+        port = int(st["port"])
+        conn: Optional[http.client.HTTPConnection] = None
+        reusable = False
+        try:
+            conn, resp = self.pool.request(
+                port, "POST", "/internal/cache/clear", body=b"{}", headers={"Content-Type": "application/json"}, timeout=5.0
+            )
+            raw = resp.read()
+            reusable = not resp.will_close
+            if resp.status == 200:
+                self._status_cache["ts"] = 0.0
+                return json.loads(raw.decode("utf-8"))
+            if resp.status == 409:
+                return json.loads(raw.decode("utf-8"))
+            return {"ok": False, "error": f"HTTP {resp.status}"}
+        except Exception as exc:
+            reusable = False
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if reusable:
+                self.pool.release(port, conn)
+            else:
+                self.pool.discard(conn)
 
 
 class _FastThreadingHTTPServer(ThreadingHTTPServer):
@@ -1299,6 +1334,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
                 "status": http_code,
                 "finish_reason": done_obj.get("finish_reason") or ("error" if err_text else "stop"),
                 "prompt_tokens": int(done_obj.get("prompt_tokens") or 0),
+                "cached_prompt_tokens": int(done_obj.get("cached_prompt_tokens") or 0),
                 "completion_tokens": int(done_obj.get("completion_tokens") or 0),
                 "ttft_ms": float(done_obj.get("ttft_ms") or 0.0),
                 "prefill_tps": float(done_obj.get("prefill_tps") or 0.0),
@@ -1613,6 +1649,8 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         def _on_ev(ev: dict[str, Any]) -> bool:
             nonlocal tool_idx, sent_role
             et = ev.get("type")
+            if et == "progress":
+                return self._send_chunk_bytes(b": keepalive\n\n")
             if et == "reasoning":
                 delta: dict[str, Any] = {"reasoning_content": ev.get("text", "")}
                 if not sent_role:
@@ -1699,6 +1737,8 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         self._open_sse()
 
         def _on_ev(ev: dict[str, Any]) -> bool:
+            if ev.get("type") == "progress":
+                return self._send_chunk_bytes(b": keepalive\n\n")
             if ev.get("type") == "content":
                 return self._send_chunk_bytes(
                     f"data: {json.dumps({'id': cid, 'object': 'text_completion', 'created': created, 'model': model_name, 'choices': [{'text': ev.get('text', ''), 'index': 0, 'finish_reason': None}]}, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -1765,6 +1805,8 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         self._send_chunk_bytes(f"event: response.created\ndata: {json.dumps({'type': 'response.created', 'response': {'id': rid, 'object': 'response', 'status': 'in_progress', 'model': model_name}})}\n\n".encode("utf-8"))
 
         def _on_ev(ev: dict[str, Any]) -> bool:
+            if ev.get("type") == "progress":
+                return self._send_chunk_bytes(b": keepalive\n\n")
             if ev.get("type") == "content":
                 return self._send_chunk_bytes(
                     f"event: response.output_text.delta\ndata: {json.dumps({'type': 'response.output_text.delta', 'delta': ev.get('text', '')}, ensure_ascii=False)}\n\n".encode("utf-8")
@@ -1863,6 +1905,8 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         def _on_ev(ev: dict[str, Any]) -> bool:
             nonlocal block_idx, cur_kind
             et = ev.get("type")
+            if et == "progress":
+                return self._send_chunk_bytes(b": keepalive\n\n")
             if et == "reasoning":
                 if cur_kind != "thinking":
                     if not _close_cur():
@@ -2153,6 +2197,8 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
         if path == "/api/restart":
             self.ctrl.engine.stop()
             return self._send_json(self.ctrl.engine.start(body or None))
+        if path == "/api/cache/clear":
+            return self._send_json(self.ctrl.engine.clear_prefix_cache())
         if path == "/api/gateway/start":
             return self._send_json(self.ctrl.gateway.start(body or None))
         if path == "/api/gateway/stop":

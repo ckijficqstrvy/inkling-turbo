@@ -22,6 +22,11 @@ class SinkKVCache:
         self.values: Optional[mx.array] = None
         self.offset: int = 0
         self._verify_pre_offset: Optional[int] = None
+        self._reserve_len: int = 0
+
+    def reserve(self, target_len: int) -> None:
+        """Hint final expected sequence length so the initial allocation covers it in one shot."""
+        self._reserve_len = max(self._reserve_len, int(target_len))
 
     def update_and_fetch_with_sink(
         self, keys: mx.array, values: mx.array
@@ -29,10 +34,11 @@ class SinkKVCache:
         prev = self.offset
         seq_len = keys.shape[2]
         need = prev + seq_len + 1
+        alloc_need = max(need, self._reserve_len + 1)
         if self.keys is None or need > self.keys.shape[2]:
             b, h, _, d = keys.shape
             have = 0 if self.keys is None else prev
-            n_steps = (need - have + self.step - 1) // self.step
+            n_steps = (alloc_need - have + self.step - 1) // self.step
             new_k = mx.zeros((b, h, n_steps * self.step, d), keys.dtype)
             new_v = mx.zeros((b, h, n_steps * self.step, values.shape[3]), values.dtype)
             if self.keys is None:
@@ -40,6 +46,7 @@ class SinkKVCache:
             else:
                 self.keys = mx.concatenate([self.keys[..., :prev, :], new_k], axis=2)
                 self.values = mx.concatenate([self.values[..., :prev, :], new_v], axis=2)
+            self._reserve_len = 0
 
         self.offset += seq_len
         self.keys[..., prev : self.offset, :] = keys
@@ -355,6 +362,12 @@ class Inkling2Cache:
     @property
     def offset(self) -> int:
         return self.visits[0].kv.offset if self.visits else 0
+
+    def reserve(self, target_len: int) -> None:
+        """Pre-hint total expected KV length on all global SinkKVCache visits."""
+        for visit in self.visits:
+            if isinstance(visit.kv, SinkKVCache):
+                visit.kv.reserve(target_len)
 
     def snapshot(self) -> list[dict[str, Any]]:
         snaps = [v.snapshot() for v in self.visits]
