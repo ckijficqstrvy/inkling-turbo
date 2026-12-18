@@ -59,11 +59,11 @@ struct CloseOptionsSheet: View {
             VStack(spacing: 8) {
                 Button {
                     store.showCloseDialog = false
-                    store.shutdownConsole(stopServices: false)
+                    store.hideConsoleToMenuBar()
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("僅關閉控制台（保留背景服務）").font(.callout.bold())
-                        Text("引擎與 :\(store.status?.gateway.port ?? 11435) Agent 閘道會繼續在背景待機，0 畫面耗能。").font(.caption2).foregroundStyle(.secondary)
+                        Text("隱藏視窗並常駐頂部選單列，引擎與 :\(store.status?.gateway.port ?? 11435) 閘道持續待機。").font(.caption2).foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
@@ -186,8 +186,7 @@ struct InklingTurboConsoleApp: App {
             Text("閘道：\(store.status?.gateway.running == true ? "運行中" : "已停止") (:\(store.status?.gateway.port ?? 11435))")
             Divider()
             Button("打開主控制台視窗") {
-                NSApp.activate(ignoringOtherApps: true)
-                NSApp.windows.first?.makeKeyAndOrderFront(nil)
+                store.showMainConsoleWindow()
             }
             if est == "stopped" {
                 Button("啟動引擎") { store.startEngine(applyDraft: false) }

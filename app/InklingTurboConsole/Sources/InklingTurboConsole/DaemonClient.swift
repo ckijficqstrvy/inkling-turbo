@@ -144,19 +144,23 @@ final class ConsoleStore: ObservableObject {
         }
 
         let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pythonPath)
-        proc.arguments = ["-m", "inkling_turbo.cli", "daemon", "--control-port", "\(controlPort)"]
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        // Truly detach daemon into its own session so terminating the console App never kills background services.
+        proc.arguments = [
+            "-c",
+            "nohup \"$1\" -m inkling_turbo.cli daemon --control-port \"$2\" </dev/null >>\"$3\" 2>&1 &",
+            "_",
+            pythonPath,
+            "\(controlPort)",
+            logFile.path,
+        ]
         proc.currentDirectoryURL = rootURL
         var env = ProcessInfo.processInfo.environment
         let srcPath = rootURL.appendingPathComponent("src").path
         env["PYTHONPATH"] = srcPath + ":" + (env["PYTHONPATH"] ?? "")
         proc.environment = env
-        if let fh = try? FileHandle(forWritingTo: logFile) {
-            _ = try? fh.seekToEnd()
-            proc.standardOutput = fh
-            proc.standardError = fh
-        }
         try? proc.run()
+        proc.waitUntilExit()
     }
 
     private func pingDaemon() async -> Bool {
@@ -355,6 +359,24 @@ final class ConsoleStore: ObservableObject {
             }
             await refreshStatus()
         }
+    }
+
+    func hideConsoleToMenuBar() {
+        isWindowVisible = false
+        for win in NSApp.windows where win.canBecomeKey {
+            win.orderOut(nil)
+        }
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func showMainConsoleWindow() {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.activate(ignoringOtherApps: true)
+        if let win = NSApp.windows.first(where: { $0.canBecomeKey || $0.title.contains("Inkling Turbo") }) {
+            win.makeKeyAndOrderFront(nil)
+            isWindowVisible = true
+        }
+        Task { await refreshStatus() }
     }
 
     func shutdownConsole(stopServices: Bool) {
