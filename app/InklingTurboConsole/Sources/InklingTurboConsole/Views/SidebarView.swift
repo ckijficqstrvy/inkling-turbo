@@ -80,7 +80,8 @@ struct SidebarView: View {
                         Spacer()
                         Label("\(st.config.maxContext / 1024)K", systemImage: "text.alignleft")
                         Spacer()
-                        Label(":\(st.gateway.port)", systemImage: "network")
+                        Label(":\(String(st.gateway.port))", systemImage: "network")
+                            .lineLimit(1)
                     }
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
@@ -164,6 +165,19 @@ struct SidebarView: View {
                                     .padding(.horizontal, 5)
                                     .background(Color.accentColor.opacity(0.25))
                                     .clipShape(Capsule())
+                            }
+                            if tab == .safety, let pend = store.status?.agentSummary?.pendingApprovalsCount, pend > 0 {
+                                Text("\(pend)")
+                                    .font(.caption2.monospacedDigit().bold())
+                                    .padding(.horizontal, 5)
+                                    .background(Color.orange.opacity(0.28))
+                                    .foregroundStyle(.orange)
+                                    .clipShape(Capsule())
+                            }
+                            if tab == .agent, store.status?.agentSummary?.busy == true {
+                                Circle()
+                                    .fill(Color.orange)
+                                    .frame(width: 7, height: 7)
                             }
                         }
                         .padding(.horizontal, 10)

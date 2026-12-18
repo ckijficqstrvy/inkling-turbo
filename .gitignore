@@ -15,6 +15,7 @@ data/
 app/InklingTurboConsole/.build/
 Inkling Turbo 控制台.app/
 logs/
+config/
 server-config.json
 benchmarks/results/*.tmp
 .DS_Store

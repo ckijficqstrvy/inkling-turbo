@@ -29,6 +29,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from .agent import AgentService, harden_secret_file_posix
 from .dialect import (
     SUPPORTED_REASONING_LEVELS,
     THINKING_LEVELS,
@@ -2086,6 +2087,19 @@ class ControlDaemonState:
             get_config=self.get_config,
             save_config=self.save_config,
         )
+        def _ensure_agent_backend(timeout_s: float = 120.0) -> tuple[bool, str]:
+            if not self.gateway.running:
+                gres = self.gateway.start()
+                if not gres.get("ok"):
+                    return False, f"閘道啟動失敗：{gres.get('error')}"
+            return self.gateway.ensure_engine_ready(timeout_s=timeout_s)
+
+        self.agent = AgentService(
+            root_dir=self.root_dir,
+            logs_dir=self.logs_dir,
+            get_config=self.get_config,
+            ensure_engine_ready=_ensure_agent_backend,
+        )
         self._shutdown_cb: Optional[Callable[[bool], None]] = None
 
     def get_config(self) -> dict[str, Any]:
@@ -2114,6 +2128,7 @@ class ControlDaemonState:
             warnings.append({"kind": "port", "title": f"引擎連接埠 {cfg['engine_port']} 已被佔用", "detail": "請更改 engine_port 或釋放佔用程序。"})
         if not gw["running"] and _port_open(int(cfg["gateway_port"])):
             warnings.append({"kind": "port", "title": f"閘道連接埠 {cfg['gateway_port']} 已被佔用", "detail": "請更改 gateway_port 或釋放佔用程序。"})
+        agent_st = self.agent.status_snapshot()
         return {
             "daemon_pid": os.getpid(),
             "control_port": self.control_port,
@@ -2125,6 +2140,12 @@ class ControlDaemonState:
             "models": models,
             "warnings": warnings,
             "telemetry_series": list(self.gateway.telemetry_series),
+            "agent_summary": {
+                "busy": agent_st["busy"],
+                "pending_approvals_count": len(agent_st["pending_approvals"]),
+                "mcp_tool_count": agent_st["mcp_tool_count"],
+                "enabled_skills_count": agent_st["enabled_skills_count"],
+            },
         }
 
 
@@ -2169,11 +2190,77 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
                 items = list(self.ctrl.gateway.recent_requests)
             return self._send_json({"requests": items, "total": self.ctrl.gateway._total_requests})
         if path == "/api/logs":
-            src = (qs.get("source") or ["engine"])[0]
-            lines = max(20, min(1000, int((qs.get("lines") or ["200"])[0])))
+            src = (qs.get("source") or ["all"])[0]
+            lines = max(20, min(10000, int((qs.get("lines") or ["1000"])[0])))
             q = (qs.get("q") or [""])[0]
-            target = self.ctrl.engine.log_file if src == "engine" else self.ctrl.daemon_log
-            return self._send_json({"source": src, "path": str(target), "lines": _tail_lines(target, lines, q)})
+            if src == "engine":
+                return self._send_json({"source": src, "path": str(self.ctrl.engine.log_file), "lines": _tail_lines(self.ctrl.engine.log_file, lines, q)})
+            if src == "daemon":
+                return self._send_json({"source": src, "path": str(self.ctrl.daemon_log), "lines": _tail_lines(self.ctrl.daemon_log, lines, q)})
+            if src == "safety":
+                return self._send_json({"source": src, "path": str(self.ctrl.agent.audit_log.log_path), "lines": _tail_lines(self.ctrl.agent.audit_log.log_path, lines, q)})
+            # "all": combine engine + daemon + safety audit logs
+            merged: list[str] = []
+            for tag, p in [
+                ("ENGINE", self.ctrl.engine.log_file),
+                ("DAEMON", self.ctrl.daemon_log),
+                ("SAFETY", self.ctrl.agent.audit_log.log_path),
+            ]:
+                for ln in _tail_lines(p, lines, q):
+                    merged.append(f"[{tag}] {ln}")
+            return self._send_json({"source": "all", "path": str(self.ctrl.logs_dir), "lines": merged[-lines:]})
+        if path == "/api/agent/status":
+            return self._send_json(self.ctrl.agent.status_snapshot())
+        if path == "/api/agent/sessions":
+            return self._send_json({"sessions": self.ctrl.agent.list_sessions()})
+        if path == "/api/agent/session":
+            sid = (qs.get("id") or ["default"])[0]
+            return self._send_json({"session_id": sid, "messages": self.ctrl.agent.load_session_messages(sid)})
+        if path == "/api/agent/events":
+            rid = (qs.get("run_id") or [""])[0]
+            ev_q = self.ctrl.agent.get_event_queue(rid)
+            if ev_q is None:
+                return self._send_json({"error": "unknown_run_id"}, code=404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            try:
+                while True:
+                    try:
+                        item = ev_q.get(timeout=5.0)
+                    except queue.Empty:
+                        self.wfile.write(b": keepalive\n\n")
+                        self.wfile.flush()
+                        continue
+                    if item is None:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
+                        break
+                    chunk = f"data: {json.dumps(item, ensure_ascii=False)}\n\n".encode("utf-8")
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+            return
+        if path == "/api/mcp/servers":
+            return self._send_json({"servers": self.ctrl.agent.mcp.list_servers()})
+        if path == "/api/skills":
+            return self._send_json({"skills": self.ctrl.agent.skills.refresh()})
+        if path == "/api/safety/status":
+            return self._send_json(self.ctrl.agent.get_safety_status())
+        if path == "/api/plugins":
+            return self._send_json({"plugins": self.ctrl.agent.plugins.list_plugins()})
+        if path == "/api/agent/context_hud":
+            sid = (qs.get("session_id") or ["default"])[0]
+            em = (qs.get("mcp") or ["1"])[0] != "0"
+            es = (qs.get("skills") or ["1"])[0] != "0"
+            esh = (qs.get("shell") or ["1"])[0] != "0"
+            return self._send_json(
+                self.ctrl.agent.context_hud_snapshot(sid, enable_mcp=em, enable_skills=es, enable_shell=esh)
+            )
         self._send_json({"error": "not_found"}, code=404)
 
     def do_POST(self) -> None:
@@ -2205,6 +2292,107 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
             return self._send_json(self.ctrl.gateway.stop())
         if path == "/api/gateway/config":
             return self._send_json(self.ctrl.gateway.update_config(body))
+        if path == "/api/agent/run":
+            return self._send_json(
+                self.ctrl.agent.start_run(
+                    prompt=str(body.get("prompt") or ""),
+                    session_id=str(body.get("session_id") or "default"),
+                    mode=str(body.get("mode") or "agent"),
+                    reasoning_effort=str(body.get("reasoning_effort") or "default"),
+                    temperature=float(body.get("temperature") if body.get("temperature") is not None else 0.2),
+                    max_steps=int(body.get("max_steps") or 20),
+                    attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else None,
+                    enable_mcp=bool(body.get("enable_mcp", True)),
+                    enable_skills=bool(body.get("enable_skills", True)),
+                    enable_shell=bool(body.get("enable_shell", True)),
+                )
+            )
+        if path == "/api/agent/fork":
+            idx = body.get("up_to_index")
+            return self._send_json(
+                self.ctrl.agent.fork_session(
+                    str(body.get("session_id") or "default"),
+                    up_to_index=int(idx) if idx is not None else None,
+                )
+            )
+        if path == "/api/agent/arena":
+            return self._send_json(
+                self.ctrl.agent.run_arena_compare(
+                    prompt=str(body.get("prompt") or ""),
+                    effort_a=str(body.get("effort_a") or "none"),
+                    effort_b=str(body.get("effort_b") or "medium"),
+                )
+            )
+        if path == "/api/plugins/toggle":
+            ok, msg = self.ctrl.agent.plugins.toggle(str(body.get("id") or ""), bool(body.get("enabled", True)))
+            return self._send_json({"ok": ok, "message": msg, "plugins": self.ctrl.agent.plugins.list_plugins()})
+        if path == "/api/safety/redteam":
+            return self._send_json(self.ctrl.agent.run_redteam())
+        if path == "/api/agent/steer":
+            return self._send_json(
+                self.ctrl.agent.steer_run(
+                    str(body.get("message") or ""),
+                    interrupt_current=bool(body.get("interrupt_current", True)),
+                )
+            )
+        if path == "/api/agent/queue":
+            return self._send_json(
+                self.ctrl.agent.enqueue_follow_up(
+                    str(body.get("prompt") or ""),
+                    attachments=body.get("attachments") if isinstance(body.get("attachments"), list) else None,
+                )
+            )
+        if path == "/api/agent/queue/remove":
+            return self._send_json(self.ctrl.agent.remove_follow_up(str(body.get("id") or "")))
+        if path == "/api/agent/stop":
+            return self._send_json(self.ctrl.agent.stop_run())
+        if path == "/api/agent/undo":
+            return self._send_json(self.ctrl.agent.undo_last())
+        if path == "/api/agent/session/delete":
+            return self._send_json(self.ctrl.agent.delete_session(str(body.get("session_id") or "default")))
+        if path == "/api/agent/selftest":
+            return self._send_json(self.ctrl.agent.run_self_test(include_live_llm=bool(body.get("include_live_llm", False))))
+        if path == "/api/mcp/upsert":
+            ok, msg = self.ctrl.agent.mcp.upsert_server(body)
+            return self._send_json({"ok": ok, "message": msg, "servers": self.ctrl.agent.mcp.list_servers()})
+        if path == "/api/mcp/toggle":
+            ok, msg = self.ctrl.agent.mcp.toggle_server(str(body.get("id") or ""), bool(body.get("enabled", False)))
+            return self._send_json({"ok": ok, "message": msg, "servers": self.ctrl.agent.mcp.list_servers()})
+        if path == "/api/mcp/probe":
+            ok, msg = self.ctrl.agent.mcp.probe_server(str(body.get("id") or ""))
+            return self._send_json({"ok": ok, "message": msg, "servers": self.ctrl.agent.mcp.list_servers()})
+        if path == "/api/mcp/delete":
+            ok, msg = self.ctrl.agent.mcp.delete_server(str(body.get("id") or ""))
+            return self._send_json({"ok": ok, "message": msg, "servers": self.ctrl.agent.mcp.list_servers()})
+        if path == "/api/skills/toggle":
+            ok, msg = self.ctrl.agent.skills.set_enabled(str(body.get("name") or ""), bool(body.get("enabled", True)))
+            return self._send_json({"ok": ok, "message": msg, "skills": self.ctrl.agent.skills.list_skills()})
+        if path == "/api/skills/create":
+            ok, msg = self.ctrl.agent.skills.create_skill(
+                str(body.get("name") or ""),
+                str(body.get("description") or ""),
+                str(body.get("body") or ""),
+            )
+            return self._send_json({"ok": ok, "message": msg, "skills": self.ctrl.agent.skills.list_skills()})
+        if path == "/api/skills/delete":
+            ok, msg = self.ctrl.agent.skills.delete_skill(str(body.get("name") or ""))
+            return self._send_json({"ok": ok, "message": msg, "skills": self.ctrl.agent.skills.list_skills()})
+        if path == "/api/safety/config":
+            return self._send_json(self.ctrl.agent.update_safety_config(body))
+        if path == "/api/safety/approve":
+            return self._send_json(
+                self.ctrl.agent.resolve_approval(
+                    str(body.get("approval_id") or ""),
+                    bool(body.get("approved", False)),
+                )
+            )
+        if path == "/api/safety/audit/clear":
+            self.ctrl.agent.audit_log.clear()
+            return self._send_json({"ok": True})
+        if path == "/api/safety/harden":
+            r1 = harden_secret_file_posix(self.ctrl.config_file)
+            r2 = harden_secret_file_posix(self.ctrl.agent.config_dir / "mcp-plugins.json")
+            return self._send_json({"ok": True, "server_config": r1[1], "mcp_plugins": r2[1]})
         if path == "/api/shutdown":
             stop_svc = bool(body.get("stop_services", True))
             self._send_json({"ok": True, "stop_services": stop_svc})
@@ -2253,6 +2441,8 @@ def run_daemon(
         ctrl.gateway.stop(persist_disabled=False)
         ctrl.engine.stop()
     finally:
+        ctrl.agent.stop_run()
+        ctrl.agent.mcp.close_all()
         httpd.server_close()
         ctrl.pool.close_all()
         try:

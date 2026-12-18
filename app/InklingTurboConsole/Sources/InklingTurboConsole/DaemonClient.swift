@@ -3,16 +3,22 @@ import Foundation
 import SwiftUI
 
 enum ConsoleTab: String, CaseIterable, Identifiable {
+    case agent = "Agent 實戰測試"
     case engine = "引擎與掛載參數"
     case gateway = "對外閘道與串接"
+    case mcpSkills = "MCP 與 Skills"
+    case safety = "安全邊界與稽核"
     case observability = "可觀測性儀表板"
     case logs = "即時終端機日誌"
 
     var id: String { rawValue }
     var icon: String {
         switch self {
+        case .agent: return "bubble.left.and.text.bubble.right"
         case .engine: return "cpu"
         case .gateway: return "network"
+        case .mcpSkills: return "puzzlepiece.extension"
+        case .safety: return "shield.checkered"
         case .observability: return "chart.xyaxis.line"
         case .logs: return "terminal"
         }
@@ -45,9 +51,9 @@ final class ConsoleStore: ObservableObject {
 
     @Published var requests: [RequestTraceItem] = []
     @Published var logLines: [String] = []
-    @Published var logSource: String = "engine"
+    @Published var logSource: String = "all"
     @Published var logQuery: String = ""
-    @Published var logLineCount: Int = 200
+    @Published var logLineCount: Int = 1000
     @Published var logAutoScroll: Bool = true
 
     @Published var daemonConnected = false

@@ -10,11 +10,14 @@ struct LogsView: View {
                     .font(.title2.bold())
 
                 Picker("", selection: $store.logSource) {
-                    Text("引擎日誌 (engine.log)").tag("engine")
-                    Text("守護程式日誌 (daemon.log)").tag("daemon")
+                    Text("全部合併").tag("all")
+                    Text("引擎").tag("engine")
+                    Text("守護程式").tag("daemon")
+                    Text("安全稽核").tag("safety")
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 310)
+                .frame(width: 340)
                 .onChange(of: store.logSource) { _, _ in
                     Task { await store.refreshLogs() }
                 }
@@ -45,11 +48,13 @@ struct LogsView: View {
                 Toggle("自動捲動至底部", isOn: $store.logAutoScroll)
                     .font(.caption)
                 Picker("行數", selection: $store.logLineCount) {
-                    Text("100 行").tag(100)
                     Text("200 行").tag(200)
                     Text("500 行").tag(500)
+                    Text("1000 行").tag(1000)
+                    Text("3000 行").tag(3000)
+                    Text("5000 行").tag(5000)
                 }
-                .frame(width: 110)
+                .frame(width: 120)
                 .onChange(of: store.logLineCount) { _, _ in
                     Task { await store.refreshLogs() }
                 }

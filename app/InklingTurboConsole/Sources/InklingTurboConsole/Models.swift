@@ -373,6 +373,7 @@ struct DaemonStatusResponse: Codable {
     let models: ModelCatalog
     let warnings: [PortWarning]
     let telemetrySeries: [TelemetryPoint]
+    let agentSummary: AgentSummary?
 
     enum CodingKeys: String, CodingKey {
         case config, engine, gateway, hardware, models, warnings
@@ -380,6 +381,7 @@ struct DaemonStatusResponse: Codable {
         case controlPort = "control_port"
         case repoRoot = "repo_root"
         case telemetrySeries = "telemetry_series"
+        case agentSummary = "agent_summary"
     }
 }
 

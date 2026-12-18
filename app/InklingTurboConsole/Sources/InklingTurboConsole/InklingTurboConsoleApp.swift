@@ -98,6 +98,7 @@ struct CloseOptionsSheet: View {
 
 struct RootContentView: View {
     @ObservedObject var store: ConsoleStore
+    @ObservedObject var agentStore: AgentStore
     let delegate: AppDelegate
 
     var body: some View {
@@ -132,10 +133,16 @@ struct RootContentView: View {
                     }
 
                     switch store.selectedTab {
+                    case .agent:
+                        AgentTestView(store: store, agent: agentStore)
                     case .engine:
                         EngineConfigView(store: store)
                     case .gateway:
                         GatewayView(store: store)
+                    case .mcpSkills:
+                        McpSkillsView(agent: agentStore)
+                    case .safety:
+                        SafetyBoundaryView(agent: agentStore)
                     case .observability:
                         ObservabilityView(store: store)
                     case .logs:
@@ -173,10 +180,11 @@ struct RootContentView: View {
 struct InklingTurboConsoleApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var store = ConsoleStore()
+    @StateObject private var agentStore = AgentStore()
 
     var body: some Scene {
         WindowGroup("Inkling Turbo 控制台") {
-            RootContentView(store: store, delegate: appDelegate)
+            RootContentView(store: store, agentStore: agentStore, delegate: appDelegate)
         }
         .defaultSize(width: 1080, height: 720)
 
