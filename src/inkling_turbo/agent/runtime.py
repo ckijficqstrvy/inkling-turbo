@@ -1071,6 +1071,8 @@ class AgentService:
 
             # Build conversation messages (keep static system prompt for Prefix KV Cache!)
             sys_prompt = AGENT_SYSTEM_PROMPT if mode == "agent" else PLAIN_SYSTEM_PROMPT
+            if mode == "agent" and str(reasoning_effort).strip().lower() in ("none", "0", "off"):
+                sys_prompt += "\n6. 目前為極速低思考模式：內部思考務必精簡（勿長篇反覆糾結），立即呼叫工具或直接給出結論。"
             if mode == "agent" and enable_skills:
                 skill_block = self.skills.build_tier1_prompt_block()
                 if skill_block:
@@ -1134,7 +1136,7 @@ class AgentService:
                         tools=tools,
                         reasoning_effort=reasoning_effort,
                         temperature=temperature,
-                        max_tokens=2048,
+                        max_tokens=8192,
                         on_delta=lambda s: emit({"type": "delta", "text": s}),
                         on_thinking=lambda s: emit({"type": "thinking", "text": s}),
                     )
