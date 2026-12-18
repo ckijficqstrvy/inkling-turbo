@@ -596,6 +596,7 @@ class AgentService:
             t_req_start = time.monotonic()
             t_first_tok: float | None = None
             chunk_count = 0
+            repetition_detected = False
 
             while not self._stop_flag.is_set() and not self._steer_interrupt_flag.is_set():
                 raw_line = resp.readline()
@@ -627,6 +628,15 @@ class AgentService:
                     chunk_count += 1
                     thinking_parts.append(str(rc))
                     on_thinking(str(rc))
+                    # Detect degenerate infinite repetition loop inside <think>
+                    if chunk_count % 40 == 0:
+                        joined_th = "".join(thinking_parts)
+                        if len(joined_th) >= 600:
+                            tail = joined_th[-120:]
+                            if joined_th.count(tail) >= 3:
+                                repetition_detected = True
+                                finish_reason = "repetition_loop"
+                                break
                 txt = delta.get("content")
                 if txt:
                     if t_first_tok is None:
@@ -1172,6 +1182,12 @@ class AgentService:
                     self._drain_steer_messages(messages, emit)
                     emit({"type": "status", "message": "已接收插話，轉向繼續生成…"})
                     continue
+
+                if res.get("finish_reason") == "repetition_loop":
+                    loop_msg = "⚠️ 偵測到模型思考進入無限重複迴圈，已自動熔斷中斷（建議切換思考等級或換個問法重試）。"
+                    emit({"type": "delta", "text": loop_msg})
+                    final_text = loop_msg
+                    break
 
                 if not tcs or mode != "agent" or self._stop_flag.is_set():
                     if not self._stop_flag.is_set() and self._drain_steer_messages(messages, emit):

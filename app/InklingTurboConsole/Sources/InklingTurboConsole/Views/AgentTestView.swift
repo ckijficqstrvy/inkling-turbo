@@ -17,6 +17,7 @@ struct AgentTestView: View {
     @State private var historyQuery: String = ""
     @State private var autoScrollEnabled: Bool = true
     @State private var isBottomVisible: Bool = true
+    @State private var scrollMonitor: Any? = nil
     @State private var copiedEntryId: UUID? = nil
 
     private let reasoningLevels = ["default", "none", "low", "medium", "high"]
@@ -181,15 +182,19 @@ struct AgentTestView: View {
                                 .frame(height: 16)
                                 .id("BOTTOM_ANCHOR")
                                 .onAppear { isBottomVisible = true }
-                                .onDisappear { isBottomVisible = false }
+                                .onDisappear {
+                                    isBottomVisible = false
+                                    autoScrollEnabled = false
+                                }
                         }
                         .padding(.horizontal, 18)
                         .padding(.vertical, 14)
                     }
 
-                    if !agent.timeline.isEmpty && !isBottomVisible {
+                    if !agent.timeline.isEmpty && (!isBottomVisible || !autoScrollEnabled) {
                         Button {
                             autoScrollEnabled = true
+                            isBottomVisible = true
                             withAnimation(.easeOut(duration: 0.2)) {
                                 proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                             }
@@ -209,20 +214,35 @@ struct AgentTestView: View {
                     }
                 }
                 .onAppear {
+                    if scrollMonitor == nil {
+                        scrollMonitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { event in
+                            // Any upward scroll immediately pauses auto-scroll so user never fights the stream
+                            if event.scrollingDeltaY > 1.5 {
+                                DispatchQueue.main.async {
+                                    self.autoScrollEnabled = false
+                                }
+                            }
+                            return event
+                        }
+                    }
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
                         proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
+                    }
+                }
+                .onDisappear {
+                    if let mon = scrollMonitor {
+                        NSEvent.removeMonitor(mon)
+                        scrollMonitor = nil
                     }
                 }
                 .onChange(of: agent.timeline.count) { _, _ in
                     guard autoScrollEnabled else { return }
                     DispatchQueue.main.async {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
-                        }
+                        proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                     }
                 }
                 .onChange(of: agent.streamRevision) { _, _ in
-                    guard autoScrollEnabled else { return }
+                    guard autoScrollEnabled && isBottomVisible else { return }
                     DispatchQueue.main.async {
                         proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                     }
