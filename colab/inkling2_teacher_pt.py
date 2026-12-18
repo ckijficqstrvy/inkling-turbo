@@ -684,10 +684,19 @@ class Inkling2TeacherPT(nn.Module):
     def softcapped_top_k(
         self, normed_slice: torch.Tensor, top_k: int = 16
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        idx, vals, _ = self.softcapped_top_k_with_lse(normed_slice, top_k=top_k)
+        return idx, vals
+
+    @torch.no_grad()
+    def softcapped_top_k_with_lse(
+        self, normed_slice: torch.Tensor, top_k: int = 64
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return ``(top_ids [B, L, K], top_logits [B, L, K], full_vocab_lse [B, L])``."""
         logits = F.linear(normed_slice.to(self.unembed_w.dtype), self.unembed_w)
         logits = logits[..., : self.cfg.unpadded_vocab_size].float()
         cap = self.cfg.final_logit_softcapping
         if cap:
             logits = torch.tanh(logits / cap) * cap
+        lse = torch.logsumexp(logits, dim=-1)
         vals, idx = torch.topk(logits, top_k, dim=-1)
-        return idx.to(torch.int32), vals.to(torch.float16)
+        return idx.to(torch.int32), vals.to(torch.float16), lse.to(torch.float32)

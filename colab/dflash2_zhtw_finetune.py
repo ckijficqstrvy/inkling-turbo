@@ -237,7 +237,7 @@ def _extract_split(
                 total_l = len(r["full_ids"])
                 p_len = r["p_len"]
                 gen_norm = normed[bi : bi + 1, p_len - 1 : total_l - 1, :]
-                top_ids, top_vals = teacher.softcapped_top_k(gen_norm, top_k=top_k)
+                top_ids, top_vals, t_lse = teacher.softcapped_top_k_with_lse(gen_norm, top_k=top_k)
 
                 key_pre = f"s{local_idx:04d}"
                 tensors[f"{key_pre}.token_ids"] = torch.tensor(r["full_ids"], dtype=torch.int32)
@@ -248,8 +248,9 @@ def _extract_split(
                     tensors[f"{key_pre}.target_hidden_scale"] = s_h.cpu()
                 else:
                     tensors[f"{key_pre}.target_hidden"] = th_slice.cpu().to(torch.bfloat16).contiguous()
-                tensors[f"{key_pre}.top16_ids"] = top_ids[0].cpu()
-                tensors[f"{key_pre}.top16_logits"] = top_vals[0].cpu()
+                tensors[f"{key_pre}.top_ids"] = top_ids[0].cpu()
+                tensors[f"{key_pre}.top_logits"] = top_vals[0].cpu()
+                tensors[f"{key_pre}.teacher_lse"] = t_lse[0].cpu()
                 is_zh = 1 if str(r["domain"]).startswith("zh_tw") else 0
                 tensors[f"{key_pre}.meta"] = torch.tensor(
                     [p_len, 1 if is_val else 0, is_zh, int(round(r["temperature"] * 100))],
@@ -290,7 +291,7 @@ def stage_extract(args: argparse.Namespace) -> None:
             max_seq_len=args.max_seq_len,
             shard_size=args.shard_size,
             batch_size=args.extract_batch_size,
-            top_k=16,
+            top_k=args.top_k,
             shard_dtype=args.shard_dtype,
         )
     if train_traj.exists():
@@ -302,7 +303,7 @@ def stage_extract(args: argparse.Namespace) -> None:
             max_seq_len=args.max_seq_len,
             shard_size=args.shard_size,
             batch_size=args.extract_batch_size,
-            top_k=16,
+            top_k=args.top_k,
             shard_dtype=args.shard_dtype,
         )
 
@@ -346,16 +347,21 @@ class _ShardSampleStore:
     def get(self, idx: int) -> dict[str, torch.Tensor | int | bool | float]:
         sf, pre, p_len, total_len, is_zh, temp = self.index[idx]
         d = self._load_shard(sf)
+        ids_key = f"{pre}.top_ids" if f"{pre}.top_ids" in d else f"{pre}.top16_ids"
+        logits_key = f"{pre}.top_logits" if f"{pre}.top_logits" in d else f"{pre}.top16_logits"
         rec: dict[str, Any] = {
             "token_ids": d[f"{pre}.token_ids"],
             "target_hidden": d[f"{pre}.target_hidden"],
-            "top16_ids": d[f"{pre}.top16_ids"],
-            "top16_logits": d[f"{pre}.top16_logits"],
+            "top_ids": d[ids_key],
+            "top_logits": d[logits_key],
             "p_len": p_len,
             "total_len": total_len,
             "is_zh": is_zh,
             "temperature": temp,
         }
+        lse_key = f"{pre}.teacher_lse"
+        if lse_key in d:
+            rec["teacher_lse"] = d[lse_key]
         scale_key = f"{pre}.target_hidden_scale"
         if scale_key in d:
             rec["target_hidden_scale"] = d[scale_key]
@@ -377,8 +383,11 @@ def _collate_anchor_batch(
     queries = torch.full((b, block_size), mask_id, dtype=torch.long)
     targets = torch.zeros((b, gamma), dtype=torch.long)
     preds = torch.zeros((b, gamma), dtype=torch.long)
-    t_ids = torch.zeros((b, gamma, 16), dtype=torch.long)
-    t_logits = torch.zeros((b, gamma, 16), dtype=torch.float32)
+    top_k = int(samples[0][0]["top_ids"].shape[-1])
+    has_lse = "teacher_lse" in samples[0][0]
+    t_ids = torch.zeros((b, gamma, top_k), dtype=torch.long)
+    t_logits = torch.zeros((b, gamma, top_k), dtype=torch.float32)
+    t_lse = torch.zeros((b, gamma), dtype=torch.float32) if has_lse else None
 
     for i, (rec, anchor) in enumerate(samples):
         p_len = int(rec["p_len"])
@@ -395,8 +404,10 @@ def _collate_anchor_batch(
         queries[i, 0] = toks[0]
         targets[i] = toks[1:]
         preds[i] = toks[:gamma]
-        t_ids[i] = rec["top16_ids"][gen_off + 1 : gen_off + block_size].long()
-        t_logits[i] = rec["top16_logits"][gen_off + 1 : gen_off + block_size].float()
+        t_ids[i] = rec["top_ids"][gen_off + 1 : gen_off + block_size].long()
+        t_logits[i] = rec["top_logits"][gen_off + 1 : gen_off + block_size].float()
+        if t_lse is not None:
+            t_lse[i] = rec["teacher_lse"][gen_off + 1 : gen_off + block_size].float()
 
     max_c = max(ctx_lens)
     hid_dim = ctxs[0].shape[-1]
@@ -407,7 +418,7 @@ def _collate_anchor_batch(
         ctx_hidden[i, max_c - clen :] = ch
         ctx_mask[i, max_c - clen :] = True
 
-    return {
+    out = {
         "queries": queries.to(device),
         "ctx_hidden": ctx_hidden.to(device),
         "ctx_mask": ctx_mask.to(device),
@@ -416,6 +427,9 @@ def _collate_anchor_batch(
         "t_ids": t_ids.to(device),
         "t_logits": t_logits.to(device),
     }
+    if t_lse is not None:
+        out["t_lse"] = t_lse.to(device)
+    return out
 
 
 def _batch_loss(
@@ -426,6 +440,7 @@ def _batch_loss(
     *,
     valid_vocab: int,
     pos_weights: torch.Tensor,
+    ce_weight: float = 0.0,
 ) -> tuple[torch.Tensor, float]:
     h_pred = draft.hidden_states(
         batch["queries"],
@@ -440,37 +455,57 @@ def _batch_loss(
     unary_logits = raw_logits[..., :valid_vocab].float()  # [B, gamma, V]
 
     cap = float(draft.config.final_logit_softcapping or 30.0)
-    t_probs = F.softmax(batch["t_logits"], dim=-1)  # [B, gamma, 16]
     t_ids = batch["t_ids"]
-
     capped_unary = torch.tanh(unary_logits / cap) * cap
     lse = torch.logsumexp(capped_unary, dim=-1, keepdim=True)
     draft_top_lp = torch.gather(capped_unary, -1, t_ids) - lse
-    kl_per_pos = torch.sum(
-        t_probs * (torch.log(torch.clamp(t_probs, min=1e-12)) - draft_top_lp), dim=-1
-    )
+
+    if "t_lse" in batch:
+        # Unbiased full-vocab forward KL with exact remaining tail bucket
+        t_lp = batch["t_logits"] - batch["t_lse"].unsqueeze(-1)
+        t_probs = torch.exp(t_lp)
+        t_tail = torch.clamp(1.0 - t_probs.sum(dim=-1), min=0.0)
+        d_p_sum = torch.exp(draft_top_lp).sum(dim=-1)
+        d_tail_lp = torch.log(torch.clamp(1.0 - d_p_sum, min=1e-7))
+        kl_top = torch.sum(t_probs * (t_lp - draft_top_lp), dim=-1)
+        kl_tail = torch.where(
+            t_tail > 1e-7,
+            t_tail * (torch.log(torch.clamp(t_tail, min=1e-7)) - d_tail_lp),
+            torch.zeros_like(t_tail),
+        )
+        kl_per_pos = kl_top + kl_tail
+    else:
+        t_probs = F.softmax(batch["t_logits"], dim=-1)
+        kl_per_pos = torch.sum(
+            t_probs * (torch.log(torch.clamp(t_probs, min=1e-12)) - draft_top_lp), dim=-1
+        )
     kl_loss = torch.mean(torch.sum(pos_weights[None, :] * kl_per_pos, dim=-1))
 
-    target_lp = torch.gather(capped_unary, -1, batch["targets"].unsqueeze(-1)).squeeze(-1) - lse.squeeze(-1)
-    ce_loss = -torch.mean(torch.sum(pos_weights[None, :] * target_lp, dim=-1))
-
     sel = draft.candidate_selector
+    sel_k = min(int(sel.top_k), int(t_ids.shape[-1]))
+    t_ids_sel = t_ids[..., :sel_k]
+    t_probs_sel = F.softmax(batch["t_logits"][..., :sel_k], dim=-1)
     h_proj = sel.hidden_projection(h_pred).float()  # [B, gamma, rank]
     with torch.set_grad_enabled(sel.predecessor_codebook.requires_grad):
         p_emb = F.embedding(batch["preds"], sel.predecessor_codebook).float()[:, :, None, :]
-        s_emb = F.embedding(t_ids, sel.successor_codebook).float()
+        s_emb = F.embedding(t_ids_sel, sel.successor_codebook).float()
     edges = torch.sum(p_emb * h_proj[:, :, None, :] * s_emb, dim=-1)
-    u_cand = torch.gather(unary_logits, -1, t_ids)
+    u_cand = torch.gather(unary_logits, -1, t_ids_sel)
     sel_scores = torch.tanh((u_cand + edges) / cap) * cap
     sel_lp = sel_scores - torch.logsumexp(sel_scores, dim=-1, keepdim=True)
     sel_kl_pos = torch.sum(
-        t_probs * (torch.log(torch.clamp(t_probs, min=1e-12)) - sel_lp), dim=-1
+        t_probs_sel * (torch.log(torch.clamp(t_probs_sel, min=1e-12)) - sel_lp), dim=-1
     )
     sel_kl = torch.mean(torch.sum(pos_weights[None, :] * sel_kl_pos, dim=-1))
 
-    total = kl_loss + 0.3 * ce_loss + 0.5 * sel_kl
+    total = kl_loss + 0.5 * sel_kl
+    if ce_weight > 0.0:
+        target_lp = torch.gather(capped_unary, -1, batch["targets"].unsqueeze(-1)).squeeze(-1) - lse.squeeze(-1)
+        ce_loss = -torch.mean(torch.sum(pos_weights[None, :] * target_lp, dim=-1))
+        total = total + ce_weight * ce_loss
+
     with torch.no_grad():
-        p1 = (torch.argmax(unary_logits[:, 0], dim=-1) == batch["targets"][:, 0]).float().mean().item()
+        p1 = (torch.argmax(unary_logits[:, 0], dim=-1) == t_ids[:, 0, 0]).float().mean().item()
     return total, p1
 
 
@@ -526,20 +561,30 @@ def _run_validation(
             h_p, raw_l, batch["queries"][:, 0], temperature=0.0, post_softcap=cap,
             softcap_mode=draft.config.selector_softcap_mode, valid_vocab_size=valid_vocab,
         )
-        pred_t1, _, _ = draft.candidate_selector.select(
-            h_p, raw_l, batch["queries"][:, 0], temperature=1.0, post_softcap=cap,
-            softcap_mode=draft.config.selector_softcap_mode, valid_vocab_size=valid_vocab,
-        )
+        t_top1 = batch["t_ids"][:, :, 0]
+
+        # Exact t=1.0 speculative acceptance length using full-vocab softmax
+        unary_logits = raw_l[..., :valid_vocab].float()
+        capped_unary = torch.tanh(unary_logits / cap) * cap
+        q_full = F.softmax(capped_unary, dim=-1)
+        q_top = torch.gather(q_full, -1, batch["t_ids"])
+        if "t_lse" in batch:
+            p_top = torch.exp(batch["t_logits"] - batch["t_lse"].unsqueeze(-1))
+            p_tail = torch.clamp(1.0 - p_top.sum(dim=-1), min=0.0)
+            q_tail = torch.clamp(1.0 - q_top.sum(dim=-1), min=0.0)
+            alpha = torch.minimum(p_top, q_top).sum(dim=-1) + torch.minimum(p_tail, q_tail) * 0.5
+        else:
+            p_top = F.softmax(batch["t_logits"], dim=-1)
+            alpha = torch.minimum(p_top, q_top).sum(dim=-1)
+        exp_t1_tau = (1.0 + torch.cumprod(alpha, dim=-1).sum(dim=-1)).cpu().tolist()
 
         pg_list = pred_greedy.cpu().tolist()
-        pt1_list = pred_t1.cpu().tolist()
-        tgt_list = batch["targets"].cpu().tolist()
-        for (rec, _), pg, pt1, tgt in zip(chunk, pg_list, pt1_list, tgt_list):
-            mg = next((k for k in range(gamma) if pg[k] != tgt[k]), gamma)
+        t1_list = t_top1.cpu().tolist()
+        for (rec, _), pg, t1, et1 in zip(chunk, pg_list, t1_list, exp_t1_tau):
+            mg = next((k for k in range(gamma) if pg[k] != t1[k]), gamma)
             if rec["is_zh"]:
                 zh_taus.append(float(mg + 1))
-                mt1 = next((k for k in range(gamma) if pt1[k] != tgt[k]), gamma)
-                zh_t1_taus.append(float(mt1 + 1))
+                zh_t1_taus.append(float(et1))
             else:
                 rep_taus.append(float(mg + 1))
 
@@ -552,7 +597,7 @@ def _run_validation(
         "val_tau_zh": zh_g,
         "val_tau_zh_t1": zh_t1,
         "val_tau_rep": rep_g,
-        "score": 0.5 * zh_g + 0.5 * zh_t1 + 0.5 * rep_g,
+        "score": 0.40 * zh_g + 0.45 * zh_t1 + 0.15 * rep_g,
     }
 
 
@@ -597,12 +642,16 @@ def stage_train(args: argparse.Namespace) -> None:
     pos_weights = torch.tensor([math.exp(-args.pos_decay * k) for k in range(gamma)], device=device)
     pos_weights = pos_weights / pos_weights.sum()
 
-    optimizer = torch.optim.AdamW(
-        [p for p in draft.parameters() if p.requires_grad],
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-        betas=(0.9, 0.95),
-    )
+    cb_params = [
+        draft.candidate_selector.predecessor_codebook,
+        draft.candidate_selector.successor_codebook,
+    ]
+    cb_ids = {id(p) for p in cb_params}
+    main_params = [p for p in draft.parameters() if p.requires_grad and id(p) not in cb_ids]
+    param_groups = [{"params": main_params, "lr": args.lr, "weight_decay": args.weight_decay}]
+    if args.train_codebooks:
+        param_groups.append({"params": cb_params, "lr": args.cb_lr, "weight_decay": 0.0})
+    optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
     warmup_steps = max(1, int(args.steps * 0.05))
 
     def lr_lambda(step: int) -> float:
@@ -658,7 +707,7 @@ def stage_train(args: argparse.Namespace) -> None:
             )
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 loss, p1 = _batch_loss(
-                    draft, embed_fn, lm_head, batch, valid_vocab=valid_vocab, pos_weights=pos_weights
+                    draft, embed_fn, lm_head, batch, valid_vocab=valid_vocab, pos_weights=pos_weights, ce_weight=args.ce_weight
                 )
             (loss / args.grad_accum).backward()
             step_loss += float(loss.item()) / args.grad_accum
@@ -727,6 +776,7 @@ def main() -> None:
     parser.add_argument("--max-seq-len", type=int, default=640)
     parser.add_argument("--shard-size", type=int, default=250)
     parser.add_argument("--extract-batch-size", type=int, default=4)
+    parser.add_argument("--top-k", type=int, default=64)
     parser.add_argument("--shard-dtype", choices=["int8", "bf16"], default="int8")
 
     # Stage 3 (draft training)
@@ -735,10 +785,12 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=2500)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
-    parser.add_argument("--lr", type=float, default=3e-5)
-    parser.add_argument("--weight-decay", type=float, default=0.05)
+    parser.add_argument("--lr", type=float, default=2e-5)
+    parser.add_argument("--cb-lr", type=float, default=5e-5)
+    parser.add_argument("--ce-weight", type=float, default=0.0)
+    parser.add_argument("--weight-decay", type=float, default=0.02)
     parser.add_argument("--max-ctx", type=int, default=512)
-    parser.add_argument("--zh-ratio", type=float, default=0.65)
+    parser.add_argument("--zh-ratio", type=float, default=0.75)
     parser.add_argument("--pos-decay", type=float, default=0.15)
     parser.add_argument("--val-every", type=int, default=250)
     parser.add_argument("--max-cached-shards", type=int, default=4)

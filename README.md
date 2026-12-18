@@ -323,19 +323,35 @@ open "Inkling Turbo 控制台.app"
 
 ---
 
-## 九、DFlash 2 繁體中文蒸餾準備（Colab G4 / CUDA 三階段）
+## 九、DFlash 2 v2 無偏全詞表繁體中文蒸餾（Colab A100 實戰與 Apple M5 實測）
 
-針對繁體中文長句與程式碼領域的 DFlash 2 草稿微調，套件庫已包含資料前處理腳本與可直接遷移至 Google Colab（推薦 **G4 96 GB / A100**）執行的 PyTorch / CUDA 三階段蒸餾程式：
+針對繁體中文長句與程式碼領域的 DFlash 2 草稿微調，套件庫已包含資料前處理腳本與可直接遷移至 Google Colab（**G4 96 GB / A100 80 GB / A100 40 GB**）執行的 PyTorch / CUDA 三階段無偏蒸餾程式：
 
-1. **本機語料清理與去重（已就緒規則）**：
-   ```bash
-   .venv/bin/python scripts/prepare_dflash2_dataset.py
-   ```
+### 1. 三階段蒸餾管線與 v1 → v2 關鍵演進
+1. **語料清理與去污**（[`scripts/prepare_dflash2_dataset.py`](scripts/prepare_dflash2_dataset.py)）：
    產出隔離測試集的乾淨語料（`25,000` 筆訓練 prompt：`zh_tw 17,500` + `code 4,500` + `math 2,500` + `json 500`；`454` 筆驗證 prompt，不重疊校驗 `disjoint_check: true`）。
-2. **Colab 執行 [`colab/dflash2_zhtw_finetune.ipynb`](colab/dflash2_zhtw_finetune.ipynb)** 或直接執行三階段管線：
-   - **Stage 1 (`--stage generate`)**：以 vLLM 高吞吐採樣 Teacher 軌跡（`--gen-chunk-size 500 --max-gen-tokens 256`）。
-   - **Stage 2 (`--stage extract`)**：純 PyTorch `Inkling2TeacherPT`（支援 `NVFP4` / `MXFP8` 動態反量化及 `--offload-experts`）萃取 `[5, 23, 41, 48]` 隱藏特徵與 Softcapped Top-16 logits 存成 safetensors 分片。
-   - **Stage 3 (`--stage train`)**：凍結 Teacher Embedding/Head，對 `DFlash2DraftModelPT` 進行 Full FT 或 LoRA 蒸餾（KL + CE + CandidateSelector 邊校正），即時監控 `val_tau_zh`、`val_tau_zh_t1` 與 `val_tau_rep`，並匯出與 MLX 完全對齊的 81 張量 BF16 `model.safetensors`（可無縫接回本機 `inkling-turbo`）。
+2. **Stage 1 (`--stage generate`)**：以 vLLM 高吞吐採樣官方 `thinkingmachines/Inkling-2-Mini` 線上軌跡（`--gen-chunk-size 500 --max-gen-tokens 256`）。
+3. **Stage 2 (`--stage extract`)**：純 PyTorch `Inkling2TeacherPT`（支援 `NVFP4` / `MXFP8` 動態反量化與 `--offload-experts`，A100 40 GB 調至 `--extract-batch-size 12` 可將 PCIe 專家傳輸提速 **2.74×**）萃取 `[5, 23, 41, 48]` 隱藏特徵、**全詞表 `teacher_lse`（`logsumexp`）與 Softcapped Top-64 logits** 存成 per-layer INT8 safetensors 分片。
+4. **Stage 3 (`--stage train`) — v1 過銳化診斷與 v2 無偏全詞表蒸餾修復**：
+   - **v1 發現**：僅保留 Top-16 logits 重新歸一化並疊加 `0.3 * ce_loss`（one-hot 交叉熵）且凍結雙字詞轉移碼本時，雖能拉升 Greedy 接受長度（`2.299 → 2.355`），卻會造成機率分佈過銳化，導致 `t=1.0` 期望接受長度反向下降（`2.190 → 2.045`）。
+   - **v2 修復**：改為以 `teacher_lse` 還原 Top-64 真實全詞表機率並對剩餘尾部質量建立**無偏尾端分桶 Forward KL**（`--ce-weight 0.0`），同時解凍 `CandidateSelector` 雙字詞轉移碼本（`--train-codebooks --cb-lr 5e-5`）並拉高繁中採樣比至 `--zh-ratio 0.75`，匯出與 MLX 完全對齊的 81 張量 BF16 `model.safetensors`。
+
+### 2. Colab 驗證集演進（精確 Speculative Decoding 期望接受長度）
+
+| 訓練階段 | 繁中 Greedy $\tau$ | 繁中 `t=1.0` $\mathbb{E}[\tau]$ | 繁中 Pos-1 命中率 | Code/Math/JSON Greedy $\tau$ | Code/Math/JSON `t=1.0` $\mathbb{E}[\tau]$ |
+|---|---:|---:|---:|---:|---:|
+| 原始 `incoai/Inkling-2-Mini-DFlash2` | `1.854` | `1.755` | `43.1%` | `4.642` | `4.238` |
+| v2 Step 500 | `2.312` | `2.032` | `67.6%` | `4.988` | `4.448` |
+| v2 Step 1250 | `2.412` | `2.131` | `72.9%` | `5.201` | `4.514` |
+| **v2 Step 2000（BEST）** | **`2.428`** (**+31.0%**) | **`2.147`** (**+22.3%**) | **`73.8%`** (**+30.7%**) | **`5.191`** (**+11.8%**) | **`4.527`** (**+6.8%**) |
+
+### 3. Apple M5（24 GB）端到端實機驗收（`d4h4 + k5_core3 + DFlash 2 v2`）
+完整報表見 [`benchmarks/results/colab_dflash2_zhtw_v2_bench.md`](benchmarks/results/colab_dflash2_zhtw_v2_bench.md) 與 [`benchmarks/results/colab_dflash2_zhtw_v2_eval.json`](benchmarks/results/colab_dflash2_zhtw_v2_eval.json)：
+
+* **繁中日常（`zh_tw`, `t=1.0`）**：**`45.37 tok/s`**（較原版 DFlash 2 `39.89–41.40 tok/s` 再提升 `+4.0–5.5 tok/s`、較 Strata `+38%`）
+* **數學（`math`, `t=0.0`）**：**`84.72 tok/s`**（`tau=5.25`，較原版 `74.03–74.52 tok/s` 提升 `+13.7%`）
+* **JSON（`json`, `t=0.0`）**：**`92.36 tok/s`**（`tau=7.18`）｜**寫碼（`code`, `t=0.2`）**：**`58.51 tok/s`**（`tau=4.92`）
+* **記憶體與準確率**：Peak Metal **`11.93 GiB`**（9.6K 長文 `13.61 GiB`）、10 項自動化回歸評測 **`10 / 10 PASS`**（含台灣繁中零簡體字 `simp_hits=[]`）。
 
 ---
 
