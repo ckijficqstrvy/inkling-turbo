@@ -1329,6 +1329,10 @@ class AgentService:
                     )
 
             total_dur_s = round(max(0.01, time.monotonic() - run_t0), 2)
+            if not final_text and not self._stop_flag.is_set():
+                notice = "（模型本次將輸出額度全數用於內部思考，未呼叫工具或產生最終回覆。可點「重試」或在工具列確認思考等級。）"
+                emit({"type": "delta", "text": notice})
+                final_text = notice
             if final_text:
                 self._append_session_message(session_id, {"role": "assistant", "content": final_text, "ts": time.time()})
             emit(

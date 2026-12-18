@@ -16,6 +16,7 @@ struct AgentTestView: View {
     @State private var arenaEffortB: String = "medium"
     @State private var historyQuery: String = ""
     @State private var autoScrollEnabled: Bool = true
+    @State private var isBottomVisible: Bool = true
     @State private var copiedEntryId: UUID? = nil
 
     private let reasoningLevels = ["default", "none", "low", "medium", "high"]
@@ -177,14 +178,16 @@ struct AgentTestView: View {
                                     .id(entry.id)
                             }
                             Color.clear
-                                .frame(height: 28)
+                                .frame(height: 16)
                                 .id("BOTTOM_ANCHOR")
+                                .onAppear { isBottomVisible = true }
+                                .onDisappear { isBottomVisible = false }
                         }
                         .padding(.horizontal, 18)
                         .padding(.vertical, 14)
                     }
 
-                    if !agent.timeline.isEmpty {
+                    if !agent.timeline.isEmpty && !isBottomVisible {
                         Button {
                             autoScrollEnabled = true
                             withAnimation(.easeOut(duration: 0.2)) {
