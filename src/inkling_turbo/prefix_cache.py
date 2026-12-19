@@ -10,7 +10,13 @@ from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 
-from .cache import ConvStateCache, Inkling2Cache, SinkKVCache, SinkRingKVCache
+from .cache import (
+    ConvStateCache,
+    HadamardK8V4SinkKVCache,
+    Inkling2Cache,
+    SinkKVCache,
+    SinkRingKVCache,
+)
 
 USER_MSG_TOKEN_ID = 200000  # <|message_user|>
 IMAGE_TOKEN_ID = 200054  # <|unused_200054|>
@@ -42,15 +48,15 @@ def _eval_arrays(arrs: list[mx.array]) -> None:
 
 
 def _slice_global_kv(
-    src: Sequence[tuple[mx.array, mx.array]], length: int
-) -> list[tuple[mx.array, mx.array]]:
+    src: Sequence[tuple[mx.array, ...]], length: int
+) -> list[tuple[mx.array, ...]]:
     """Zero-copy prefix views, evaluated now.
 
     MLX streams are thread-local and the engine serves each request on its own thread,
     so a lazy slice left in the cache cannot be evaluated by a later request.
     """
-    views = [(k[..., :length, :], v[..., :length, :]) for k, v in src]
-    _eval_arrays([a for pair in views for a in pair])
+    views = [tuple(arr[..., :length, :] for arr in grp) for grp in src]
+    _eval_arrays([a for grp in views for a in grp])
     return views
 
 
@@ -60,7 +66,7 @@ class PrefixEntry:
     kind: str  # "system" | "prompt" | "partial"
     token_ids: tuple[int, ...]
     global_owner_id: str
-    global_kv: list[tuple[mx.array, mx.array]]
+    global_kv: list[tuple[mx.array, ...]]
     ring_kv: list[tuple[Optional[mx.array], Optional[mx.array], int, int]]
     conv_states: list[tuple[list[Optional[mx.array]], int]]
     hidden_tail: Optional[mx.array]
@@ -167,7 +173,49 @@ class PrefixCacheManager:
         eval_list: list[mx.array] = []
 
         for v_idx, visit in enumerate(cache.visits):
-            if isinstance(visit.kv, SinkKVCache):
+            if isinstance(visit.kv, HadamardK8V4SinkKVCache):
+                from .kernels.kv_hadamard import hadamard_k8v4_page_bounds
+
+                kq_s, ks_s, vq_s, vs_s = entry.global_kv[g_idx]
+                g_idx += 1
+                b, h, L, _ = kq_s.shape
+                cap = ((max(target_len, L) + 256) // 256) * 256
+                pad = max(0, cap - L)
+                if pad > 0:
+                    kq_buf = mx.concatenate([kq_s, mx.zeros((b, h, pad, 128), mx.int8)], axis=2)
+                    ks_buf = mx.concatenate([ks_s, mx.zeros((b, h, pad, 1), mx.float16)], axis=2)
+                    vq_buf = mx.concatenate([vq_s, mx.zeros((b, h, pad, 64), mx.uint8)], axis=2)
+                    vs_buf = mx.concatenate([vs_s, mx.zeros((b, h, pad, 1), mx.float16)], axis=2)
+                else:
+                    kq_buf = mx.array(kq_s)
+                    ks_buf = mx.array(ks_s)
+                    vq_buf = mx.array(vq_s)
+                    vs_buf = mx.array(vs_s)
+                visit.kv.k_q = kq_buf
+                visit.kv.k_s = ks_buf
+                visit.kv.v_q = vq_buf
+                visit.kv.v_s = vs_buf
+                visit.kv.offset = L
+                visit.kv._verify_pre_offset = None
+                visit.kv._reserve_len = 0
+                eval_list.extend((kq_buf, ks_buf, vq_buf, vs_buf))
+                if visit.kv.sparse_budget > 0 and L > 0:
+                    num_p = (L + 63) // 64
+                    cap_p = (cap + 63) // 64
+                    p_mn, p_mx = hadamard_k8v4_page_bounds(kq_buf, ks_buf, 0, num_p, L)
+                    pad_p = max(0, cap_p - num_p)
+                    if pad_p > 0:
+                        z = mx.zeros((b, h, pad_p, 128), mx.float16)
+                        visit.kv.p_min = mx.concatenate([p_mn, z], axis=2)
+                        visit.kv.p_max = mx.concatenate([p_mx, z], axis=2)
+                    else:
+                        visit.kv.p_min = p_mn
+                        visit.kv.p_max = p_mx
+                    eval_list.extend((visit.kv.p_min, visit.kv.p_max))
+                else:
+                    visit.kv.p_min = None
+                    visit.kv.p_max = None
+            elif isinstance(visit.kv, SinkKVCache):
                 k_src, v_src = entry.global_kv[g_idx]
                 g_idx += 1
                 b, h, L, dk = k_src.shape
@@ -231,17 +279,16 @@ class PrefixCacheManager:
             if dependents:
                 new_owner = max(dependents, key=lambda e: len(e.token_ids))
                 L_own = len(new_owner.token_ids)
-                mat_global: list[tuple[mx.array, mx.array]] = []
+                mat_global: list[tuple[mx.array, ...]] = []
                 eval_list: list[mx.array] = []
-                for k_view, v_view in new_owner.global_kv:
-                    kc = mx.contiguous(k_view[..., :L_own, :])
-                    vc = mx.contiguous(v_view[..., :L_own, :])
-                    mat_global.append((kc, vc))
-                    eval_list.extend((kc, vc))
+                for grp in new_owner.global_kv:
+                    mc = tuple(mx.contiguous(a[..., :L_own, :]) for a in grp)
+                    mat_global.append(mc)
+                    eval_list.extend(mc)
                 _eval_arrays(eval_list)
                 new_owner.global_kv = mat_global
                 new_owner.global_owner_id = new_owner.entry_id
-                new_owner.global_bytes = sum(int(k.nbytes + v.nbytes) for k, v in mat_global)
+                new_owner.global_bytes = sum(int(a.nbytes) for grp in mat_global for a in grp)
 
                 for sib in dependents:
                     if sib.entry_id == new_owner.entry_id:
@@ -249,7 +296,7 @@ class PrefixCacheManager:
                     L_sib = len(sib.token_ids)
                     sib.global_kv = _slice_global_kv(mat_global, L_sib)
                     sib.global_owner_id = new_owner.entry_id
-                    sib.global_bytes = sum(int(k.nbytes + v.nbytes) for k, v in sib.global_kv)
+                    sib.global_bytes = sum(int(a.nbytes) for grp in sib.global_kv for a in grp)
 
     def store(
         self,
@@ -270,13 +317,30 @@ class PrefixCacheManager:
 
         toks_tuple = tuple(int(t) for t in token_ids)
 
-        global_kv: list[tuple[mx.array, mx.array]] = []
+        global_kv: list[tuple[mx.array, ...]] = []
         ring_kv: list[tuple[Optional[mx.array], Optional[mx.array], int, int]] = []
         conv_states: list[tuple[list[Optional[mx.array]], int]] = []
         to_eval: list[mx.array] = []
 
         for visit in cache.visits:
-            if isinstance(visit.kv, SinkKVCache):
+            if isinstance(visit.kv, HadamardK8V4SinkKVCache):
+                if (
+                    visit.kv.k_q is None
+                    or visit.kv.k_s is None
+                    or visit.kv.v_q is None
+                    or visit.kv.v_s is None
+                    or visit.kv.offset < L
+                ):
+                    return False
+                grp = (
+                    mx.contiguous(visit.kv.k_q[..., :L, :]),
+                    mx.contiguous(visit.kv.k_s[..., :L, :]),
+                    mx.contiguous(visit.kv.v_q[..., :L, :]),
+                    mx.contiguous(visit.kv.v_s[..., :L, :]),
+                )
+                global_kv.append(grp)
+                to_eval.extend(grp)
+            elif isinstance(visit.kv, SinkKVCache):
                 if visit.kv.keys is None or visit.kv.values is None or visit.kv.offset < L:
                     return False
                 kc = mx.contiguous(visit.kv.keys[..., :L, :])
@@ -304,7 +368,7 @@ class PrefixCacheManager:
             to_eval.append(l_copy)
         _eval_arrays(to_eval)
 
-        global_bytes = sum(int(k.nbytes + v.nbytes) for k, v in global_kv)
+        global_bytes = sum(int(a.nbytes) for grp in global_kv for a in grp)
         ring_conv_hidden_bytes = (
             sum(
                 (int(rk.nbytes) if rk is not None else 0) + (int(rv.nbytes) if rv is not None else 0)

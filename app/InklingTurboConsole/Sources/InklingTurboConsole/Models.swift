@@ -13,6 +13,9 @@ struct ServerConfig: Codable, Equatable {
     var draftHeadBits: Int
     var adaptiveDraft: Bool
     var minTauThreshold: Double
+    var adaptiveVerify: String
+    var globalKv: String
+    var globalKvSparseBudget: Int
     var moeTopK: Int
     var moeCoreK: Int?
     var moePass3K: Int?
@@ -49,6 +52,9 @@ struct ServerConfig: Codable, Equatable {
         case draftHeadBits = "draft_head_bits"
         case adaptiveDraft = "adaptive_draft"
         case minTauThreshold = "min_tau_threshold"
+        case adaptiveVerify = "adaptive_verify"
+        case globalKv = "global_kv"
+        case globalKvSparseBudget = "global_kv_sparse_budget"
         case moeTopK = "moe_top_k"
         case moeCoreK = "moe_core_k"
         case moePass3K = "moe_pass3_k"
@@ -78,6 +84,9 @@ struct ServerConfig: Codable, Equatable {
         draftHeadBits = try c.decode(Int.self, forKey: .draftHeadBits)
         adaptiveDraft = try c.decode(Bool.self, forKey: .adaptiveDraft)
         minTauThreshold = try c.decode(Double.self, forKey: .minTauThreshold)
+        adaptiveVerify = try c.decodeIfPresent(String.self, forKey: .adaptiveVerify) ?? "roofline"
+        globalKv = try c.decodeIfPresent(String.self, forKey: .globalKv) ?? "k8v4"
+        globalKvSparseBudget = try c.decodeIfPresent(Int.self, forKey: .globalKvSparseBudget) ?? 4096
         moeTopK = try c.decode(Int.self, forKey: .moeTopK)
         moeCoreK = try c.decodeIfPresent(Int.self, forKey: .moeCoreK)
         moePass3K = try c.decodeIfPresent(Int.self, forKey: .moePass3K)
@@ -100,11 +109,14 @@ struct ServerConfig: Codable, Equatable {
     }
 
     var estimatedMemoryGiB: Double {
-        let baseGiB: Double = denseBits <= 4 ? 10.6 : 15.8
-        let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : 0.6) : 0.0
+        let baseGiB: Double = denseBits <= 4 ? 11.08 : 15.8
+        let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : 0.42) : 0.0
         let visionGiB: Double = vision ? 0.35 : 0.0
-        let kvGiB = Double(maxContext) / 32768.0 * 0.85
-        return baseGiB + draftGiB + visionGiB + kvGiB
+        // 8 Global KV visits x 8 kv_heads: FP16 = 512 B/tok/head (~8.0 GiB @256K), k8v4 = 196 B/tok/head (~3.06 GiB @256K) + 0.125 GiB page bounds
+        let bytesPerTokHead: Double = globalKv == "k8v4" ? 196.0 : 512.0
+        let sparseMetaGiB: Double = (globalKv == "k8v4" && globalKvSparseBudget > 0) ? (Double(maxContext) / 262144.0 * 0.125) : 0.0
+        let globalKvGiB = (64.0 * Double(maxContext) * bytesPerTokHead) / 1073741824.0 + sparseMetaGiB + 0.16
+        return baseGiB + draftGiB + visionGiB + globalKvGiB
     }
 }
 

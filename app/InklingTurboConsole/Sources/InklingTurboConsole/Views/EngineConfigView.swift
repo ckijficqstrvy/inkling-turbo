@@ -4,7 +4,7 @@ struct EngineConfigView: View {
     @ObservedObject var store: ConsoleStore
     @State private var showAdvanced = false
 
-    private let contextPresets = [8192, 16384, 32768, 65536, 131072]
+    private let contextPresets = [8192, 16384, 32768, 65536, 131072, 262144]
     private let chunkPresets = [512, 1024, 2048, 4096]
     private let blockPresets = [4, 6, 8]
 
@@ -67,11 +67,12 @@ struct EngineConfigView: View {
         GroupBox("一鍵推薦預設（M5 / Apple Silicon Metal 4）") {
             HStack(spacing: 10) {
                 presetButton(
-                    title: "Phase 5 極速全能",
-                    subtitle: "DFlash2 K=8 · d4h4 · Top-5/Core-3",
-                    isSelected: cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.denseBits == 4 && cfg.wrappedValue.draftBits == 4
+                    title: "Phase 10 256K 極速全能",
+                    subtitle: "256K · k8v4+Quest 4K · Roofline · DFlash2 K=8",
+                    isSelected: cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.denseBits == 4 && cfg.wrappedValue.maxContext == 262144 && cfg.wrappedValue.globalKv == "k8v4"
                 ) {
                     var c = cfg.wrappedValue
+                    c.maxContext = 262144
                     c.draft = "dflash2"
                     c.denseBits = 4
                     c.headBits = 4
@@ -81,6 +82,9 @@ struct EngineConfigView: View {
                     c.chunkSize = 2048
                     c.adaptiveDraft = true
                     c.minTauThreshold = 2.3
+                    c.adaptiveVerify = "roofline"
+                    c.globalKv = "k8v4"
+                    c.globalKvSparseBudget = 4096
                     c.moeTopK = 5
                     c.moeCoreK = 3
                     c.fuse = true
@@ -288,6 +292,53 @@ struct EngineConfigView: View {
                             .foregroundStyle(.secondary)
                             .padding(.leading, 149)
                     }
+                }
+
+                Divider()
+
+                // Phase 7-10: FWHT-128 k8v4 + Quest Page-Level Sparse Global KV
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Global KV 壓縮")
+                            .frame(width: 145, alignment: .leading)
+                        Picker("", selection: cfg.globalKv) {
+                            Text("FWHT-128 k8v4 (2.61×)").tag("k8v4")
+                            Text("原生 FP16").tag("fp16")
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 320)
+                    }
+
+                    if cfg.wrappedValue.globalKv == "k8v4" {
+                        HStack {
+                            Text("Quest 分頁稀疏預算")
+                                .frame(width: 145, alignment: .leading)
+                            Picker("", selection: cfg.globalKvSparseBudget) {
+                                Text("4K (256K 最速)").tag(4096)
+                                Text("8K").tag(8192)
+                                Text("關閉 (全掃描)").tag(0)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 340)
+                        }
+                    }
+
+                    HStack {
+                        Text("Roofline 動態驗證")
+                            .frame(width: 145, alignment: .leading)
+                        Picker("", selection: cfg.adaptiveVerify) {
+                            Text("Roofline (推薦)").tag("roofline")
+                            Text("Min-P").tag("min_p")
+                            Text("關閉").tag("off")
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 300)
+                    }
+
+                    Text("256K 最佳化預設：k8v4 壓縮 Global KV 61.7%（24 GB 零 Swap）＋ Quest 4K 實現 O(1) 恆定解碼（32–75 tok/s）＋ Roofline 動態驗證截斷。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.leading, 149)
                 }
             }
             .padding(.top, 4)

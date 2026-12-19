@@ -58,7 +58,7 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "model": cfg.model_repo,
         "draft": cfg.draft_mode,
         "draft_model": cfg.dflash2_repo,
-        "max_context": 32768,
+        "max_context": 262144,
         "chunk_size": cfg.chunk_size,
         "dense_bits": cfg.dense_bits,
         "head_bits": cfg.head_bits,
@@ -67,6 +67,9 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "draft_head_bits": cfg.draft_head_bits,
         "adaptive_draft": cfg.adaptive_draft,
         "min_tau_threshold": cfg.min_tau_threshold,
+        "adaptive_verify": cfg.adaptive_verify,
+        "global_kv": cfg.global_kv_mode,
+        "global_kv_sparse_budget": cfg.global_kv_sparse_budget,
         "moe_top_k": cfg.moe_top_k,
         "moe_core_k": cfg.moe_core_top_k,
         "moe_pass3_k": cfg.moe_pass3_top_k,
@@ -107,7 +110,7 @@ def normalize_server_config(raw: dict[str, Any], settings: Optional[Settings] = 
         for k, v in raw.items():
             if k in merged:
                 merged[k] = v
-    merged["max_context"] = max(2048, min(262144, int(merged["max_context"] or 32768)))
+    merged["max_context"] = max(2048, min(262144, int(merged["max_context"] or 262144)))
     merged["chunk_size"] = max(256, min(8192, int(merged["chunk_size"] or 2048)))
     merged["dense_bits"] = int(merged["dense_bits"] or 4)
     merged["head_bits"] = int(merged["head_bits"] or 4)
@@ -116,6 +119,15 @@ def normalize_server_config(raw: dict[str, Any], settings: Optional[Settings] = 
     merged["draft_head_bits"] = int(merged["draft_head_bits"] if merged["draft_head_bits"] is not None else 0)
     merged["adaptive_draft"] = bool(merged["adaptive_draft"])
     merged["min_tau_threshold"] = float(merged["min_tau_threshold"] or 2.3)
+    merged["adaptive_verify"] = str(merged.get("adaptive_verify") or "roofline")
+    if merged["adaptive_verify"] not in ("off", "min_p", "roofline"):
+        merged["adaptive_verify"] = "roofline"
+    merged["global_kv"] = str(merged.get("global_kv") or "k8v4")
+    if merged["global_kv"] not in ("fp16", "k8v4"):
+        merged["global_kv"] = "k8v4"
+    merged["global_kv_sparse_budget"] = max(
+        0, min(65536, int(merged.get("global_kv_sparse_budget") if merged.get("global_kv_sparse_budget") is not None else 4096))
+    )
     merged["moe_top_k"] = max(1, min(16, int(merged["moe_top_k"] or 5)))
     merged["moe_core_k"] = int(merged["moe_core_k"]) if merged.get("moe_core_k") not in (None, "", 0) else None
     merged["moe_pass3_k"] = int(merged["moe_pass3_k"]) if merged.get("moe_pass3_k") not in (None, "", 0) else None
@@ -645,6 +657,12 @@ class EngineManager:
                 "--adaptive-draft" if cfg["adaptive_draft"] else "--no-adaptive-draft",
                 "--min-tau-threshold",
                 str(float(cfg["min_tau_threshold"])),
+                "--adaptive-verify",
+                str(cfg.get("adaptive_verify") or "roofline"),
+                "--global-kv",
+                str(cfg.get("global_kv") or "k8v4"),
+                "--global-kv-sparse-budget",
+                str(int(cfg.get("global_kv_sparse_budget") if cfg.get("global_kv_sparse_budget") is not None else 4096)),
                 "--moe-top-k",
                 str(int(cfg["moe_top_k"])),
                 "--fuse" if cfg["fuse"] else "--no-fuse",

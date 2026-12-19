@@ -673,7 +673,7 @@ def run_engine_server(
     adaptive_verify: str = "roofline",
     verify_min_p: float = 0.35,
     verify_conf_power: float = 1.0,
-    max_context: int = 32768,
+    max_context: int = 262144,
     vision_enabled: bool = False,
     vision_max_side: int = 1280,
     prefix_cache_enabled: bool = True,
