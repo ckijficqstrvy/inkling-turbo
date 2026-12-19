@@ -47,7 +47,10 @@ from .kernels.attention import (
 )
 from .kernels.conv import dynamic_conv, short_conv
 from .kernels.depth import NormCache, attention_residual, depth_mix, message_gates
-from .kernels.kv_hadamard import full_decode_attention_k8v4_gated
+from .kernels.kv_hadamard import (
+    full_decode_attention_k8v4_gated,
+    prefill_attention_k8v4_gated,
+)
 from .kernels.moe import (
     combine_routes,
     combine_routes_sconv_1tok,
@@ -863,6 +866,36 @@ class Attention(nn.Module):
 
         sinks_2d = y[..., o3:os].transpose(0, 2, 1)  # (B, H, L)
         rel_proj = self.rel_proj.astype(x.dtype)
+
+        if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length >= 16 and self.head_dim == 128:
+            prev = kv.offset
+            if prev <= 65536 and nax_available():
+                k_fp, v_fp = kv.update_and_fetch_with_sink(k, v)
+                k_fp, v_fp = k_fp[..., :-1, :], v_fp[..., :-1, :]
+                rel_logits = (r @ rel_proj).transpose(0, 2, 1, 3)
+                out = band_attention_nax(
+                    q, k_fp, v_fp, rel_logits, sinks_2d, self.rel_extent, self.sliding
+                )
+                gate = mx.sigmoid(y[..., o1:o2].astype(mx.float32))
+                out = (
+                    out.transpose(0, 2, 1, 3).reshape(b, length, -1).astype(mx.float32) * gate
+                ).astype(x.dtype)
+                return self.o_proj(out)
+            k_q, k_s, v_q, v_s = kv.update_k8v4(k, v)
+            out = prefill_attention_k8v4_gated(
+                q,
+                k_q,
+                k_s,
+                v_q,
+                v_s,
+                kv.offset,
+                r,
+                self._rel_table(x.dtype),
+                y,
+                o1,
+                o_sink=o3,
+            )
+            return self.o_proj(out)
 
         if b == 1 and length >= 16 and self.head_dim == 128 and nax_available():
             if isinstance(kv, SinkRingKVCache):

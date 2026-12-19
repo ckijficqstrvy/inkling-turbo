@@ -274,6 +274,141 @@ _FULL_K8V4_PASS2_SRC = (
 )
 
 
+_PREFILL_K8V4_GATED_SRC = (
+    r"""
+    const int N = meta[0], L = meta[1];
+    const int kv_head = threadgroup_position_in_grid.x;
+    const int q_blk = threadgroup_position_in_grid.y;
+    const int lane = thread_index_in_simdgroup;
+    const int sg = simdgroup_index_in_threadgroup;
+    const int l_base = q_blk * 4;
+    const int l = l_base + sg;
+    const bool valid_l = (l < L);
+    const int num_q = threadgroups_per_grid.x * G;
+    const int base_head = kv_head * G;
+    const int qpos = (N - L) + l;
+    const int qpos_max = min(N - 1, (N - L) + l_base + 3);
+
+    const int64_t kq_s2 = k_q_strides[2];
+    const int64_t ks_s2 = k_s_strides[2];
+    const int64_t vq_s2 = v_q_strides[2];
+    const int64_t vs_s2 = v_s_strides[2];
+    const device int8_t* kq_base = k_q + int64_t(kv_head) * k_q_strides[1] + lane * 4;
+    const device half* ks_base = k_s + int64_t(kv_head) * k_s_strides[1];
+    const device uint8_t* vq_base = v_q + int64_t(kv_head) * v_q_strides[1] + lane * 2;
+    const device half* vs_base = v_s + int64_t(kv_head) * v_s_strides[1];
+
+    float q[G][4];
+    float rq[G];
+    if (valid_l) {
+        for (int j = 0; j < G; ++j) {
+            float qv[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i)
+                qv[i] = SCALE * float(queries[((base_head + j) * L + l) * 128 + lane * 4 + i]);
+"""
+    + _fwht("qv", "lane")
+    + r"""
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) q[j][i] = qv[i];
+            rq[j] = lane < D_REL ? float(r[(int64_t(l) * num_q + base_head + j) * D_REL + lane]) : 0.0f;
+        }
+    }
+
+    float mx_[G], se[G], o[G][4];
+    for (int j = 0; j < G; ++j) {
+        mx_[j] = -INFINITY; se[j] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[j][i] = 0.0f;
+    }
+
+    threadgroup half k_tile[16][128];
+    threadgroup half v_tile[16][128];
+
+    for (int t_base = 0; t_base <= qpos_max; t_base += 16) {
+        // 4 SIMD groups cooperatively load 16 KV tokens (4 tokens per SIMD group)
+        for (int u = sg; u < 16; u += 4) {
+            int t = t_base + u;
+            if (t <= qpos_max) {
+                const device int8_t* kqp = kq_base + int64_t(t) * kq_s2;
+                const device uint8_t* vqp = vq_base + int64_t(t) * vq_s2;
+                float ks = float(ks_base[int64_t(t) * ks_s2]);
+                float vs = float(vs_base[int64_t(t) * vs_s2]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    k_tile[u][lane * 4 + i] = static_cast<half>(float(kqp[i]) * ks);
+                uint8_t b0 = vqp[0], b1 = vqp[1];
+                v_tile[u][lane * 4 + 0] = static_cast<half>(float(int(b0 & 0xF) - 8) * vs);
+                v_tile[u][lane * 4 + 1] = static_cast<half>(float(int(b0 >> 4) - 8) * vs);
+                v_tile[u][lane * 4 + 2] = static_cast<half>(float(int(b1 & 0xF) - 8) * vs);
+                v_tile[u][lane * 4 + 3] = static_cast<half>(float(int(b1 >> 4) - 8) * vs);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_l) {
+            int u_end = min(16, qpos - t_base + 1);
+            for (int u = 0; u < u_end; ++u) {
+                int t = t_base + u;
+                float kr[4], vr[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    kr[i] = float(k_tile[u][lane * 4 + i]);
+                    vr[i] = float(v_tile[u][lane * 4 + i]);
+                }
+                int dist = qpos - t;
+                for (int j = 0; j < G; ++j) {
+                    float score = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) score += q[j][i] * kr[i];
+                    score = simd_sum(score);
+                    if (dist < REL) {
+                        float b = simd_sum(lane < D_REL ? rq[j] * float(rel_table[dist * D_REL + lane]) : 0.0f);
+                        score += float(static_cast<T>(b));
+                    }
+                    float new_max = max(mx_[j], score);
+                    float factor = fast::exp(mx_[j] - new_max);
+                    float e = fast::exp(score - new_max);
+                    mx_[j] = new_max;
+                    se[j] = se[j] * factor + e;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) o[j][i] = o[j][i] * factor + e * vr[i];
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_l) {
+        const device T* yr = y + int64_t(l) * YW;
+        for (int j = 0; j < G; ++j) {
+            int h = base_head + j;
+            float sink = float(yr[O_SINK + h]);
+            float M = max(mx_[j], sink);
+            float w_kv = (mx_[j] == -INFINITY) ? 0.0f : fast::exp(mx_[j] - M);
+            float denom = fast::exp(sink - M) + w_kv * se[j];
+            float inv_denom = w_kv / denom;
+            float a[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = o[j][i] * inv_denom;
+"""
+    + _fwht("a", "lane")
+    + r"""
+            int64_t out_base = (int64_t(l) * num_q + h) * 128 + lane * 4;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float av = float(static_cast<T>(a[i]));
+                float g = float(yr[O_GATE + h * 128 + lane * 4 + i]);
+                float sy = 1.0f / (1.0f + metal::exp(-metal::abs(g)));
+                float sg = g < 0 ? 1.0f - sy : sy;
+                out[out_base + i] = static_cast<T>(av * sg);
+            }
+        }
+    }
+"""
+)
+
+
 def _get_kernels():
     if "quant" not in _KERNELS:
         scale_str = f"{128 ** -0.5:.9e}f"
@@ -302,7 +437,20 @@ def _get_kernels():
             output_names=["out"],
             source=_FULL_K8V4_PASS2_SRC,
         )
-    return _KERNELS["quant"], _KERNELS["dequant"], _KERNELS["full_p1"], _KERNELS["full_p2"]
+        _KERNELS["prefill"] = mx.fast.metal_kernel(
+            name="inkling_turbo_prefill_k8v4_gated",
+            input_names=["queries", "k_q", "k_s", "v_q", "v_s", "r", "rel_table", "y", "meta"],
+            output_names=["out"],
+            source=_PREFILL_K8V4_GATED_SRC.replace("SCALE", scale_str),
+            ensure_row_contiguous=False,
+        )
+    return (
+        _KERNELS["quant"],
+        _KERNELS["dequant"],
+        _KERNELS["full_p1"],
+        _KERNELS["full_p2"],
+        _KERNELS["prefill"],
+    )
 
 
 def hadamard_k8v4_quantize(
@@ -312,7 +460,7 @@ def hadamard_k8v4_quantize(
     b, kv, length, d = k.shape
     if d != 128:
         raise ValueError(f"hadamard_k8v4_quantize requires head_dim=128, got {d}")
-    quant_k, _, _, _ = _get_kernels()
+    quant_k, _, _, _, _ = _get_kernels()
     rows = b * kv * length
     k_q, k_s, v_q, v_s = quant_k(
         inputs=[mx.contiguous(k), mx.contiguous(v)],
@@ -339,7 +487,7 @@ def hadamard_k8v4_dequantize(
 ) -> tuple[mx.array, mx.array]:
     """Dequantize and inverse-FWHT-128 (B, KV, N, *) k8v4 cache back to FP16/BF16."""
     b, kv, n, _ = k_q.shape
-    _, dequant_k, _, _ = _get_kernels()
+    _, dequant_k, _, _, _ = _get_kernels()
     rows = b * kv * n
     k_out, v_out = dequant_k(
         inputs=[mx.contiguous(k_q), mx.contiguous(k_s), mx.contiguous(v_q), mx.contiguous(v_s)],
@@ -371,12 +519,9 @@ def full_decode_attention_k8v4_gated(
     b, h, length, d = q.shape
     kv = k_q.shape[1]
     g = h // kv
-    _, _, full_p1, full_p2 = _get_kernels()
-    blocks = (
-        max(1, min(16, (n + 511) // 512))
-        if length > 1
-        else max(1, min(32, (n + 511) // 512))
-    )
+    _, _, full_p1, full_p2, _ = _get_kernels()
+    max_blocks = 64 if length > 1 else 128
+    blocks = max(1, min(max_blocks, (n + 511) // 512))
     parts = blocks * g
     if meta is None:
         meta = mx.array([n, parts, length], mx.int32)
@@ -424,5 +569,55 @@ def full_decode_attention_k8v4_gated(
         grid=(32, b * h * length, 1),
         threadgroup=(32, 1, 1),
         output_shapes=[(b, length, h * d)],
+        output_dtypes=[q.dtype],
+    )[0]
+
+
+def prefill_attention_k8v4_gated(
+    q: mx.array,
+    k_q: mx.array,
+    k_s: mx.array,
+    v_q: mx.array,
+    v_s: mx.array,
+    n: int,
+    r: mx.array,
+    rel_table: mx.array,
+    y: mx.array,
+    o_gate: int,
+    o_sink: int,
+) -> mx.array:
+    """Zero-dequant tiled chunked flash prefill directly over FWHT-128 k8v4 Global KV Cache."""
+    b, h, length, d = q.shape
+    if b != 1 or d != 128:
+        raise ValueError(f"prefill_attention_k8v4_gated expects B=1, D=128, got B={b}, D={d}")
+    kv = k_q.shape[1]
+    g = h // kv
+    _, _, _, _, prefill_k = _get_kernels()
+    meta = mx.array([n, length], mx.int32)
+    q_blocks = (length + 3) // 4
+    return prefill_k(
+        inputs=[
+            mx.contiguous(q.reshape(h, length, d)),
+            k_q,
+            k_s,
+            v_q,
+            v_s,
+            mx.contiguous(r),
+            rel_table,
+            y,
+            meta,
+        ],
+        template=[
+            ("T", q.dtype),
+            ("G", g),
+            ("REL", rel_table.shape[0]),
+            ("D_REL", rel_table.shape[1]),
+            ("YW", y.shape[-1]),
+            ("O_GATE", o_gate),
+            ("O_SINK", o_sink),
+        ],
+        grid=(kv * 32, q_blocks * 4, 1),
+        threadgroup=(32, 4, 1),
+        output_shapes=[(1, length, h * d)],
         output_dtypes=[q.dtype],
     )[0]

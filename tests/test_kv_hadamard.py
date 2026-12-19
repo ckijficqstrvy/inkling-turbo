@@ -9,6 +9,7 @@ from inkling_turbo.kernels.kv_hadamard import (
     full_decode_attention_k8v4_gated,
     hadamard_k8v4_dequantize,
     hadamard_k8v4_quantize,
+    prefill_attention_k8v4_gated,
 )
 
 
@@ -71,3 +72,34 @@ def test_full_decode_attention_k8v4_parity() -> None:
         mx.eval(ref, out)
         cos = _cosine_sim(ref, out)
         assert cos > 0.992, f"L={length}: expected attention cosine > 0.992, got {cos:.6f}"
+
+
+def test_prefill_attention_k8v4_parity() -> None:
+    mx.random.seed(999)
+    b, h, kv, d = 1, 24, 8, 128
+    rel_ext, d_rel = 1024, 16
+    prev, length = 1536, 37  # non-multiple of 4 to test tail bounds!
+    n = prev + length
+    q = mx.random.normal((b, h, length, d), dtype=mx.float16) * 0.5
+    k = mx.random.normal((b, kv, n, d), dtype=mx.float16) * 0.5
+    v = mx.random.normal((b, kv, n, d), dtype=mx.float16) * 0.5
+    r = mx.random.normal((b, length, h, d_rel), dtype=mx.float16) * 0.2
+    rel_table = mx.random.normal((rel_ext, d_rel), dtype=mx.float16) * 0.2
+    yw = h * d + h
+    y = mx.random.normal((b, length, yw), dtype=mx.float16) * 0.3
+
+    k_q, k_s, v_q, v_s = hadamard_k8v4_quantize(k, v)
+    out_prefill = prefill_attention_k8v4_gated(
+        q, k_q, k_s, v_q, v_s, n, r, rel_table, y, o_gate=0, o_sink=h * d
+    )
+
+    # Compare last 8 tokens against full_decode_attention_k8v4_gated (must match near-exact!)
+    q_tail = q[:, :, -8:, :]
+    r_tail = r[:, -8:, :, :]
+    y_tail = y[:, -8:, :]
+    ref_tail = full_decode_attention_k8v4_gated(
+        q_tail, k_q, k_s, v_q, v_s, n, r_tail, rel_table, None, y_tail, o_gate=0, o_sink=h * d
+    )
+    mx.eval(out_prefill, ref_tail)
+    cos = _cosine_sim(out_prefill[:, -8:, :], ref_tail)
+    assert cos > 0.9995, f"Expected prefill vs decode k8v4 cosine > 0.9995, got {cos:.6f}"

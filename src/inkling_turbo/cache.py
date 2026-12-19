@@ -83,6 +83,14 @@ class SinkKVCache:
             return 0
         return int(self.keys.nbytes + self.values.nbytes)
 
+    def eval_arrays(self) -> list[mx.array]:
+        out: list[mx.array] = []
+        if self.keys is not None:
+            out.append(self.keys)
+        if self.values is not None:
+            out.append(self.values)
+        return out
+
 
 class HadamardK8V4SinkKVCache(SinkKVCache):
     """FWHT-128 rotated k8v4 Global KV cache (196 B/tok/head vs 512 B FP16, 2.61x compression)."""
@@ -180,6 +188,13 @@ class HadamardK8V4SinkKVCache(SinkKVCache):
         return int(
             self.k_q.nbytes + self.k_s.nbytes + self.v_q.nbytes + self.v_s.nbytes
         )
+
+    def eval_arrays(self) -> list[mx.array]:
+        out: list[mx.array] = []
+        for arr in (self.k_q, self.k_s, self.v_q, self.v_s):
+            if arr is not None:
+                out.append(arr)
+        return out
 
 
 class SinkRingKVCache:
@@ -365,6 +380,14 @@ class SinkRingKVCache:
         if self.keys is None:
             return 0
         return int(self.keys.nbytes + self.values.nbytes)
+
+    def eval_arrays(self) -> list[mx.array]:
+        out: list[mx.array] = []
+        if self.keys is not None:
+            out.append(self.keys)
+        if self.values is not None:
+            out.append(self.values)
+        return out
 
 
 class ConvStateCache:

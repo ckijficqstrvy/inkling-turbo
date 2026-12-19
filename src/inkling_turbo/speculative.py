@@ -345,10 +345,7 @@ def prefill_with_capture(
         hidden_chunks = [feat[:, -hidden_limit:]]
         to_eval: list[mx.array] = [last_logits, hidden_chunks[0]]
         for v in cache.visits:
-            if v.kv.keys is not None:
-                to_eval.append(v.kv.keys)
-            if v.kv.values is not None:
-                to_eval.append(v.kv.values)
+            to_eval.extend(v.kv.eval_arrays())
             for st in v.conv.states:
                 if st is not None:
                     to_eval.append(st)
