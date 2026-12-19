@@ -802,11 +802,12 @@ def stream_speculative_generate(
             else:
                 hidden = kept_hidden
 
-            if adaptive_draft and not used_plookup and stats.dflash_steps >= 3:
+            if adaptive_draft and not used_plookup and stats.dflash_steps >= 6:
                 if adaptive_verify != "off":
                     # Throughput-aware fallback: only fall back if effective Roofline
-                    # throughput trails pure 1-token decode (~40.5 tok/s = 1/24.71 tok/ms).
-                    if (ewma_tau / max(ewma_step_ms, 1e-6)) < (1.0 / 24.71):
+                    # throughput genuinely trails 1-token decode (~34.5 tok/s = 1/29.0 tok/ms)
+                    # to avoid false one-way lockouts on opening sentences in Agent/k8v4 mode.
+                    if (ewma_tau / max(ewma_step_ms, 1e-6)) < (1.0 / 29.0):
                         fallback_to_1tok = True
                         break
                 elif (

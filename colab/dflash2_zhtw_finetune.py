@@ -47,19 +47,30 @@ from inkling2_teacher_pt import (  # noqa: E402
 )
 
 MODEL_ROLE_PREFIX = "<|message_model|><|content_text|>"
+MODEL_ROLE_OPEN = "<|message_model|>"
+THOUGHT_TAG = "<|content_thought|>"
 _GEN_TAG_RE = __import__("re").compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 
 
-def _render_prompt(chat_template: str, prompt: str) -> str:
+def _render_prompt(
+    chat_template: str,
+    prompt: str,
+    *,
+    reasoning_effort: str = "none",
+    tools: Optional[list[dict[str, Any]]] = None,
+) -> str:
+    effort = (reasoning_effort or "none").strip().lower()
     env = jinja2.Environment(autoescape=False)
     env.filters["tojson"] = lambda v, **kw: json.dumps(v, ensure_ascii=False, **kw)
     tmpl = env.from_string(_GEN_TAG_RE.sub("", chat_template))
     rendered = tmpl.render(
         messages=[{"role": "user", "content": prompt}],
-        reasoning_effort="none",
-        tools=None,
+        reasoning_effort=effort,
+        tools=tools,
     )
-    return rendered + MODEL_ROLE_PREFIX
+    if effort == "none" and not tools:
+        return rendered + MODEL_ROLE_PREFIX
+    return rendered + MODEL_ROLE_OPEN
 
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -116,22 +127,34 @@ def stage_generate(args: argparse.Namespace) -> None:
                 limit_mm_per_prompt={"image": 0},
             )
 
-        # Group by sampling temperature inside chunks of 500 for optimal vLLM throughput
+        # Group by (temperature, reasoning_effort) inside chunks for optimal vLLM throughput
+        thought_token_id = tokenizer.token_to_id(THOUGHT_TAG)
         chunk_sz = args.gen_chunk_size
         t0 = time.perf_counter()
+        think_total = 0
+        think_with_tag = 0
         with out_path.open("a", encoding="utf-8") as fout:
             for start in range(0, len(pending), chunk_sz):
                 chunk = pending[start : start + chunk_sz]
-                by_temp: dict[float, list[dict[str, Any]]] = {}
+                by_key: dict[tuple[float, str], list[dict[str, Any]]] = {}
                 for rec in chunk:
-                    by_temp.setdefault(float(rec.get("temperature", 0.0)), []).append(rec)
+                    effort = str(rec.get("reasoning_effort") or args.default_reasoning_effort or "none").strip().lower()
+                    by_key.setdefault((float(rec.get("temperature", 0.0)), effort), []).append(rec)
 
-                for temp, group in by_temp.items():
-                    rendered_list = [_render_prompt(chat_template, r["prompt"]) for r in group]
+                for (temp, effort), group in by_key.items():
+                    rendered_list = [
+                        _render_prompt(chat_template, r["prompt"], reasoning_effort=effort)
+                        for r in group
+                    ]
+                    gen_max = (
+                        max(args.max_gen_tokens, args.max_think_gen_tokens)
+                        if effort != "none"
+                        else args.max_gen_tokens
+                    )
                     sp = SamplingParams(
                         temperature=temp,
                         top_p=0.95 if temp > 0.0 else 1.0,
-                        max_tokens=args.max_gen_tokens,
+                        max_tokens=gen_max,
                         stop_token_ids=[200006, 200010, 199999],
                     )
                     outputs = llm.generate(rendered_list, sp, use_tqdm=False)
@@ -140,20 +163,32 @@ def stage_generate(args: argparse.Namespace) -> None:
                         c_ids = list(out.outputs[0].token_ids)
                         if len(c_ids) < 12:
                             continue
+                        has_thought = bool(thought_token_id is not None and thought_token_id in c_ids)
+                        if effort != "none":
+                            think_total += 1
+                            if has_thought:
+                                think_with_tag += 1
                         row = {
                             "id": rec["id"],
                             "domain": rec["domain"],
                             "source": rec.get("source", ""),
                             "temperature": temp,
+                            "reasoning_effort": effort,
+                            "has_thought": has_thought,
                             "prompt_ids": p_ids,
                             "completion_ids": c_ids,
                         }
                         fout.write(json.dumps(row, ensure_ascii=False) + "\n")
                 fout.flush()
                 done_now = min(start + chunk_sz, len(pending))
+                think_note = (
+                    f" | thought_tag={think_with_tag}/{think_total} ({100.0 * think_with_tag / think_total:.1f}%)"
+                    if think_total > 0
+                    else ""
+                )
                 print(
                     f"  [generate/{split_name}] {done_now}/{len(pending)} "
-                    f"({time.perf_counter() - t0:.1f}s)",
+                    f"({time.perf_counter() - t0:.1f}s){think_note}",
                     flush=True,
                 )
 
@@ -203,6 +238,7 @@ def _extract_split(
                 "id": int(rec["id"]),
                 "domain": rec["domain"],
                 "temperature": float(rec.get("temperature", 0.0)),
+                "is_think": 1 if str(rec.get("reasoning_effort", "none")).strip().lower() != "none" else 0,
                 "p_len": len(p_ids),
                 "full_ids": full_ids,
             }
@@ -253,7 +289,7 @@ def _extract_split(
                 tensors[f"{key_pre}.teacher_lse"] = t_lse[0].cpu()
                 is_zh = 1 if str(r["domain"]).startswith("zh_tw") else 0
                 tensors[f"{key_pre}.meta"] = torch.tensor(
-                    [p_len, 1 if is_val else 0, is_zh, int(round(r["temperature"] * 100))],
+                    [p_len, 1 if is_val else 0, is_zh, int(round(r["temperature"] * 100)), int(r["is_think"])],
                     dtype=torch.int32,
                 )
                 local_idx += 1
@@ -315,7 +351,7 @@ class _ShardSampleStore:
         self.split_dir = split_dir
         self.max_cached_shards = max_cached_shards
         self._cache: OrderedDict[Path, dict[str, torch.Tensor]] = OrderedDict()
-        self.index: list[tuple[Path, str, int, int, bool, float]] = []
+        self.index: list[tuple[Path, str, int, int, bool, float, bool]] = []
 
         for sf in sorted(split_dir.glob("shard_*.safetensors")):
             with safe_open(str(sf), framework="pt", device="cpu") as f:
@@ -327,9 +363,10 @@ class _ShardSampleStore:
                     p_len = int(meta[0])
                     is_zh = bool(meta[2])
                     temp = float(meta[3]) / 100.0 if len(meta) > 3 else 0.0
+                    is_think = bool(meta[4]) if len(meta) > 4 else False
                     total_len = int(tok_shape[0])
                     if total_len >= p_len + 10:
-                        self.index.append((sf, pre, p_len, total_len, is_zh, temp))
+                        self.index.append((sf, pre, p_len, total_len, is_zh, temp, is_think))
 
     def _load_shard(self, path: Path) -> dict[str, torch.Tensor]:
         if path in self._cache:
@@ -345,7 +382,7 @@ class _ShardSampleStore:
         return data
 
     def get(self, idx: int) -> dict[str, torch.Tensor | int | bool | float]:
-        sf, pre, p_len, total_len, is_zh, temp = self.index[idx]
+        sf, pre, p_len, total_len, is_zh, temp, is_think = self.index[idx]
         d = self._load_shard(sf)
         ids_key = f"{pre}.top_ids" if f"{pre}.top_ids" in d else f"{pre}.top16_ids"
         logits_key = f"{pre}.top_logits" if f"{pre}.top_logits" in d else f"{pre}.top16_logits"
@@ -358,6 +395,7 @@ class _ShardSampleStore:
             "total_len": total_len,
             "is_zh": is_zh,
             "temperature": temp,
+            "is_think": is_think,
         }
         lse_key = f"{pre}.teacher_lse"
         if lse_key in d:
@@ -531,6 +569,8 @@ def _run_validation(
     v_losses: list[float] = []
     zh_taus: list[float] = []
     zh_t1_taus: list[float] = []
+    think_taus: list[float] = []
+    think_t1_taus: list[float] = []
     rep_taus: list[float] = []
 
     val_samples: list[tuple[dict[str, Any], int]] = []
@@ -582,7 +622,10 @@ def _run_validation(
         t1_list = t_top1.cpu().tolist()
         for (rec, _), pg, t1, et1 in zip(chunk, pg_list, t1_list, exp_t1_tau):
             mg = next((k for k in range(gamma) if pg[k] != t1[k]), gamma)
-            if rec["is_zh"]:
+            if rec.get("is_think"):
+                think_taus.append(float(mg + 1))
+                think_t1_taus.append(float(et1))
+            elif rec["is_zh"]:
                 zh_taus.append(float(mg + 1))
                 zh_t1_taus.append(float(et1))
             else:
@@ -591,13 +634,21 @@ def _run_validation(
     draft.train()
     zh_g = sum(zh_taus) / max(len(zh_taus), 1)
     zh_t1 = sum(zh_t1_taus) / max(len(zh_t1_taus), 1)
+    think_g = sum(think_taus) / max(len(think_taus), 1)
+    think_t1 = sum(think_t1_taus) / max(len(think_t1_taus), 1)
     rep_g = sum(rep_taus) / max(len(rep_taus), 1)
+    if think_taus:
+        score = 0.25 * zh_g + 0.25 * zh_t1 + 0.20 * think_g + 0.20 * think_t1 + 0.10 * rep_g
+    else:
+        score = 0.40 * zh_g + 0.45 * zh_t1 + 0.15 * rep_g
     return {
         "val_loss": sum(v_losses) / max(len(v_losses), 1),
         "val_tau_zh": zh_g,
         "val_tau_zh_t1": zh_t1,
+        "val_tau_think": think_g,
+        "val_tau_think_t1": think_t1,
         "val_tau_rep": rep_g,
-        "score": 0.40 * zh_g + 0.45 * zh_t1 + 0.15 * rep_g,
+        "score": score,
     }
 
 
@@ -613,10 +664,14 @@ def stage_train(args: argparse.Namespace) -> None:
     if not train_store.index or not val_store.index:
         raise RuntimeError(f"Empty train/val shards under {shard_root}. Run --stage extract first.")
 
-    zh_ids = [i for i, item in enumerate(train_store.index) if item[4]]
-    rep_ids = [i for i, item in enumerate(train_store.index) if not item[4]]
+    think_ids = [i for i, item in enumerate(train_store.index) if item[6]]
+    zh_ids = [i for i, item in enumerate(train_store.index) if item[4] and not item[6]]
+    rep_ids = [i for i, item in enumerate(train_store.index) if not item[4] and not item[6]]
+    non_think_zh = zh_ids or [i for i, item in enumerate(train_store.index) if item[4]]
+    non_think_rep = rep_ids or [i for i, item in enumerate(train_store.index) if not item[4]]
     print(
-        f"[train] Loaded shards: {len(train_store.index)} train (zh={len(zh_ids)}, rep={len(rep_ids)}), "
+        f"[train] Loaded shards: {len(train_store.index)} train "
+        f"(think={len(think_ids)}, zh={len(zh_ids)}, rep={len(rep_ids)}), "
         f"{len(val_store.index)} val",
         flush=True,
     )
@@ -682,6 +737,7 @@ def stage_train(args: argparse.Namespace) -> None:
         print(
             f"[step    0/{args.steps}] val_loss={v0['val_loss']:.4f} | "
             f"zh_g={v0['val_tau_zh']:.3f} | zh_t1={v0['val_tau_zh_t1']:.3f} | "
+            f"think_g={v0['val_tau_think']:.3f} | think_t1={v0['val_tau_think_t1']:.3f} | "
             f"rep={v0['val_tau_rep']:.3f} | score={best_score:.3f}",
             flush=True,
         )
@@ -698,7 +754,10 @@ def stage_train(args: argparse.Namespace) -> None:
         for _ in range(args.grad_accum):
             samples: list[tuple[dict[str, Any], int]] = []
             for _ in range(args.batch_size):
-                pool = zh_ids if (zh_ids and (not rep_ids or rng.random() < args.zh_ratio)) else rep_ids
+                if think_ids and (not (zh_ids or rep_ids) or rng.random() < args.think_ratio):
+                    pool = think_ids
+                else:
+                    pool = non_think_zh if (non_think_zh and (not non_think_rep or rng.random() < args.zh_ratio)) else non_think_rep
                 rec = train_store.get(rng.choice(pool))
                 lo, hi = int(rec["p_len"]), int(rec["total_len"]) - bs - 1
                 samples.append((rec, rng.randint(lo, max(lo, hi))))
@@ -734,6 +793,7 @@ def stage_train(args: argparse.Namespace) -> None:
             print(
                 f"  >> VAL step {step}: loss={val_m['val_loss']:.4f} | "
                 f"zh_g={val_m['val_tau_zh']:.3f} | zh_t1={val_m['val_tau_zh_t1']:.3f} | "
+                f"think_g={val_m['val_tau_think']:.3f} | think_t1={val_m['val_tau_think_t1']:.3f} | "
                 f"rep={val_m['val_tau_rep']:.3f} | score={val_m['score']:.3f}",
                 flush=True,
             )
@@ -770,10 +830,23 @@ def main() -> None:
     parser.add_argument("--vllm-mem-util", type=float, default=0.90)
     parser.add_argument("--gen-chunk-size", type=int, default=500)
     parser.add_argument("--max-gen-tokens", type=int, default=256)
+    parser.add_argument(
+        "--max-think-gen-tokens",
+        type=int,
+        default=1024,
+        help="Max completion tokens for thinking-mode records (reasoning_effort != 'none')",
+    )
+    parser.add_argument(
+        "--default-reasoning-effort",
+        type=str,
+        default="none",
+        choices=["none", "low", "medium"],
+        help="Fallback reasoning_effort if a prompt record omits the field",
+    )
 
     # Stage 2 (feature extraction)
     parser.add_argument("--offload-experts", action="store_true")
-    parser.add_argument("--max-seq-len", type=int, default=640)
+    parser.add_argument("--max-seq-len", type=int, default=1280)
     parser.add_argument("--shard-size", type=int, default=250)
     parser.add_argument("--extract-batch-size", type=int, default=4)
     parser.add_argument("--top-k", type=int, default=64)
@@ -789,8 +862,14 @@ def main() -> None:
     parser.add_argument("--cb-lr", type=float, default=5e-5)
     parser.add_argument("--ce-weight", type=float, default=0.0)
     parser.add_argument("--weight-decay", type=float, default=0.02)
-    parser.add_argument("--max-ctx", type=int, default=512)
+    parser.add_argument("--max-ctx", type=int, default=768)
     parser.add_argument("--zh-ratio", type=float, default=0.75)
+    parser.add_argument(
+        "--think-ratio",
+        type=float,
+        default=0.55,
+        help="Sampling fraction of thinking-mode trajectories when present in train shards",
+    )
     parser.add_argument("--pos-decay", type=float, default=0.15)
     parser.add_argument("--val-every", type=int, default=250)
     parser.add_argument("--max-cached-shards", type=int, default=4)

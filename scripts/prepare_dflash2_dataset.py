@@ -48,6 +48,7 @@ _WS_RE = re.compile(r"\s+")
 
 # Benchmark & eval prompt signatures to exclude from both train & val splits
 _BENCHMARK_SIGNATURES = (
+    # Original 10-item eval & 5-scenario bench
     "mixture of experts（moe）模型在 apple silicon",
     "thread-safe lru cache using ordereddict",
     "a bag has 5 red balls and 3 blue balls",
@@ -63,7 +64,86 @@ _BENCHMARK_SIGNATURES = (
     "工程師陳柏宇在新竹購買了 3 張顯示卡",
     "tpe-9042-inkling",
     "為何 kv cache 能加速大型語言模型推論",
+    # Extended 30-item multi-tier accuracy suite (benchmarks/accuracy_eval_extended.py)
+    "一個農場裡有雞和兔共 35 隻",
+    "求滿足以下同餘方程組的最小正整數",
+    "5 名男生和 3 名女生排成一列",
+    "持續投擲一枚公正硬幣，直到連續出現兩次正面",
+    "x^3 - 6x^2 + 9x + 2",
+    "search_rotated(nums: list[int], target: int)",
+    "lis_length(nums: list[int])",
+    "find_order(num_courses: int, prerequisites",
+    "edit_distance(a: str, b: str)",
+    "一支球拍和一顆球總共賣 110 元",
+    "我們兩個人當中至少有一個是無賴",
+    "12 枚外觀完全相同的硬幣，其中恰好有 1 枚是假幣",
+    "某疾病的族群盛行率為 1%",
+    "台北總公司負責人林志明採購了 8 台筆電",
+    "inc-2026-884",
+    "alpha-7",
+    "153 gb/s",
 )
+
+VALID_REASONING_EFFORTS = ("none", "low", "medium")
+DEFAULT_THINKING_MIX = "none:0.40,low:0.40,medium:0.20"
+
+
+def parse_thinking_mix(spec: str) -> list[tuple[str, float]]:
+    """Parse e.g. 'none:0.40,low:0.40,medium:0.20' into normalized (effort, weight) pairs."""
+    pairs: list[tuple[str, float]] = []
+    for raw in spec.split(","):
+        part = raw.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"Invalid --thinking-mix entry {part!r}; expected '<effort>:<weight>'")
+        effort, w_str = part.split(":", 1)
+        effort = effort.strip().lower()
+        if effort not in VALID_REASONING_EFFORTS:
+            raise ValueError(f"Unsupported reasoning_effort {effort!r}; expected one of {VALID_REASONING_EFFORTS}")
+        w = float(w_str.strip())
+        if w < 0.0:
+            raise ValueError(f"Negative weight for {effort!r}: {w}")
+        if w > 0.0:
+            pairs.append((effort, w))
+    total = sum(w for _, w in pairs)
+    if total <= 0.0:
+        raise ValueError(f"--thinking-mix must have positive total weight, got {spec!r}")
+    return [(e, w / total) for e, w in pairs]
+
+
+def _assign_reasoning_efforts(
+    records: list[dict[str, Any]],
+    mix: list[tuple[str, float]],
+    rng: random.Random,
+) -> None:
+    """Assign stratified reasoning_effort labels matching `mix` across `records` in-place."""
+    n = len(records)
+    if n == 0:
+        return
+    if len(mix) == 1:
+        only = mix[0][0]
+        for rec in records:
+            rec["reasoning_effort"] = only
+        return
+
+    counts: list[tuple[str, int]] = []
+    assigned = 0
+    for idx, (effort, weight) in enumerate(mix):
+        if idx == len(mix) - 1:
+            cnt = max(0, n - assigned)
+        else:
+            cnt = int(round(n * weight))
+            cnt = min(cnt, n - assigned)
+        counts.append((effort, cnt))
+        assigned += cnt
+
+    labels: list[str] = []
+    for effort, cnt in counts:
+        labels.extend([effort] * cnt)
+    rng.shuffle(labels)
+    for rec, effort in zip(records, labels):
+        rec["reasoning_effort"] = effort
 
 
 def normalize_text(text: str) -> str:
@@ -249,8 +329,10 @@ def prepare_dataset(
     train_target: int = 25000,
     val_target: int = 500,
     seed: int = 20261205,
+    thinking_mix: str = DEFAULT_THINKING_MIX,
 ) -> dict[str, Any]:
     os.environ.setdefault("HF_HUB_DISABLE_XET", "1")
+    mix = parse_thinking_mix(thinking_mix)
     rng = random.Random(seed)
     scale = train_target / 25000.0
     vscale = val_target / 500.0
@@ -372,6 +454,8 @@ def prepare_dataset(
 
     rng.shuffle(train_records)
     rng.shuffle(val_records)
+    _assign_reasoning_efforts(train_records, mix, rng)
+    _assign_reasoning_efforts(val_records, mix, rng)
     for i, rec in enumerate(train_records):
         rec["id"] = i
     for i, rec in enumerate(val_records):
@@ -390,9 +474,12 @@ def prepare_dataset(
     stats = {
         "train_count": len(train_records),
         "val_count": len(val_records),
+        "thinking_mix": thinking_mix,
         "train_domains": dict(Counter(r["domain"] for r in train_records)),
+        "train_reasoning_efforts": dict(Counter(r["reasoning_effort"] for r in train_records)),
         "train_sources": dict(Counter(r["source"] for r in train_records)),
         "val_domains": dict(Counter(r["domain"] for r in val_records)),
+        "val_reasoning_efforts": dict(Counter(r["reasoning_effort"] for r in val_records)),
         "val_sources": dict(Counter(r["source"] for r in val_records)),
         "disjoint_check": len({text_fingerprint(r["prompt"]) for r in train_records} & {text_fingerprint(r["prompt"]) for r in val_records}) == 0,
     }
@@ -408,12 +495,19 @@ def main() -> None:
     parser.add_argument("--train-target", type=int, default=25000)
     parser.add_argument("--val-target", type=int, default=500)
     parser.add_argument("--seed", type=int, default=20261205)
+    parser.add_argument(
+        "--thinking-mix",
+        type=str,
+        default=DEFAULT_THINKING_MIX,
+        help="Stratified reasoning_effort ratios, e.g. 'none:0.40,low:0.40,medium:0.20' or 'none:1.0'",
+    )
     args = parser.parse_args()
     prepare_dataset(
         out_dir=args.out_dir,
         train_target=args.train_target,
         val_target=args.val_target,
         seed=args.seed,
+        thinking_mix=args.thinking_mix,
     )
 
 
