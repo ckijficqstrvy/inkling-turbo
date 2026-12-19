@@ -168,6 +168,9 @@ class Settings:
     block_size: int
     adaptive_draft: bool
     min_tau_threshold: float
+    adaptive_verify: str
+    verify_min_p: float
+    verify_conf_power: float
     moe_top_k: int
     moe_core_top_k: Optional[int]
     moe_pass3_top_k: Optional[int]
@@ -253,6 +256,9 @@ class Settings:
             block_size=_get_int("INKLING_BLOCK_SIZE", 8, dotenv),
             adaptive_draft=_get_bool("INKLING_ADAPTIVE_DRAFT", False, dotenv),
             min_tau_threshold=_get_float("INKLING_MIN_TAU_THRESHOLD", 2.3, dotenv),
+            adaptive_verify=_get_str("INKLING_ADAPTIVE_VERIFY", "roofline", dotenv),
+            verify_min_p=_get_float("INKLING_VERIFY_MIN_P", 0.35, dotenv),
+            verify_conf_power=_get_float("INKLING_VERIFY_CONF_POWER", 1.0, dotenv),
             moe_top_k=_get_int("INKLING_MOE_TOP_K", 8, dotenv),
             moe_core_top_k=_get_opt_int("INKLING_MOE_CORE_K", None, dotenv),
             moe_pass3_top_k=_get_opt_int("INKLING_MOE_PASS3_K", None, dotenv),

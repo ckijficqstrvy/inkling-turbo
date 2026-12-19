@@ -26,6 +26,57 @@ from .prefix_cache import PrefixCacheManager, find_system_prefix_boundary
 from .vision import build_chunk_inputs_embeds
 
 
+_M5_DRAFT_MS = 6.16
+# Empirically measured median Target verify(L) latency (ms) for L = 1..8 on Apple M5 (d4h4 + k5_core3)
+_M5_VERIFY_MS = (23.56, 30.36, 35.58, 39.45, 45.40, 46.72, 50.89, 56.58)
+
+
+def _choose_adaptive_verify_len(
+    conf_probs: list[float],
+    *,
+    mode: str,
+    min_p: float,
+    conf_power: float,
+    max_len: int,
+) -> int:
+    """Select verify block length L in [1, max_len] from per-position draft probabilities."""
+    n_draft = min(len(conf_probs), max_len - 1)
+    if n_draft <= 0 or mode == "off":
+        return max_len
+
+    if mode == "min_p":
+        keep = 0
+        for p in conf_probs[:n_draft]:
+            if p < min_p:
+                break
+            keep += 1
+        return 1 + keep
+
+    if mode == "roofline":
+        best_l = 1
+        best_tps = 1.0 / (_M5_DRAFT_MS + _M5_VERIFY_MS[0])
+        cum_p = 1.0
+        exp_emitted = 1.0
+        for idx in range(n_draft):
+            p = max(0.0, min(1.0, conf_probs[idx]))
+            p_cal = p**conf_power if conf_power != 1.0 else p
+            cum_p *= p_cal
+            exp_emitted += cum_p
+            cand_l = idx + 2
+            verify_ms = (
+                _M5_VERIFY_MS[cand_l - 1]
+                if cand_l <= len(_M5_VERIFY_MS)
+                else _M5_VERIFY_MS[-1] + 4.7 * (cand_l - len(_M5_VERIFY_MS))
+            )
+            tps = exp_emitted / (_M5_DRAFT_MS + verify_ms)
+            if tps > best_tps:
+                best_tps = tps
+                best_l = cand_l
+        return best_l
+
+    raise ValueError(f"Unknown adaptive_verify mode: {mode!r}")
+
+
 @dataclass
 class SpeculativeStats:
     block_size: int
@@ -37,11 +88,22 @@ class SpeculativeStats:
     dflash_steps: int = 0
     prompt_lookup_steps: int = 0
     prompt_lookup_accepted: int = 0
+    total_verify_tokens: int = 0
+    truncated_steps: int = 0
+    saved_verify_tokens: int = 0
 
     @property
     def mean_accept_len(self) -> float:
         return (
             self.total_emitted_in_loop / self.draft_steps
+            if self.draft_steps > 0
+            else 0.0
+        )
+
+    @property
+    def mean_verify_len(self) -> float:
+        return (
+            self.total_verify_tokens / self.draft_steps
             if self.draft_steps > 0
             else 0.0
         )
@@ -61,11 +123,14 @@ class SpeculativeStats:
             "total_proposed": self.total_proposed,
             "total_accepted": self.total_accepted,
             "mean_accept_len": round(self.mean_accept_len, 3),
+            "mean_verify_len": round(self.mean_verify_len, 3),
             "accept_rate": round(self.accept_rate, 4),
             "fallback_1tok_tokens": self.fallback_1tok_tokens,
             "dflash_steps": self.dflash_steps,
             "prompt_lookup_steps": self.prompt_lookup_steps,
             "prompt_lookup_accepted": self.prompt_lookup_accepted,
+            "truncated_steps": self.truncated_steps,
+            "saved_verify_tokens": self.saved_verify_tokens,
         }
 
 
@@ -322,6 +387,9 @@ def stream_speculative_generate(
     stop_on_end_message: bool = True,
     adaptive_draft: bool = False,
     min_tau_threshold: float = 2.3,
+    adaptive_verify: str = "off",
+    verify_min_p: float = 0.35,
+    verify_conf_power: float = 1.0,
     enable_prompt_lookup: bool = True,
     draft_head_bits: Optional[int] = None,
     tools: Optional[list[dict[str, Any]]] = None,
@@ -492,6 +560,7 @@ def stream_speculative_generate(
         yield first_tok, _decode_piece(), None
 
         ewma_tau = float(eff_block_size)
+        ewma_step_ms = _M5_DRAFT_MS + _M5_VERIFY_MS[min(eff_block_size, len(_M5_VERIFY_MS)) - 1]
         dflash_emitted_total = 0
         fallback_to_1tok = False
 
@@ -574,20 +643,61 @@ def stream_speculative_generate(
             else:
                 used_plookup = False
                 eff_bs = bs
+                want_conf = (
+                    adaptive_verify != "off"
+                    and not (stats.dflash_steps >= 1 and ewma_tau >= 6.5)
+                )
                 block = mx.array(
                     [[generated_ids[-1]] + [mask_id] * (eff_bs - 1)], dtype=mx.int32
                 )
                 draft_tokens, draft_indices, draft_probs = draft.propose(
-                    block, hidden, draft_cache, temperature, logits_start=1
+                    block,
+                    hidden,
+                    draft_cache,
+                    temperature,
+                    logits_start=1,
+                    return_greedy_probs=want_conf,
                 )
                 trim_n = draft_cache[0].offset - (prompt_len + n_gen - 1)
                 if trim_n > 0:
                     trim_draft_cache(draft_cache, trim_n)
-                mx.async_eval(draft_tokens)
+                if want_conf and draft_probs is not None:
+                    if temperature <= 0.0:
+                        sel_conf = mx.max(draft_probs, axis=-1)[0]
+                    else:
+                        sel_conf = mx.sum(
+                            draft_probs * (draft_indices == draft_tokens[..., None]),
+                            axis=-1,
+                        )[0]
+                    mx.eval(draft_tokens, sel_conf)
+                    conf_list = [float(x) for x in sel_conf.tolist()]
+                    chosen_bs = _choose_adaptive_verify_len(
+                        conf_list,
+                        mode=adaptive_verify,
+                        min_p=verify_min_p,
+                        conf_power=verify_conf_power,
+                        max_len=eff_bs,
+                    )
+                    if chosen_bs < eff_bs:
+                        stats.truncated_steps += 1
+                        stats.saved_verify_tokens += eff_bs - chosen_bs
+                        eff_bs = chosen_bs
+                        keep_d = eff_bs - 1
+                        draft_tokens = draft_tokens[:, :keep_d]
+                        if draft_probs is not None:
+                            draft_probs = draft_probs[:, :keep_d, :]
+                        if draft_indices is not None:
+                            draft_indices = draft_indices[:, :keep_d]
+                else:
+                    mx.async_eval(draft_tokens)
 
             target_cache.begin_verify()
             anchor = mx.array([[generated_ids[-1]]], dtype=mx.int32)
-            verify_input = mx.concatenate([anchor, draft_tokens], axis=1)
+            verify_input = (
+                anchor
+                if eff_bs == 1
+                else mx.concatenate([anchor, draft_tokens], axis=1)
+            )
             v_logits, caps = bundle.model(
                 verify_input,
                 cache=target_cache,
@@ -596,7 +706,18 @@ def stream_speculative_generate(
             )
             step_hidden = mx.concatenate(caps, axis=-1)
 
-            if temperature <= 0.0:
+            if eff_bs == 1:
+                if temperature <= 0.0:
+                    bonus_arr = mx.argmax(v_logits[:, 0, :], axis=-1)
+                else:
+                    bonus_arr = sample_next_token(
+                        v_logits, temperature=temperature, top_p=top_p
+                    )
+                mx.eval(bonus_arr, step_hidden)
+                d_list = []
+                accepted = 0
+                bonus = int(bonus_arr.item())
+            elif temperature <= 0.0:
                 target_tokens = mx.argmax(v_logits, axis=-1)
                 mx.eval(target_tokens, draft_tokens, step_hidden)
                 d_list = draft_tokens[0].tolist()
@@ -621,6 +742,7 @@ def stream_speculative_generate(
             raw_new = d_list[:accepted] + [bonus]
             new_tokens = raw_new[: max_tokens - n_gen]
             stats.draft_steps += 1
+            stats.total_verify_tokens += eff_bs
             stats.total_proposed += len(d_list)
             stats.total_accepted += accepted
             stats.total_emitted_in_loop += len(raw_new)
@@ -631,10 +753,20 @@ def stream_speculative_generate(
                 stats.dflash_steps += 1
                 dflash_emitted_total += accepted + 1
                 step_emitted = accepted + 1
+                step_ms = _M5_DRAFT_MS + (
+                    _M5_VERIFY_MS[eff_bs - 1]
+                    if eff_bs <= len(_M5_VERIFY_MS)
+                    else _M5_VERIFY_MS[-1] + 4.7 * (eff_bs - len(_M5_VERIFY_MS))
+                )
                 ewma_tau = (
                     float(step_emitted)
                     if stats.dflash_steps == 1
                     else 0.70 * ewma_tau + 0.30 * step_emitted
+                )
+                ewma_step_ms = (
+                    step_ms
+                    if stats.dflash_steps == 1
+                    else 0.70 * ewma_step_ms + 0.30 * step_ms
                 )
 
             eos_idx = next(
@@ -673,15 +805,19 @@ def stream_speculative_generate(
             else:
                 hidden = kept_hidden
 
-            if (
-                adaptive_draft
-                and not used_plookup
-                and stats.dflash_steps >= 3
-                and ewma_tau < min_tau_threshold
-                and (dflash_emitted_total / stats.dflash_steps) < (min_tau_threshold + 0.6)
-            ):
-                fallback_to_1tok = True
-                break
+            if adaptive_draft and not used_plookup and stats.dflash_steps >= 3:
+                if adaptive_verify != "off":
+                    # Throughput-aware fallback: only fall back if effective Roofline
+                    # throughput trails pure 1-token decode (~40.5 tok/s = 1/24.71 tok/ms).
+                    if (ewma_tau / max(ewma_step_ms, 1e-6)) < (1.0 / 24.71):
+                        fallback_to_1tok = True
+                        break
+                elif (
+                    ewma_tau < min_tau_threshold
+                    and (dflash_emitted_total / stats.dflash_steps) < (min_tau_threshold + 0.6)
+                ):
+                    fallback_to_1tok = True
+                    break
 
             if len(generated_ids) // 256 > n_gen // 256:
                 mx.clear_cache()
@@ -763,6 +899,9 @@ def speculative_generate(
     chunk_size: int = 2048,
     adaptive_draft: bool = False,
     min_tau_threshold: float = 2.3,
+    adaptive_verify: str = "off",
+    verify_min_p: float = 0.35,
+    verify_conf_power: float = 1.0,
     enable_prompt_lookup: bool = True,
     draft_head_bits: Optional[int] = None,
 ) -> GenerationResult:
@@ -779,6 +918,9 @@ def speculative_generate(
         chunk_size=chunk_size,
         adaptive_draft=adaptive_draft,
         min_tau_threshold=min_tau_threshold,
+        adaptive_verify=adaptive_verify,
+        verify_min_p=verify_min_p,
+        verify_conf_power=verify_conf_power,
         enable_prompt_lookup=enable_prompt_lookup,
         draft_head_bits=draft_head_bits,
     ):

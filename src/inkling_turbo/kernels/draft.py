@@ -212,8 +212,16 @@ _CANDIDATE_SELECT_SRC = r"""
                         sel = c;
                     }
                 }
+                float exps[16];
+                float sum_e = 0.0f;
                 for (int c = 0; c < 16; ++c) {
-                    q_out[pos * 16 + c] = 0.0f;
+                    float e = metal::exp(scores[c] - best_s);
+                    exps[c] = e;
+                    sum_e += e;
+                }
+                float inv_sum = 1.0f / metal::max(sum_e, 1e-30f);
+                for (int c = 0; c < 16; ++c) {
+                    q_out[pos * 16 + c] = exps[c] * inv_sum;
                 }
             }
             int win = int(candidates[pos * 16 + sel]);
@@ -280,6 +288,7 @@ def candidate_select_path_fused(
     temperature: float,
     softcap: Optional[float] = 30.0,
     softcap_after: bool = True,
+    return_greedy_probs: bool = False,
 ) -> tuple[mx.array, Optional[mx.array]]:
     """Run all gamma sequential bilinear CandidateSelector steps in a single Metal launch."""
     gamma = candidates.shape[1]
@@ -333,4 +342,4 @@ def candidate_select_path_fused(
         output_shapes=[(1, gamma), (1, gamma, 16)],
         output_dtypes=[mx.int32, mx.float32],
     )
-    return path, (q_out if do_sample else None)
+    return path, (q_out if (do_sample or return_greedy_probs) else None)

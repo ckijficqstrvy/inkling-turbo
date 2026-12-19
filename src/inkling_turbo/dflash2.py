@@ -391,6 +391,7 @@ class CandidateSelector(nn.Module):
         post_softcap: Optional[float] = 30.0,
         softcap_mode: str = "after_correction",
         valid_vocab_size: Optional[int] = None,
+        return_greedy_probs: bool = False,
     ) -> tuple[mx.array, mx.array, Optional[mx.array]]:
         vocab_lim = min(
             raw_logits.shape[-1],
@@ -418,6 +419,7 @@ class CandidateSelector(nn.Module):
                 temperature,
                 softcap=post_softcap,
                 softcap_after=(softcap_mode == "after_correction"),
+                return_greedy_probs=return_greedy_probs,
             )
             return path, candidates, q_out
 
@@ -449,6 +451,8 @@ class CandidateSelector(nn.Module):
                 q_rows.append(q)
             else:
                 selected = mx.argmax(scores, axis=-1)
+                if return_greedy_probs:
+                    q_rows.append(mx.softmax(scores, axis=-1))
             predecessor = mx.take_along_axis(
                 candidates[:, pos], selected[:, None], axis=-1
             )[:, 0]
@@ -569,6 +573,7 @@ class DFlash2DraftModel(nn.Module):
         cache: list[Any],
         temperature: float,
         logits_start: int = 1,
+        return_greedy_probs: bool = False,
     ) -> tuple[mx.array, mx.array, Optional[mx.array]]:
         if self.lm_head is None:
             raise RuntimeError("DFlash2DraftModel.bind(target_model) must be called first")
@@ -588,6 +593,7 @@ class DFlash2DraftModel(nn.Module):
             post_softcap=self.config.final_logit_softcapping,
             softcap_mode=self.config.selector_softcap_mode,
             valid_vocab_size=self.valid_vocab_size,
+            return_greedy_probs=return_greedy_probs,
         )
 
 

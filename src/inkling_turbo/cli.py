@@ -86,6 +86,24 @@ def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
         help="Adaptive draft fallback EWMA threshold (env: INKLING_MIN_TAU_THRESHOLD)",
     )
     p.add_argument(
+        "--adaptive-verify",
+        choices=("off", "min_p", "roofline"),
+        default=settings.adaptive_verify,
+        help="Per-step confidence-gated verify length truncation (env: INKLING_ADAPTIVE_VERIFY)",
+    )
+    p.add_argument(
+        "--verify-min-p",
+        type=float,
+        default=settings.verify_min_p,
+        help="Min draft probability for adaptive_verify=min_p (env: INKLING_VERIFY_MIN_P)",
+    )
+    p.add_argument(
+        "--verify-conf-power",
+        type=float,
+        default=settings.verify_conf_power,
+        help="Confidence calibration exponent for adaptive_verify=roofline (env: INKLING_VERIFY_CONF_POWER)",
+    )
+    p.add_argument(
         "--moe-top-k",
         type=int,
         default=settings.moe_top_k,
@@ -289,6 +307,9 @@ def main(argv: Optional[list[str]] = None) -> None:
     draft_model_id = getattr(args, "draft_model", settings.dflash2_repo)
     adaptive_draft = getattr(args, "adaptive_draft", settings.adaptive_draft)
     min_tau_threshold = getattr(args, "min_tau_threshold", settings.min_tau_threshold)
+    adaptive_verify = getattr(args, "adaptive_verify", settings.adaptive_verify)
+    verify_min_p = getattr(args, "verify_min_p", settings.verify_min_p)
+    verify_conf_power = getattr(args, "verify_conf_power", settings.verify_conf_power)
 
     if args.cmd == "engine":
         from .engine_server import run_engine_server
@@ -305,6 +326,9 @@ def main(argv: Optional[list[str]] = None) -> None:
             block_size=block_size,
             adaptive_draft=adaptive_draft,
             min_tau_threshold=min_tau_threshold,
+            adaptive_verify=adaptive_verify,
+            verify_min_p=verify_min_p,
+            verify_conf_power=verify_conf_power,
             max_context=args.max_context,
             vision_enabled=bool(getattr(args, "vision", settings.vision_enabled)),
             vision_max_side=int(getattr(args, "vision_max_side", settings.vision_max_side)),
@@ -356,6 +380,9 @@ def main(argv: Optional[list[str]] = None) -> None:
                 block_size=block_size,
                 adaptive_draft=adaptive_draft,
                 min_tau_threshold=min_tau_threshold,
+                adaptive_verify=adaptive_verify,
+                verify_min_p=verify_min_p,
+                verify_conf_power=verify_conf_power,
                 draft_head_bits=draft_head_bits,
                 vision_max_side=vision_max_side,
                 allow_local_image_paths=bool(args.image),
@@ -403,6 +430,9 @@ def main(argv: Optional[list[str]] = None) -> None:
             block_size=block_size,
             adaptive_draft=adaptive_draft,
             min_tau_threshold=min_tau_threshold,
+            adaptive_verify=adaptive_verify,
+            verify_min_p=verify_min_p,
+            verify_conf_power=verify_conf_power,
         )
     elif args.cmd == "eval":
         _ensure_repo_root_on_path()
@@ -419,6 +449,9 @@ def main(argv: Optional[list[str]] = None) -> None:
             block_size=block_size,
             adaptive_draft=adaptive_draft,
             min_tau_threshold=min_tau_threshold,
+            adaptive_verify=adaptive_verify,
+            verify_min_p=verify_min_p,
+            verify_conf_power=verify_conf_power,
         )
 
 

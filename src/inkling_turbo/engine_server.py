@@ -52,6 +52,9 @@ class EngineWorkerState:
         block_size: int,
         adaptive_draft: bool,
         min_tau_threshold: float,
+        adaptive_verify: str = "roofline",
+        verify_min_p: float = 0.35,
+        verify_conf_power: float = 1.0,
         max_context: int,
         vision_enabled: bool = False,
         vision_max_side: int = 1280,
@@ -67,6 +70,9 @@ class EngineWorkerState:
         self.block_size = block_size
         self.adaptive_draft = adaptive_draft
         self.min_tau_threshold = min_tau_threshold
+        self.adaptive_verify = adaptive_verify
+        self.verify_min_p = verify_min_p
+        self.verify_conf_power = verify_conf_power
         self.max_context = max_context
         self.vision_enabled = bool(vision_enabled)
         self.vision_max_side = int(vision_max_side)
@@ -478,6 +484,9 @@ class _EngineHandler(BaseHTTPRequestHandler):
                         stop_on_end_message=(is_none and not tools),
                         adaptive_draft=st.adaptive_draft,
                         min_tau_threshold=st.min_tau_threshold,
+                        adaptive_verify=st.adaptive_verify,
+                        verify_min_p=st.verify_min_p,
+                        verify_conf_power=st.verify_conf_power,
                         draft_head_bits=st.draft_head_bits,
                         tools=tools,
                         skip_special_tokens=False,
@@ -661,6 +670,9 @@ def run_engine_server(
     block_size: int = 8,
     adaptive_draft: bool = True,
     min_tau_threshold: float = 2.3,
+    adaptive_verify: str = "roofline",
+    verify_min_p: float = 0.35,
+    verify_conf_power: float = 1.0,
     max_context: int = 32768,
     vision_enabled: bool = False,
     vision_max_side: int = 1280,
@@ -684,6 +696,9 @@ def run_engine_server(
         block_size=block_size,
         adaptive_draft=adaptive_draft,
         min_tau_threshold=min_tau_threshold,
+        adaptive_verify=adaptive_verify,
+        verify_min_p=verify_min_p,
+        verify_conf_power=verify_conf_power,
         max_context=max_context,
         vision_enabled=vision_enabled,
         vision_max_side=vision_max_side,
