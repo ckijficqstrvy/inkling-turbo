@@ -147,27 +147,37 @@ class HadamardK8V4SinkKVCache(SinkKVCache):
         self.v_q[..., prev : self.offset, :] = vq_new
         self.v_s[..., prev : self.offset, :] = vs_new
 
-        if self.sparse_budget > 0:
+        if self.sparse_budget > 0 and self.offset > self.sparse_budget:
             total_pages = (self.offset + self.page_size - 1) // self.page_size
             cap_pages = (self.k_q.shape[2] + self.page_size - 1) // self.page_size
-            if self.p_min is None or total_pages > self.p_min.shape[2]:
-                b, h = keys.shape[0], keys.shape[1]
-                have_p = 0 if self.p_min is None else (prev + self.page_size - 1) // self.page_size
-                add_p = max(1, cap_pages - have_p)
-                new_mn = mx.zeros((b, h, add_p, 128), mx.float16)
-                new_mx = mx.zeros((b, h, add_p, 128), mx.float16)
-                if self.p_min is None:
-                    self.p_min, self.p_max = new_mn, new_mx
+            if self.p_min is None:
+                # Lazily build all page summaries once context actually exceeds sparse_budget!
+                p_mn, p_mx = hadamard_k8v4_page_bounds(
+                    self.k_q, self.k_s, 0, total_pages, self.offset
+                )
+                pad_p = max(0, cap_pages - total_pages)
+                if pad_p > 0:
+                    z = mx.zeros((keys.shape[0], keys.shape[1], pad_p, 128), mx.float16)
+                    self.p_min = mx.concatenate([p_mn, z], axis=2)
+                    self.p_max = mx.concatenate([p_mx, z], axis=2)
                 else:
+                    self.p_min, self.p_max = p_mn, p_mx
+            else:
+                if total_pages > self.p_min.shape[2]:
+                    b, h = keys.shape[0], keys.shape[1]
+                    have_p = (prev + self.page_size - 1) // self.page_size
+                    add_p = max(1, cap_pages - have_p)
+                    new_mn = mx.zeros((b, h, add_p, 128), mx.float16)
+                    new_mx = mx.zeros((b, h, add_p, 128), mx.float16)
                     self.p_min = mx.concatenate([self.p_min[..., :have_p, :], new_mn], axis=2)
                     self.p_max = mx.concatenate([self.p_max[..., :have_p, :], new_mx], axis=2)
-            start_p = prev // self.page_size
-            end_p = (self.offset - 1) // self.page_size + 1
-            upd_mn, upd_mx = hadamard_k8v4_page_bounds(
-                self.k_q, self.k_s, start_p, end_p - start_p, self.offset
-            )
-            self.p_min[..., start_p:end_p, :] = upd_mn
-            self.p_max[..., start_p:end_p, :] = upd_mx
+                start_p = prev // self.page_size
+                end_p = (self.offset - 1) // self.page_size + 1
+                upd_mn, upd_mx = hadamard_k8v4_page_bounds(
+                    self.k_q, self.k_s, start_p, end_p - start_p, self.offset
+                )
+                self.p_min[..., start_p:end_p, :] = upd_mn
+                self.p_max[..., start_p:end_p, :] = upd_mx
 
         return self.k_q, self.k_s, self.v_q, self.v_s
 

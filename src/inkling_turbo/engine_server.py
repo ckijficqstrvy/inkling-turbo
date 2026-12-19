@@ -679,6 +679,8 @@ def run_engine_server(
     prefix_cache_enabled: bool = True,
     prefix_cache_max_gib: float = 2.0,
 ) -> None:
+    # Cap MLX Metal buffer pool cache to 1 GiB so 24 GB Macs never hoard 20+ GiB of freed KV slabs into swap
+    mx.set_cache_limit(1024 * 1024 * 1024)
     print(
         f"[engine] Loading model={model_id} draft={draft_mode} ctx={max_context} "
         f"chunk={runtime.chunk_size} d{runtime.dense_bits}h{runtime.head_bits} "

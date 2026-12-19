@@ -199,7 +199,7 @@ class PrefixCacheManager:
                 visit.kv._verify_pre_offset = None
                 visit.kv._reserve_len = 0
                 eval_list.extend((kq_buf, ks_buf, vq_buf, vs_buf))
-                if visit.kv.sparse_budget > 0 and L > 0:
+                if visit.kv.sparse_budget > 0 and L > visit.kv.sparse_budget:
                     num_p = (L + 63) // 64
                     cap_p = (cap + 63) // 64
                     p_mn, p_mx = hadamard_k8v4_page_bounds(kq_buf, ks_buf, 0, num_p, L)

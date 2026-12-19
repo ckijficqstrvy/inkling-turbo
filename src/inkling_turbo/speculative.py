@@ -445,7 +445,7 @@ def stream_speculative_generate(
         if hit is not None:
             hit_len = len(hit.token_ids)
             restored_hidden, cached_logits = prefix_cache.restore(
-                hit, target_cache, target_len=prompt_len + max_tokens + eff_block_size + 16
+                hit, target_cache, target_len=prompt_len + min(max_tokens, 512) + eff_block_size + 16
             )
             if restored_hidden is not None:
                 initial_hidden = restored_hidden[:, -hidden_limit:]
@@ -816,7 +816,7 @@ def stream_speculative_generate(
                     fallback_to_1tok = True
                     break
 
-            if len(generated_ids) // 256 > n_gen // 256:
+            if len(generated_ids) // 64 > n_gen // 64:
                 mx.clear_cache()
 
         if fallback_to_1tok and len(generated_ids) < max_tokens:
@@ -849,7 +849,7 @@ def stream_speculative_generate(
                 stats.fallback_1tok_tokens += 1
                 yield tok_id, _decode_piece(), None
 
-                if len(generated_ids) % 256 == 0:
+                if len(generated_ids) % 64 == 0:
                     mx.clear_cache()
 
                 if next_tok is None:
