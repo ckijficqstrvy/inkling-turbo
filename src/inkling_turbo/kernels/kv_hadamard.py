@@ -233,6 +233,120 @@ _FULL_K8V4_PASS1_SRC = (
 )
 
 
+_FULL_K8V4_PASS1_SHARED_SRC = (
+    r"""
+    const int N = meta[0], L = meta[2];
+    const uint3 tid = threadgroup_position_in_grid;
+    const uint3 tpg = threadgroups_per_grid;
+    const int lane = thread_index_in_simdgroup;
+    const int l = simdgroup_index_in_threadgroup;
+    const int kv_head = tid.x, batch = tid.y, block = tid.z, blocks = tpg.z;
+    const int num_q = tpg.x * G;
+    const int base_head = batch * num_q + kv_head * G;
+    const int qpos = N - L + l;
+    const int chunk = (N + blocks - 1) / blocks;
+    const int kstart = block * chunk;
+    const int kend_max = min(N, kstart + chunk);
+
+    const int64_t kq_s2 = k_q_strides[2];
+    const int64_t ks_s2 = k_s_strides[2];
+    const int64_t vq_s2 = v_q_strides[2];
+    const int64_t vs_s2 = v_s_strides[2];
+
+    const device int8_t* kq_base = k_q + int64_t(batch) * k_q_strides[0] + kv_head * k_q_strides[1] + lane * 4;
+    const device half* ks_base = k_s + int64_t(batch) * k_s_strides[0] + kv_head * k_s_strides[1];
+    const device uint8_t* vq_base = v_q + int64_t(batch) * v_q_strides[0] + kv_head * v_q_strides[1] + lane * 2;
+    const device half* vs_base = v_s + int64_t(batch) * v_s_strides[0] + kv_head * v_s_strides[1];
+
+    float q[G][4];
+    for (int j = 0; j < G; ++j) {
+        float qv[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i)
+            qv[i] = SCALE * float(queries[((base_head + j) * L + l) * 128 + lane * 4 + i]);
+"""
+    + _fwht("qv", "lane")
+    + r"""
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) q[j][i] = qv[i];
+    }
+    float rq[G];
+    for (int j = 0; j < G; ++j)
+        rq[j] = lane < D_REL ? float(r[(int64_t(l) * num_q + base_head + j) * D_REL + lane]) : 0.0f;
+
+    float mx_[G], se[G], o[G][4];
+    for (int j = 0; j < G; ++j) {
+        mx_[j] = -INFINITY; se[j] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[j][i] = 0.0f;
+    }
+
+    threadgroup half k_tile[16][128];
+    threadgroup half v_tile[16][128];
+
+    for (int t_base = kstart; t_base < kend_max; t_base += 16) {
+        // All L SIMD groups cooperatively load 16 KV tokens ONCE into SRAM (L x DRAM reuse!)
+        for (int u = l; u < 16; u += L) {
+            int t = t_base + u;
+            if (t < kend_max) {
+                const device int8_t* kqp = kq_base + int64_t(t) * kq_s2;
+                const device uint8_t* vqp = vq_base + int64_t(t) * vq_s2;
+                float ks = float(ks_base[int64_t(t) * ks_s2]);
+                float vs = float(vs_base[int64_t(t) * vs_s2]);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                    k_tile[u][lane * 4 + i] = static_cast<half>(float(kqp[i]) * ks);
+                uint8_t b0 = vqp[0], b1 = vqp[1];
+                v_tile[u][lane * 4 + 0] = static_cast<half>(float(int(b0 & 0xF) - 8) * vs);
+                v_tile[u][lane * 4 + 1] = static_cast<half>(float(int(b0 >> 4) - 8) * vs);
+                v_tile[u][lane * 4 + 2] = static_cast<half>(float(int(b1 & 0xF) - 8) * vs);
+                v_tile[u][lane * 4 + 3] = static_cast<half>(float(int(b1 >> 4) - 8) * vs);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        int u_end = min(16, min(kend_max, qpos + 1) - t_base);
+        for (int u = 0; u < u_end; ++u) {
+            int t = t_base + u;
+            float kr[4], vr[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                kr[i] = float(k_tile[u][lane * 4 + i]);
+                vr[i] = float(v_tile[u][lane * 4 + i]);
+            }
+            const int dist = qpos - t;
+            for (int j = 0; j < G; ++j) {
+                float score = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) score += q[j][i] * kr[i];
+                score = simd_sum(score);
+                if (dist < REL) {
+                    float b = simd_sum(lane < D_REL ? rq[j] * float(rel_table[dist * D_REL + lane]) : 0.0f);
+                    score += float(static_cast<T>(b));
+                }
+                float new_max = max(mx_[j], score);
+                float factor = fast::exp(mx_[j] - new_max);
+                float e = fast::exp(score - new_max);
+                mx_[j] = new_max;
+                se[j] = se[j] * factor + e;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) o[j][i] = o[j][i] * factor + e * vr[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (int j = 0; j < G; ++j) {
+        const int row = (base_head + j) * L + l;
+        device float* op = partials + (int64_t(row) * blocks + block) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) op[i] = o[j][i];
+        if (lane == 0) { sums[row * blocks + block] = se[j]; maxs[row * blocks + block] = mx_[j]; }
+    }
+"""
+)
+
+
 _FULL_K8V4_PASS2_SRC = (
     r"""
     const int row = threadgroup_position_in_grid.y;
@@ -431,6 +545,13 @@ def _get_kernels():
             source=_FULL_K8V4_PASS1_SRC.replace("SCALE", scale_str),
             ensure_row_contiguous=False,
         )
+        _KERNELS["full_p1_shared"] = mx.fast.metal_kernel(
+            name="inkling_turbo_full_k8v4_p1_shared",
+            input_names=["queries", "k_q", "k_s", "v_q", "v_s", "r", "rel_table", "meta"],
+            output_names=["partials", "sums", "maxs"],
+            source=_FULL_K8V4_PASS1_SHARED_SRC.replace("SCALE", scale_str),
+            ensure_row_contiguous=False,
+        )
         _KERNELS["full_p2"] = mx.fast.metal_kernel(
             name="inkling_turbo_full_k8v4_p2",
             input_names=["partials", "sums", "maxs", "sinks", "y", "meta"],
@@ -448,6 +569,7 @@ def _get_kernels():
         _KERNELS["quant"],
         _KERNELS["dequant"],
         _KERNELS["full_p1"],
+        _KERNELS["full_p1_shared"],
         _KERNELS["full_p2"],
         _KERNELS["prefill"],
     )
@@ -460,7 +582,7 @@ def hadamard_k8v4_quantize(
     b, kv, length, d = k.shape
     if d != 128:
         raise ValueError(f"hadamard_k8v4_quantize requires head_dim=128, got {d}")
-    quant_k, _, _, _, _ = _get_kernels()
+    quant_k, _, _, _, _, _ = _get_kernels()
     rows = b * kv * length
     k_q, k_s, v_q, v_s = quant_k(
         inputs=[mx.contiguous(k), mx.contiguous(v)],
@@ -487,7 +609,7 @@ def hadamard_k8v4_dequantize(
 ) -> tuple[mx.array, mx.array]:
     """Dequantize and inverse-FWHT-128 (B, KV, N, *) k8v4 cache back to FP16/BF16."""
     b, kv, n, _ = k_q.shape
-    _, dequant_k, _, _, _ = _get_kernels()
+    _, dequant_k, _, _, _, _ = _get_kernels()
     rows = b * kv * n
     k_out, v_out = dequant_k(
         inputs=[mx.contiguous(k_q), mx.contiguous(k_s), mx.contiguous(v_q), mx.contiguous(v_s)],
@@ -519,38 +641,70 @@ def full_decode_attention_k8v4_gated(
     b, h, length, d = q.shape
     kv = k_q.shape[1]
     g = h // kv
-    _, _, full_p1, full_p2, _ = _get_kernels()
-    max_blocks = 64 if length > 1 else 128
-    blocks = max(1, min(max_blocks, (n + 511) // 512))
-    parts = blocks * g
-    if meta is None:
-        meta = mx.array([n, parts, length], mx.int32)
-    partials, sums, maxs = full_p1(
-        inputs=[
-            mx.contiguous(q.reshape(b * h, length, d)),
-            k_q,
-            k_s,
-            v_q,
-            v_s,
-            r,
-            rel_table,
-            meta,
-        ],
-        template=[
-            ("T", q.dtype),
-            ("G", g),
-            ("REL", rel_table.shape[0]),
-            ("D_REL", rel_table.shape[1]),
-        ],
-        grid=(kv * 32, b * g * length, blocks),
-        threadgroup=(32, g * length, 1),
-        output_shapes=[
-            (b * h * length, parts, d),
-            (b * h * length, parts),
-            (b * h * length, parts),
-        ],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
-    )
+    _, _, full_p1, full_p1_shared, full_p2, _ = _get_kernels()
+    if length > 1:
+        # Batch-Shared KV Load: 1 KV read from DRAM shared across all L verify tokens via SRAM tile!
+        blocks = max(1, min(128, (n + 511) // 512))
+        parts = blocks
+        meta_run = mx.array([n, parts, length], mx.int32)
+        partials, sums, maxs = full_p1_shared(
+            inputs=[
+                mx.contiguous(q.reshape(b * h, length, d)),
+                k_q,
+                k_s,
+                v_q,
+                v_s,
+                r,
+                rel_table,
+                meta_run,
+            ],
+            template=[
+                ("T", q.dtype),
+                ("G", g),
+                ("REL", rel_table.shape[0]),
+                ("D_REL", rel_table.shape[1]),
+            ],
+            grid=(kv * 32, b * length, blocks),
+            threadgroup=(32, length, 1),
+            output_shapes=[
+                (b * h * length, parts, d),
+                (b * h * length, parts),
+                (b * h * length, parts),
+            ],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
+        meta = meta_run
+    else:
+        blocks = max(1, min(128, (n + 511) // 512))
+        parts = blocks * g
+        if meta is None or blocks > 32:
+            meta = mx.array([n, parts, length], mx.int32)
+        partials, sums, maxs = full_p1(
+            inputs=[
+                mx.contiguous(q.reshape(b * h, length, d)),
+                k_q,
+                k_s,
+                v_q,
+                v_s,
+                r,
+                rel_table,
+                meta,
+            ],
+            template=[
+                ("T", q.dtype),
+                ("G", g),
+                ("REL", rel_table.shape[0]),
+                ("D_REL", rel_table.shape[1]),
+            ],
+            grid=(kv * 32, b * g * length, blocks),
+            threadgroup=(32, g * length, 1),
+            output_shapes=[
+                (b * h * length, parts, d),
+                (b * h * length, parts),
+                (b * h * length, parts),
+            ],
+            output_dtypes=[mx.float32, mx.float32, mx.float32],
+        )
     o_sink_val = -1 if o_sink is None else int(o_sink)
     sinks_in = (
         _dummy_sink(q.dtype)
@@ -592,7 +746,7 @@ def prefill_attention_k8v4_gated(
         raise ValueError(f"prefill_attention_k8v4_gated expects B=1, D=128, got B={b}, D={d}")
     kv = k_q.shape[1]
     g = h // kv
-    _, _, _, _, prefill_k = _get_kernels()
+    _, _, _, _, _, prefill_k = _get_kernels()
     meta = mx.array([n, length], mx.int32)
     q_blocks = (length + 3) // 4
     return prefill_k(
