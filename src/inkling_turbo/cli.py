@@ -110,6 +110,12 @@ def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
         help="Global KV cache precision: fp16 or FWHT-128 rotated k8v4 (env: INKLING_GLOBAL_KV_MODE)",
     )
     p.add_argument(
+        "--global-kv-sparse-budget",
+        type=int,
+        default=settings.global_kv_sparse_budget,
+        help="Quest 64-token page-level Top-K sparse budget for k8v4 Global KV (0=off, e.g. 4096)",
+    )
+    p.add_argument(
         "--moe-top-k",
         type=int,
         default=settings.moe_top_k,
@@ -294,6 +300,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         dense_bits=getattr(args, "dense_bits", settings.dense_bits),
         head_bits=getattr(args, "head_bits", settings.head_bits),
         global_kv_mode=getattr(args, "global_kv", settings.global_kv_mode),
+        global_kv_sparse_budget=getattr(
+            args, "global_kv_sparse_budget", settings.global_kv_sparse_budget
+        ),
         moe_top_k=getattr(args, "moe_top_k", settings.moe_top_k),
         moe_core_top_k=getattr(args, "moe_core_k", settings.moe_core_top_k),
         moe_pass3_top_k=getattr(args, "moe_pass3_k", settings.moe_pass3_top_k),

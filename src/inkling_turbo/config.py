@@ -201,4 +201,5 @@ class RuntimeConfig:
     enable_early_exit: bool = False
     capture_target_layers: tuple[int, ...] = ()
     global_kv_mode: str = "fp16"
+    global_kv_sparse_budget: int = 0
     profile: bool = False

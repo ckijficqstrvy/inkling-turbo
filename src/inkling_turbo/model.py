@@ -49,6 +49,7 @@ from .kernels.conv import dynamic_conv, short_conv
 from .kernels.depth import NormCache, attention_residual, depth_mix, message_gates
 from .kernels.kv_hadamard import (
     full_decode_attention_k8v4_gated,
+    full_decode_attention_k8v4_sparse_gated,
     prefill_attention_k8v4_gated,
 )
 from .kernels.moe import (
@@ -801,6 +802,30 @@ class Attention(nn.Module):
 
         if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length <= 8 and self.head_dim == 128:
             k_q, k_s, v_q, v_s = kv.update_k8v4(k, v)
+            if (
+                kv.sparse_budget > 0
+                and kv.offset > kv.sparse_budget
+                and kv.p_min is not None
+                and kv.p_max is not None
+            ):
+                out = full_decode_attention_k8v4_sparse_gated(
+                    q,
+                    k_q,
+                    k_s,
+                    v_q,
+                    v_s,
+                    kv.p_min,
+                    kv.p_max,
+                    kv.offset,
+                    kv.sparse_budget,
+                    r,
+                    self._rel_table(x.dtype),
+                    None,
+                    y,
+                    o1,
+                    o_sink=o3,
+                )
+                return self.o_proj(out)
             f2_meta = None
             if step_metas is not None and length == 1 and "full2" in step_metas:
                 fo, fm = step_metas["full2"]
@@ -1991,11 +2016,16 @@ class Inkling2LoopForCausalLM(nn.Module):
         cfg = self.config
         visits: list[VisitCache] = []
         use_k8v4 = self.runtime.global_kv_mode == "k8v4"
+        sparse_budget = int(self.runtime.global_kv_sparse_budget)
         for idx in cfg.layer_indices:
             kv = (
                 SinkRingKVCache(cfg.sliding_window_size)
                 if cfg.layer_is_sliding(idx)
-                else (HadamardK8V4SinkKVCache() if use_k8v4 else SinkKVCache())
+                else (
+                    HadamardK8V4SinkKVCache(sparse_budget=sparse_budget)
+                    if use_k8v4
+                    else SinkKVCache()
+                )
             )
             visits.append(VisitCache(kv=kv, conv=ConvStateCache(4)))
         return Inkling2Cache(visits)

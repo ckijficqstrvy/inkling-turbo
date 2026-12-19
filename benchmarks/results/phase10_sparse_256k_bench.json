@@ -1,0 +1,326 @@
+{
+  "sparse_budget": 4096,
+  "e2e_64k": {
+    "prompt_tokens": 63907,
+    "completion_tokens": 96,
+    "prefill_tps": 649.0,
+    "decode_tps": 29.34,
+    "tau": 2.571,
+    "peak_metal_gib": 14.357,
+    "needle_hit": true,
+    "preview": "系統核心驗證碼：INK-M5-64K-P10  FWHT-128 旋轉 k8v4 降低長上下文記憶體與頻寬壓力的 3 點說明：  1. 透過 FWHT-128 旋轉 k8v4 壓縮，將全域注意力層的記憶體佔用降低超過六成，減少長上下文"
+  },
+  "steady_128k": {
+    "label": "128K",
+    "context_tokens": 130851,
+    "sparse_budget": 4096,
+    "cache_nbytes_gib": 1.753,
+    "decode_1tok_tps": 32.31,
+    "decode_1tok_ms": 30.95,
+    "verify_L8_median_ms": 78.43,
+    "dflash2_projected_tps_tau45": 53.2,
+    "dflash2_projected_tps_tau60": 70.93,
+    "peak_metal_gib": 13.857,
+    "active_metal_gib": 13.386
+  },
+  "steady_256k": {
+    "label": "256K",
+    "context_tokens": 261923,
+    "sparse_budget": 4096,
+    "cache_nbytes_gib": 3.347,
+    "decode_1tok_tps": 32.4,
+    "decode_1tok_ms": 30.86,
+    "verify_L8_median_ms": 73.42,
+    "dflash2_projected_tps_tau45": 56.55,
+    "dflash2_projected_tps_tau60": 75.39,
+    "peak_metal_gib": 15.958,
+    "active_metal_gib": 14.988
+  },
+  "accuracy_30item": {
+    "passed": 26,
+    "total": 30,
+    "mean_decode_tps": 62.06,
+    "by_difficulty": {
+      "easy": {
+        "passed": 8,
+        "total": 9
+      },
+      "medium": {
+        "passed": 9,
+        "total": 11
+      },
+      "hard": {
+        "passed": 9,
+        "total": 10
+      }
+    },
+    "by_domain": {
+      "math": {
+        "passed": 6,
+        "total": 6
+      },
+      "coding": {
+        "passed": 5,
+        "total": 6
+      },
+      "logic": {
+        "passed": 5,
+        "total": 6
+      },
+      "json": {
+        "passed": 3,
+        "total": 4
+      },
+      "long_context": {
+        "passed": 4,
+        "total": 4
+      },
+      "zhtw_instruction": {
+        "passed": 3,
+        "total": 4
+      }
+    },
+    "items": [
+      {
+        "id": "M01_word_system",
+        "domain": "math",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 44.05,
+        "detail": "expect 雞 23, 兔 12"
+      },
+      {
+        "id": "M02_prob_no_replace",
+        "domain": "math",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 71.4,
+        "detail": "expect 5/14"
+      },
+      {
+        "id": "M03_crt_mod",
+        "domain": "math",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 62.24,
+        "detail": "expect x=23"
+      },
+      {
+        "id": "M04_comb_nonadj",
+        "domain": "math",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 62.35,
+        "detail": "expect 14400"
+      },
+      {
+        "id": "M05_expected_hh",
+        "domain": "math",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 42.18,
+        "detail": "expect E=6"
+      },
+      {
+        "id": "M06_calc_extrema",
+        "domain": "math",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 67.14,
+        "detail": "expect M=6, m=2, M+m=8"
+      },
+      {
+        "id": "C01_lru_cache",
+        "domain": "coding",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 86.2,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C02_merge_intervals",
+        "domain": "coding",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 103.13,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C03_search_rotated",
+        "domain": "coding",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 97.29,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C04_lis_length",
+        "domain": "coding",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 95.4,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C05_topo_sort",
+        "domain": "coding",
+        "difficulty": "hard",
+        "passed": false,
+        "decode_tps": 94.08,
+        "detail": "rc=1 err=Traceback (most recent call last):\n  File \"<string>\", line 11, in <module>\n  File \"<string>\", line 6, in valid\nTypeError: object of type 'NoneType' has"
+      },
+      {
+        "id": "C06_edit_distance",
+        "domain": "coding",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 91.8,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "L01_bat_ball",
+        "domain": "logic",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 43.47,
+        "detail": "expect 5元 (not 10元)"
+      },
+      {
+        "id": "L02_contrapositive",
+        "domain": "logic",
+        "difficulty": "easy",
+        "passed": false,
+        "decode_tps": 42.36,
+        "detail": "expect 可以 (contrapositive)"
+      },
+      {
+        "id": "L03_knights_knaves",
+        "domain": "logic",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 42.8,
+        "detail": "expect A=騎士, B=無賴"
+      },
+      {
+        "id": "L04_ranking_puzzle",
+        "domain": "logic",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 99.86,
+        "detail": "expect 乙 > 丙 > 丁 > 甲 > 戊"
+      },
+      {
+        "id": "L05_12coins_weighing",
+        "domain": "logic",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 40.4,
+        "detail": "expect 3 次 (3^3=27 >= 24)"
+      },
+      {
+        "id": "L06_bayes_medical",
+        "domain": "logic",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 41.1,
+        "detail": "expect ~16.7% (0.0099 / 0.0594)"
+      },
+      {
+        "id": "J01_simple_json",
+        "domain": "json",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 86.01,
+        "detail": "{'name': '林志明', 'city': '台北', 'qty': 8, 'unit_price': 68900}"
+      },
+      {
+        "id": "J02_calc_json",
+        "domain": "json",
+        "difficulty": "medium",
+        "passed": false,
+        "decode_tps": 73.68,
+        "detail": "{'subtotal': 0, 'after_discount': 0, 'total_with_tax': 0}"
+      },
+      {
+        "id": "J03_nested_log_json",
+        "domain": "json",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 89.17,
+        "detail": "{'incident_id': 'INC-2026-884', 'severity': 'P1', 'affected_services': ['auth-api', 'billing-worker'], 'resolved': True}"
+      },
+      {
+        "id": "J04_disambig_json",
+        "domain": "json",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 86.84,
+        "detail": "{'owner': '張雅婷', 'qty': 5, 'unit_price': 42000, 'total': 210000}"
+      },
+      {
+        "id": "R01_4k_single_needle",
+        "domain": "long_context",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 43.2,
+        "detail": "expect TPE-9042-INKLING"
+      },
+      {
+        "id": "R02_8k_dual_sum",
+        "domain": "long_context",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 45.78,
+        "detail": "expect 855 (340+515)"
+      },
+      {
+        "id": "R03_8k_override_needle",
+        "domain": "long_context",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 9.11,
+        "detail": "expect 2048 (overriding 1280)"
+      },
+      {
+        "id": "R04_9k6_multihop",
+        "domain": "long_context",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 31.77,
+        "detail": "expect 475ms via ALPHA-7"
+      },
+      {
+        "id": "Z01_3bullets_zhtw",
+        "domain": "zhtw_instruction",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 42.68,
+        "detail": "bullets=3 simp=[]"
+      },
+      {
+        "id": "Z02_markdown_table",
+        "domain": "zhtw_instruction",
+        "difficulty": "medium",
+        "passed": false,
+        "decode_tps": 40.87,
+        "detail": "table_rows=0 sep=False simp=[]"
+      },
+      {
+        "id": "Z03_no_english_2sent",
+        "domain": "zhtw_instruction",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 38.74,
+        "detail": "sents=2 ascii=False simp=[]"
+      },
+      {
+        "id": "Z04_roofline_diag_zhtw",
+        "domain": "zhtw_instruction",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 46.71,
+        "detail": "has_68=True reason=True simp=[]"
+      }
+    ]
+  }
+}

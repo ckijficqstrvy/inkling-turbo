@@ -727,6 +727,375 @@ def full_decode_attention_k8v4_gated(
     )[0]
 
 
+_PAGE_BOUNDS_K8V4_SRC = r"""
+    const int start_page = meta[0], num_pages = meta[1], valid_len = meta[2];
+    const int row = threadgroup_position_in_grid.y;
+    const int kv_head = row / num_pages;
+    const int local_p = row % num_pages;
+    const int page = start_page + local_p;
+    const int lane = thread_index_in_simdgroup;
+
+    const int t0 = page * 64;
+    const int t1 = min(valid_len, t0 + 64);
+    const int64_t kq_s2 = k_q_strides[2];
+    const int64_t ks_s2 = k_s_strides[2];
+    const device int8_t* kq_base = k_q + int64_t(kv_head) * k_q_strides[1] + lane * 4;
+    const device half* ks_base = k_s + int64_t(kv_head) * k_s_strides[1];
+
+    float mn[4] = {INFINITY, INFINITY, INFINITY, INFINITY};
+    float mx[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY};
+    for (int t = t0; t < t1; ++t) {
+        float ks = float(ks_base[int64_t(t) * ks_s2]);
+        const device int8_t* kp = kq_base + int64_t(t) * kq_s2;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float v = float(kp[i]) * ks;
+            mn[i] = min(mn[i], v);
+            mx[i] = max(mx[i], v);
+        }
+    }
+    const int64_t out_base = int64_t(row) * 128 + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        p_min[out_base + i] = static_cast<half>(t0 < t1 ? mn[i] : 0.0f);
+        p_max[out_base + i] = static_cast<half>(t0 < t1 ? mx[i] : 0.0f);
+    }
+"""
+
+
+_ROTATE_Q_SRC = (
+    r"""
+    const int row = threadgroup_position_in_grid.y;
+    const int lane = thread_index_in_simdgroup;
+    const int64_t base = int64_t(row) * 128 + lane * 4;
+    float qv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) qv[i] = SCALE * float(q_in[base + i]);
+"""
+    + _fwht("qv", "lane")
+    + r"""
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) q_out[base + i] = qv[i];
+"""
+)
+
+
+_SCORE_PAGES_K8V4_SRC = r"""
+    const int num_pages = meta[0], L = meta[1];
+    const int row = threadgroup_position_in_grid.y;
+    const int kv_head = row / num_pages;
+    const int page = row % num_pages;
+    const int lane = thread_index_in_simdgroup;
+
+    // Always retain anchor pages (0..1) and local 1024-token window (last 16 pages)
+    if (page < 2 || page >= num_pages - 16) {
+        if (lane == 0) scores[row] = 1e30f;
+        return;
+    }
+
+    const int64_t p_off = int64_t(kv_head) * p_min_strides[1] + int64_t(page) * p_min_strides[2] + lane * 4;
+    float mn[4], mx[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        mn[i] = float(p_min[p_off + i]);
+        mx[i] = float(p_max[p_off + i]);
+    }
+
+    const int base_head = kv_head * G;
+    float best = -INFINITY;
+    for (int j = 0; j < G; ++j) {
+        for (int l = 0; l < L; ++l) {
+            const device float* qp = q_rot + int64_t((base_head + j) * L + l) * 128 + lane * 4;
+            float s = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float qv = qp[i];
+                s += max(qv * mn[i], qv * mx[i]);
+            }
+            s = simd_sum(s);
+            best = max(best, s);
+        }
+    }
+    if (lane == 0) scores[row] = best;
+"""
+
+
+_FULL_K8V4_PASS1_SPARSE_SRC = (
+    r"""
+    const int N = meta[0], L = meta[2], K_PAGES = meta[3];
+    const uint3 tid = threadgroup_position_in_grid;
+    const uint3 tpg = threadgroups_per_grid;
+    const int lane = thread_index_in_simdgroup;
+    const int l = simdgroup_index_in_threadgroup;
+    const int kv_head = tid.x, batch = tid.y, block = tid.z, blocks = tpg.z;
+    const int num_q = tpg.x * G;
+    const int base_head = batch * num_q + kv_head * G;
+    const int qpos = N - L + l;
+
+    const int p_chunk = (K_PAGES + blocks - 1) / blocks;
+    const int p0 = block * p_chunk;
+    const int p1 = min(K_PAGES, p0 + p_chunk);
+
+    const int64_t kq_s2 = k_q_strides[2];
+    const int64_t ks_s2 = k_s_strides[2];
+    const int64_t vq_s2 = v_q_strides[2];
+    const int64_t vs_s2 = v_s_strides[2];
+
+    const device int8_t* kq_base = k_q + int64_t(batch) * k_q_strides[0] + kv_head * k_q_strides[1] + lane * 4;
+    const device half* ks_base = k_s + int64_t(batch) * k_s_strides[0] + kv_head * k_s_strides[1];
+    const device uint8_t* vq_base = v_q + int64_t(batch) * v_q_strides[0] + kv_head * v_q_strides[1] + lane * 2;
+    const device half* vs_base = v_s + int64_t(batch) * v_s_strides[0] + kv_head * v_s_strides[1];
+
+    float q[G][4];
+    for (int j = 0; j < G; ++j) {
+        const device float* qp = q_rot + int64_t((base_head + j) * L + l) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) q[j][i] = qp[i];
+    }
+    float rq[G];
+    for (int j = 0; j < G; ++j)
+        rq[j] = lane < D_REL ? float(r[(int64_t(l) * num_q + base_head + j) * D_REL + lane]) : 0.0f;
+
+    float mx_[G], se[G], o[G][4];
+    for (int j = 0; j < G; ++j) {
+        mx_[j] = -INFINITY; se[j] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[j][i] = 0.0f;
+    }
+
+    threadgroup half k_tile[16][128];
+    threadgroup half v_tile[16][128];
+
+    for (int pi = p0; pi < p1; ++pi) {
+        const int page = page_ids[kv_head * K_PAGES + pi];
+        const int page_start = page * 64;
+        const int page_end = min(N, page_start + 64);
+        for (int t_base = page_start; t_base < page_end; t_base += 16) {
+            for (int u = l; u < 16; u += L) {
+                int t = t_base + u;
+                if (t < page_end) {
+                    const device int8_t* kqp = kq_base + int64_t(t) * kq_s2;
+                    const device uint8_t* vqp = vq_base + int64_t(t) * vq_s2;
+                    float ks = float(ks_base[int64_t(t) * ks_s2]);
+                    float vs = float(vs_base[int64_t(t) * vs_s2]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        k_tile[u][lane * 4 + i] = static_cast<half>(float(kqp[i]) * ks);
+                    uint8_t b0 = vqp[0], b1 = vqp[1];
+                    v_tile[u][lane * 4 + 0] = static_cast<half>(float(int(b0 & 0xF) - 8) * vs);
+                    v_tile[u][lane * 4 + 1] = static_cast<half>(float(int(b0 >> 4) - 8) * vs);
+                    v_tile[u][lane * 4 + 2] = static_cast<half>(float(int(b1 & 0xF) - 8) * vs);
+                    v_tile[u][lane * 4 + 3] = static_cast<half>(float(int(b1 >> 4) - 8) * vs);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int u_end = min(16, min(page_end, qpos + 1) - t_base);
+            for (int u = 0; u < u_end; ++u) {
+                int t = t_base + u;
+                float kr[4], vr[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    kr[i] = float(k_tile[u][lane * 4 + i]);
+                    vr[i] = float(v_tile[u][lane * 4 + i]);
+                }
+                const int dist = qpos - t;
+                for (int j = 0; j < G; ++j) {
+                    float score = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) score += q[j][i] * kr[i];
+                    score = simd_sum(score);
+                    if (dist < REL) {
+                        float b = simd_sum(lane < D_REL ? rq[j] * float(rel_table[dist * D_REL + lane]) : 0.0f);
+                        score += float(static_cast<T>(b));
+                    }
+                    float new_max = max(mx_[j], score);
+                    float factor = fast::exp(mx_[j] - new_max);
+                    float e = fast::exp(score - new_max);
+                    mx_[j] = new_max;
+                    se[j] = se[j] * factor + e;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) o[j][i] = o[j][i] * factor + e * vr[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int j = 0; j < G; ++j) {
+        const int row = (base_head + j) * L + l;
+        device float* op = partials + (int64_t(row) * blocks + block) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) op[i] = o[j][i];
+        if (lane == 0) { sums[row * blocks + block] = se[j]; maxs[row * blocks + block] = mx_[j]; }
+    }
+"""
+)
+
+
+def _get_sparse_kernels():
+    if "page_bounds" not in _KERNELS:
+        scale_str = f"{128 ** -0.5:.9e}f"
+        _KERNELS["page_bounds"] = mx.fast.metal_kernel(
+            name="inkling_turbo_k8v4_page_bounds",
+            input_names=["k_q", "k_s", "meta"],
+            output_names=["p_min", "p_max"],
+            source=_PAGE_BOUNDS_K8V4_SRC,
+            ensure_row_contiguous=False,
+        )
+        _KERNELS["rotate_q"] = mx.fast.metal_kernel(
+            name="inkling_turbo_fwht_rotate_q",
+            input_names=["q_in"],
+            output_names=["q_out"],
+            source=_ROTATE_Q_SRC.replace("SCALE", scale_str),
+        )
+        _KERNELS["score_pages"] = mx.fast.metal_kernel(
+            name="inkling_turbo_k8v4_score_pages",
+            input_names=["q_rot", "p_min", "p_max", "meta"],
+            output_names=["scores"],
+            source=_SCORE_PAGES_K8V4_SRC,
+            ensure_row_contiguous=False,
+        )
+        _KERNELS["full_p1_sparse"] = mx.fast.metal_kernel(
+            name="inkling_turbo_full_k8v4_p1_sparse",
+            input_names=["q_rot", "k_q", "k_s", "v_q", "v_s", "page_ids", "r", "rel_table", "meta"],
+            output_names=["partials", "sums", "maxs"],
+            source=_FULL_K8V4_PASS1_SPARSE_SRC,
+            ensure_row_contiguous=False,
+        )
+    return (
+        _KERNELS["page_bounds"],
+        _KERNELS["rotate_q"],
+        _KERNELS["score_pages"],
+        _KERNELS["full_p1_sparse"],
+    )
+
+
+def hadamard_k8v4_page_bounds(
+    k_q: mx.array,
+    k_s: mx.array,
+    start_page: int,
+    num_pages: int,
+    valid_len: int,
+) -> tuple[mx.array, mx.array]:
+    """Compute per-64-token page (p_min, p_max) bounds in Hadamard space for [start_page..start_page+num_pages)."""
+    b, kv = k_q.shape[0], k_q.shape[1]
+    bounds_k, _, _, _ = _get_sparse_kernels()
+    meta = mx.array([start_page, num_pages, valid_len], mx.int32)
+    p_min, p_max = bounds_k(
+        inputs=[k_q, k_s, meta],
+        grid=(32, kv * num_pages, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(b, kv, num_pages, 128), (b, kv, num_pages, 128)],
+        output_dtypes=[mx.float16, mx.float16],
+    )
+    return p_min, p_max
+
+
+def full_decode_attention_k8v4_sparse_gated(
+    q: mx.array,
+    k_q: mx.array,
+    k_s: mx.array,
+    v_q: mx.array,
+    v_s: mx.array,
+    p_min: mx.array,
+    p_max: mx.array,
+    n: int,
+    sparse_budget: int,
+    r: mx.array,
+    rel_table: mx.array,
+    sinks: Optional[mx.array],
+    y: mx.array,
+    o_gate: int,
+    o_sink: Optional[int] = None,
+) -> mx.array:
+    """Quest-style 64-token Page-Level Top-K Sparse Global Decode over FWHT-128 k8v4 KV Cache."""
+    b, h, length, d = q.shape
+    kv = k_q.shape[1]
+    g = h // kv
+    num_pages = (n + 63) // 64
+    k_pages = max(20, min(num_pages, (sparse_budget + 63) // 64))
+    if k_pages >= num_pages:
+        return full_decode_attention_k8v4_gated(
+            q, k_q, k_s, v_q, v_s, n, r, rel_table, sinks, y, o_gate, o_sink=o_sink
+        )
+
+    _, rotate_q_k, score_pages_k, full_p1_sparse = _get_sparse_kernels()
+    _, _, _, _, full_p2, _ = _get_kernels()
+
+    q_flat = mx.contiguous(q.reshape(b * h * length, d))
+    q_rot = rotate_q_k(
+        inputs=[q_flat],
+        template=[("T", q.dtype)],
+        grid=(32, b * h * length, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(b * h * length, d)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+    score_meta = mx.array([num_pages, length], mx.int32)
+    page_scores = score_pages_k(
+        inputs=[q_rot, p_min, p_max, score_meta],
+        template=[("G", g)],
+        grid=(32, kv * num_pages, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(kv, num_pages)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+    page_ids = mx.argpartition(-page_scores, k_pages - 1, axis=-1)[:, :k_pages].astype(mx.int32)
+    blocks = max(1, min(16, k_pages))
+    meta = mx.array([n, blocks, length, k_pages], mx.int32)
+
+    partials, sums, maxs = full_p1_sparse(
+        inputs=[
+            q_rot,
+            k_q,
+            k_s,
+            v_q,
+            v_s,
+            mx.contiguous(page_ids),
+            r,
+            rel_table,
+            meta,
+        ],
+        template=[
+            ("T", q.dtype),
+            ("G", g),
+            ("REL", rel_table.shape[0]),
+            ("D_REL", rel_table.shape[1]),
+        ],
+        grid=(kv * 32, b * length, blocks),
+        threadgroup=(32, length, 1),
+        output_shapes=[
+            (b * h * length, blocks, d),
+            (b * h * length, blocks),
+            (b * h * length, blocks),
+        ],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    o_sink_val = -1 if o_sink is None else int(o_sink)
+    sinks_in = (
+        _dummy_sink(q.dtype)
+        if o_sink_val >= 0 or sinks is None
+        else mx.contiguous(sinks.reshape(b * h * length).astype(mx.float32))
+    )
+    return full_p2(
+        inputs=[partials, sums, maxs, sinks_in, y, meta],
+        template=[
+            ("T", q.dtype),
+            ("NH", h),
+            ("YW", y.shape[-1]),
+            ("O_GATE", o_gate),
+            ("O_SINK", o_sink_val),
+        ],
+        grid=(32, b * h * length, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(b, length, h * d)],
+        output_dtypes=[q.dtype],
+    )[0]
+
+
 def prefill_attention_k8v4_gated(
     q: mx.array,
     k_q: mx.array,

@@ -7,7 +7,9 @@ import mlx.core as mx
 from inkling_turbo.kernels.attention import full_decode_attention_gated
 from inkling_turbo.kernels.kv_hadamard import (
     full_decode_attention_k8v4_gated,
+    full_decode_attention_k8v4_sparse_gated,
     hadamard_k8v4_dequantize,
+    hadamard_k8v4_page_bounds,
     hadamard_k8v4_quantize,
     prefill_attention_k8v4_gated,
 )
@@ -103,3 +105,45 @@ def test_prefill_attention_k8v4_parity() -> None:
     mx.eval(out_prefill, ref_tail)
     cos = _cosine_sim(out_prefill[:, -8:, :], ref_tail)
     assert cos > 0.9995, f"Expected prefill vs decode k8v4 cosine > 0.9995, got {cos:.6f}"
+
+
+def test_sparse_page_k8v4_needle_recall_and_parity() -> None:
+    """Verify Quest page-level Top-K sparse k8v4 recovers an exact distant needle at N=16384."""
+    mx.random.seed(2026)
+    b, h, kv, d = 1, 24, 8, 128
+    rel_ext, d_rel = 1024, 16
+    n = 16384
+    length = 8
+    q = mx.random.normal((b, h, length, d), dtype=mx.float16) * 0.4
+    k = mx.random.normal((b, kv, n, d), dtype=mx.float16) * 0.3
+    v = mx.random.normal((b, kv, n, d), dtype=mx.float16) * 0.3
+    # Plant a sharp needle at position 5432 (middle of 16K haystack!) aligned with q[0, :, 0, :]
+    needle_pos = 5432
+    needle_k = mx.repeat(q[:, ::3, 0:1, :], 1, axis=1) * 8.0  # sharp needle: exp(14.5) >> 16384
+    needle_v = mx.ones((b, kv, 1, d), dtype=mx.float16) * 3.0
+    k = mx.concatenate([k[:, :, :needle_pos, :], needle_k, k[:, :, needle_pos + 1 :, :]], axis=2)
+    v = mx.concatenate([v[:, :, :needle_pos, :], needle_v, v[:, :, needle_pos + 1 :, :]], axis=2)
+
+    r = mx.random.normal((b, length, h, d_rel), dtype=mx.float16) * 0.1
+    rel_table = mx.random.normal((rel_ext, d_rel), dtype=mx.float16) * 0.1
+    yw = h * d + h
+    y = mx.random.normal((b, length, yw), dtype=mx.float16) * 0.3
+
+    k_q, k_s, v_q, v_s = hadamard_k8v4_quantize(k, v)
+    num_pages = (n + 63) // 64
+    p_min, p_max = hadamard_k8v4_page_bounds(k_q, k_s, 0, num_pages, n)
+
+    dense_out = full_decode_attention_k8v4_gated(
+        q, k_q, k_s, v_q, v_s, n, r, rel_table, None, y, o_gate=0, o_sink=h * d
+    )
+    sparse_out = full_decode_attention_k8v4_sparse_gated(
+        q, k_q, k_s, v_q, v_s, p_min, p_max, n, 4096, r, rel_table, None, y, o_gate=0, o_sink=h * d
+    )
+    mx.eval(dense_out, sparse_out)
+    # Heads ::3 attend sharply to the planted needle at pos 5432 -> sparse must recover them near-exact!
+    d_heads = dense_out[:, 0, :].reshape(h, d)
+    s_heads = sparse_out[:, 0, :].reshape(h, d)
+    cos_needle_heads = _cosine_sim(d_heads[::3], s_heads[::3])
+    cos_all = _cosine_sim(d_heads, s_heads)
+    assert cos_needle_heads > 0.999, f"Expected needle-head cosine > 0.999, got {cos_needle_heads:.6f}"
+    assert cos_all > 0.97, f"Expected overall cosine > 0.97, got {cos_all:.6f}"
