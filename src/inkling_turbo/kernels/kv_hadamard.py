@@ -1,0 +1,428 @@
+"""Metal 4 kernels for Walsh-Hadamard (FWHT-128) rotated k8v4 Global KV Cache.
+
+Inspired by Strata's rotated KV quantization (FWHT-128 + k8v4):
+- Keys (K): FWHT-128 rotated -> symmetric INT8 per-head (128 B + 2 B fp16 scale = 130 B/tok/head)
+- Values (V): FWHT-128 rotated -> symmetric 4-bit [-7..+7] packed 2/byte (64 B + 2 B fp16 scale = 66 B/tok/head)
+- Total: 196 B/tok/head vs 512 B FP16 (61.7% memory & DRAM bandwidth reduction, 2.61x compression)
+
+Decode attention exploits orthogonality of H_128 (H^T = H, H^2 = I):
+- Rotate Q once in registers before the KV loop: (H q)^T (H k) = q^T k (zero per-token K inverse FWHT!)
+- Accumulate V directly in Hadamard space, then apply one single FWHT-128 to the final output in Pass 2!
+"""
+
+from __future__ import annotations
+
+from typing import Any, Optional
+
+import mlx.core as mx
+
+_KERNELS: dict[Any, mx.fast.metal_kernel] = {}
+_DUMMY_SINK: dict[mx.Dtype, mx.array] = {}
+
+
+def _dummy_sink(dtype: mx.Dtype) -> mx.array:
+    arr = _DUMMY_SINK.get(dtype)
+    if arr is None:
+        arr = mx.zeros((1,), dtype=mx.float32)
+        _DUMMY_SINK[dtype] = arr
+    return arr
+
+
+# 7-stage orthonormal FWHT-128 over 32 SIMD lanes x 4 floats (v[0..3]) in registers.
+# Requires `lane` = thread_index_in_simdgroup in 0..31.
+_FWHT128_INLINE = r"""
+    {
+        float a0 = V[0] + V[1], a1 = V[0] - V[1];
+        float a2 = V[2] + V[3], a3 = V[2] - V[3];
+        V[0] = a0 + a2; V[1] = a1 + a3; V[2] = a0 - a2; V[3] = a1 - a3;
+        #pragma unroll
+        for (int mask = 1; mask <= 16; mask <<= 1) {
+            bool hi = (LANE & mask) != 0;
+            #pragma unroll
+            for (int ii = 0; ii < 4; ++ii) {
+                float peer = simd_shuffle_xor(V[ii], mask);
+                V[ii] = hi ? (peer - V[ii]) : (V[ii] + peer);
+            }
+        }
+        constexpr float INV_SQRT128 = 0.08838834764831845f;
+        #pragma unroll
+        for (int ii = 0; ii < 4; ++ii) V[ii] *= INV_SQRT128;
+    }
+"""
+
+
+def _fwht(vec_name: str, lane_name: str = "lane") -> str:
+    return _FWHT128_INLINE.replace("V", vec_name).replace("LANE", lane_name)
+
+
+_QUANTIZE_K8V4_SRC = (
+    r"""
+    const int row = threadgroup_position_in_grid.y;
+    const int lane = thread_index_in_simdgroup;
+    const int64_t base128 = int64_t(row) * 128 + lane * 4;
+
+    float kv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) kv[i] = float(k_in[base128 + i]);
+"""
+    + _fwht("kv", "lane")
+    + r"""
+    float km = max(max(metal::abs(kv[0]), metal::abs(kv[1])),
+                   max(metal::abs(kv[2]), metal::abs(kv[3])));
+    km = simd_max(km);
+    float ks = max(km / 127.0f, 1e-8f);
+    float inv_ks = 1.0f / ks;
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = int(metal::rint(kv[i] * inv_ks));
+        k_q[base128 + i] = static_cast<int8_t>(clamp(q, -127, 127));
+    }
+    if (lane == 0) k_s[row] = static_cast<half>(ks);
+
+    float vv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) vv[i] = float(v_in[base128 + i]);
+"""
+    + _fwht("vv", "lane")
+    + r"""
+    float vm = max(max(metal::abs(vv[0]), metal::abs(vv[1])),
+                   max(metal::abs(vv[2]), metal::abs(vv[3])));
+    vm = simd_max(vm);
+    float vs = max(vm / 7.0f, 1e-8f);
+    float inv_vs = 1.0f / vs;
+    int qv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int q = int(metal::rint(vv[i] * inv_vs));
+        qv[i] = clamp(q, -7, 7) + 8;
+    }
+    const int64_t base64 = int64_t(row) * 64 + lane * 2;
+    v_q[base64 + 0] = static_cast<uint8_t>((qv[0] & 0xF) | ((qv[1] & 0xF) << 4));
+    v_q[base64 + 1] = static_cast<uint8_t>((qv[2] & 0xF) | ((qv[3] & 0xF) << 4));
+    if (lane == 0) v_s[row] = static_cast<half>(vs);
+"""
+)
+
+
+_DEQUANTIZE_K8V4_SRC = (
+    r"""
+    const int row = threadgroup_position_in_grid.y;
+    const int lane = thread_index_in_simdgroup;
+    const int64_t base128 = int64_t(row) * 128 + lane * 4;
+    const int64_t base64 = int64_t(row) * 64 + lane * 2;
+
+    float ks = float(k_s[row]);
+    float kv[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) kv[i] = float(k_q[base128 + i]) * ks;
+"""
+    + _fwht("kv", "lane")
+    + r"""
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) k_out[base128 + i] = static_cast<T>(kv[i]);
+
+    float vs = float(v_s[row]);
+    uint8_t b0 = v_q[base64 + 0];
+    uint8_t b1 = v_q[base64 + 1];
+    float vv[4];
+    vv[0] = float(int(b0 & 0xF) - 8) * vs;
+    vv[1] = float(int(b0 >> 4) - 8) * vs;
+    vv[2] = float(int(b1 & 0xF) - 8) * vs;
+    vv[3] = float(int(b1 >> 4) - 8) * vs;
+"""
+    + _fwht("vv", "lane")
+    + r"""
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) v_out[base128 + i] = static_cast<T>(vv[i]);
+"""
+)
+
+
+_FULL_K8V4_PASS1_SRC = (
+    r"""
+    const int N = meta[0], L = meta[2];
+    const uint3 tid = threadgroup_position_in_grid;
+    const uint3 tpg = threadgroups_per_grid;
+    const int simd_lid = thread_index_in_simdgroup;
+    const int g_tot = simdgroup_index_in_threadgroup;
+    const int c = g_tot % G, l = g_tot / G;
+    const int kv_head = tid.x, batch = tid.y, block = tid.z, blocks = tpg.z;
+    const int num_q = tpg.x * G;
+    const int base_head = batch * num_q + kv_head * G;
+    const int qpos = N - L + l;
+    const int chunk = (N + blocks - 1) / blocks;
+    const int kstart = block * chunk, kend = min(qpos + 1, min(N, kstart + chunk));
+    const int sub = (chunk + G - 1) / G;
+    const int s0 = kstart + c * sub, s1 = min(kend, s0 + sub);
+
+    const int64_t kq_s2 = k_q_strides[2];
+    const int64_t ks_s2 = k_s_strides[2];
+    const int64_t vq_s2 = v_q_strides[2];
+    const int64_t vs_s2 = v_s_strides[2];
+
+    const device int8_t* kqp = k_q + int64_t(batch) * k_q_strides[0] + kv_head * k_q_strides[1] + int64_t(s0) * kq_s2 + simd_lid * 4;
+    const device half* ksp = k_s + int64_t(batch) * k_s_strides[0] + kv_head * k_s_strides[1] + int64_t(s0) * ks_s2;
+    const device uint8_t* vqp = v_q + int64_t(batch) * v_q_strides[0] + kv_head * v_q_strides[1] + int64_t(s0) * vq_s2 + simd_lid * 2;
+    const device half* vsp = v_s + int64_t(batch) * v_s_strides[0] + kv_head * v_s_strides[1] + int64_t(s0) * vs_s2;
+
+    float q[G][4];
+    for (int j = 0; j < G; j++) {
+        float qv[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++)
+            qv[i] = SCALE * float(queries[((base_head + j) * L + l) * 128 + simd_lid * 4 + i]);
+"""
+    + _fwht("qv", "simd_lid")
+    + r"""
+        #pragma unroll
+        for (int i = 0; i < 4; i++) q[j][i] = qv[i];
+    }
+    float rq[G];
+    for (int j = 0; j < G; j++)
+        rq[j] = simd_lid < D_REL ? float(r[(int64_t(l) * num_q + base_head + j) * D_REL + simd_lid]) : 0.0f;
+
+    float mx_[G], se[G], o[G][4];
+    for (int j = 0; j < G; j++) {
+        mx_[j] = -INFINITY; se[j] = 0;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) o[j][i] = 0;
+    }
+
+    for (int t = s0; t < s1; t++) {
+        float ks = float(*ksp);
+        float vs = float(*vsp);
+        float kr[4], vr[4];
+        #pragma unroll
+        for (int i = 0; i < 4; i++) kr[i] = float(kqp[i]) * ks;
+        uint8_t b0 = vqp[0], b1 = vqp[1];
+        vr[0] = float(int(b0 & 0xF) - 8) * vs;
+        vr[1] = float(int(b0 >> 4) - 8) * vs;
+        vr[2] = float(int(b1 & 0xF) - 8) * vs;
+        vr[3] = float(int(b1 >> 4) - 8) * vs;
+        kqp += kq_s2; ksp += ks_s2;
+        vqp += vq_s2; vsp += vs_s2;
+
+        const int dist = qpos - t;
+        for (int j = 0; j < G; j++) {
+            float score = 0;
+            #pragma unroll
+            for (int i = 0; i < 4; i++) score += q[j][i] * kr[i];
+            score = simd_sum(score);
+            if (dist < REL) {
+                float b = simd_sum(simd_lid < D_REL ? rq[j] * float(rel_table[dist * D_REL + simd_lid]) : 0.0f);
+                score += float(static_cast<T>(b));
+            }
+            float new_max = max(mx_[j], score);
+            float factor = fast::exp(mx_[j] - new_max);
+            float e = fast::exp(score - new_max);
+            mx_[j] = new_max;
+            se[j] = se[j] * factor + e;
+            #pragma unroll
+            for (int i = 0; i < 4; i++) o[j][i] = o[j][i] * factor + e * vr[i];
+        }
+    }
+    const int parts = blocks * G, part = block * G + c;
+    for (int j = 0; j < G; j++) {
+        const int row = (base_head + j) * L + l;
+        device float* op = partials + (int64_t(row) * parts + part) * 128 + simd_lid * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) op[i] = o[j][i];
+        if (simd_lid == 0) { sums[row * parts + part] = se[j]; maxs[row * parts + part] = mx_[j]; }
+    }
+"""
+)
+
+
+_FULL_K8V4_PASS2_SRC = (
+    r"""
+    const int row = threadgroup_position_in_grid.y;
+    const int lane = thread_index_in_simdgroup;
+    const int parts = meta[1], L = meta[2];
+    const int l = row % L, h = (row / L) % NH, b = row / (L * NH);
+    const device T* yr = y + (int64_t(b) * L + l) * YW;
+    const device float* m = maxs + row * parts;
+    const device float* s = sums + row * parts;
+    float sink = (O_SINK >= 0) ? float(yr[O_SINK + h]) : sinks[row];
+    float M = sink;
+    for (int k = 0; k < parts; k++) M = max(M, m[k]);
+    float denom = fast::exp(sink - M);
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int k = 0; k < parts; k++) {
+        float w = (m[k] == -INFINITY) ? 0.0f : fast::exp(m[k] - M);
+        denom += w * s[k];
+        const device float* pp = partials + (int64_t(row) * parts + k) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; i++) acc[i] += w * pp[i];
+    }
+    float inv_denom = 1.0f / denom;
+    float a[4];
+    #pragma unroll
+    for (int i = 0; i < 4; i++) a[i] = acc[i] * inv_denom;
+"""
+    + _fwht("a", "lane")
+    + r"""
+    int64_t out_base = ((int64_t(b) * L + l) * NH + h) * 128 + lane * 4;
+    #pragma unroll
+    for (int i = 0; i < 4; i++) {
+        float av = float(static_cast<T>(a[i]));
+        float g = float(yr[O_GATE + h * 128 + lane * 4 + i]);
+        float sy = 1.0f / (1.0f + metal::exp(-metal::abs(g)));
+        float sg = g < 0 ? 1.0f - sy : sy;
+        out[out_base + i] = static_cast<T>(av * sg);
+    }
+"""
+)
+
+
+def _get_kernels():
+    if "quant" not in _KERNELS:
+        scale_str = f"{128 ** -0.5:.9e}f"
+        _KERNELS["quant"] = mx.fast.metal_kernel(
+            name="inkling_turbo_hadamard_k8v4_quant",
+            input_names=["k_in", "v_in"],
+            output_names=["k_q", "k_s", "v_q", "v_s"],
+            source=_QUANTIZE_K8V4_SRC,
+        )
+        _KERNELS["dequant"] = mx.fast.metal_kernel(
+            name="inkling_turbo_hadamard_k8v4_dequant",
+            input_names=["k_q", "k_s", "v_q", "v_s"],
+            output_names=["k_out", "v_out"],
+            source=_DEQUANTIZE_K8V4_SRC,
+        )
+        _KERNELS["full_p1"] = mx.fast.metal_kernel(
+            name="inkling_turbo_full_k8v4_p1",
+            input_names=["queries", "k_q", "k_s", "v_q", "v_s", "r", "rel_table", "meta"],
+            output_names=["partials", "sums", "maxs"],
+            source=_FULL_K8V4_PASS1_SRC.replace("SCALE", scale_str),
+            ensure_row_contiguous=False,
+        )
+        _KERNELS["full_p2"] = mx.fast.metal_kernel(
+            name="inkling_turbo_full_k8v4_p2",
+            input_names=["partials", "sums", "maxs", "sinks", "y", "meta"],
+            output_names=["out"],
+            source=_FULL_K8V4_PASS2_SRC,
+        )
+    return _KERNELS["quant"], _KERNELS["dequant"], _KERNELS["full_p1"], _KERNELS["full_p2"]
+
+
+def hadamard_k8v4_quantize(
+    k: mx.array, v: mx.array
+) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+    """Rotate (B, KV, L, 128) K and V with FWHT-128 and quantize to INT8 K + 4-bit packed V."""
+    b, kv, length, d = k.shape
+    if d != 128:
+        raise ValueError(f"hadamard_k8v4_quantize requires head_dim=128, got {d}")
+    quant_k, _, _, _ = _get_kernels()
+    rows = b * kv * length
+    k_q, k_s, v_q, v_s = quant_k(
+        inputs=[mx.contiguous(k), mx.contiguous(v)],
+        template=[("T", k.dtype)],
+        grid=(32, rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[
+            (b, kv, length, 128),
+            (b, kv, length, 1),
+            (b, kv, length, 64),
+            (b, kv, length, 1),
+        ],
+        output_dtypes=[mx.int8, mx.float16, mx.uint8, mx.float16],
+    )
+    return k_q, k_s, v_q, v_s
+
+
+def hadamard_k8v4_dequantize(
+    k_q: mx.array,
+    k_s: mx.array,
+    v_q: mx.array,
+    v_s: mx.array,
+    out_dtype: mx.Dtype,
+) -> tuple[mx.array, mx.array]:
+    """Dequantize and inverse-FWHT-128 (B, KV, N, *) k8v4 cache back to FP16/BF16."""
+    b, kv, n, _ = k_q.shape
+    _, dequant_k, _, _ = _get_kernels()
+    rows = b * kv * n
+    k_out, v_out = dequant_k(
+        inputs=[mx.contiguous(k_q), mx.contiguous(k_s), mx.contiguous(v_q), mx.contiguous(v_s)],
+        template=[("T", out_dtype)],
+        grid=(32, rows, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(b, kv, n, 128), (b, kv, n, 128)],
+        output_dtypes=[out_dtype, out_dtype],
+    )
+    return k_out, v_out
+
+
+def full_decode_attention_k8v4_gated(
+    q: mx.array,
+    k_q: mx.array,
+    k_s: mx.array,
+    v_q: mx.array,
+    v_s: mx.array,
+    n: int,
+    r: mx.array,
+    rel_table: mx.array,
+    sinks: Optional[mx.array],
+    y: mx.array,
+    o_gate: int,
+    o_sink: Optional[int] = None,
+    meta: Optional[mx.array] = None,
+) -> mx.array:
+    """Split-K flash decode (L <= 8) over FWHT-128 rotated k8v4 Global KV Cache."""
+    b, h, length, d = q.shape
+    kv = k_q.shape[1]
+    g = h // kv
+    _, _, full_p1, full_p2 = _get_kernels()
+    blocks = (
+        max(1, min(16, (n + 511) // 512))
+        if length > 1
+        else max(1, min(32, (n + 511) // 512))
+    )
+    parts = blocks * g
+    if meta is None:
+        meta = mx.array([n, parts, length], mx.int32)
+    partials, sums, maxs = full_p1(
+        inputs=[
+            mx.contiguous(q.reshape(b * h, length, d)),
+            k_q,
+            k_s,
+            v_q,
+            v_s,
+            r,
+            rel_table,
+            meta,
+        ],
+        template=[
+            ("T", q.dtype),
+            ("G", g),
+            ("REL", rel_table.shape[0]),
+            ("D_REL", rel_table.shape[1]),
+        ],
+        grid=(kv * 32, b * g * length, blocks),
+        threadgroup=(32, g * length, 1),
+        output_shapes=[
+            (b * h * length, parts, d),
+            (b * h * length, parts),
+            (b * h * length, parts),
+        ],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    o_sink_val = -1 if o_sink is None else int(o_sink)
+    sinks_in = (
+        _dummy_sink(q.dtype)
+        if o_sink_val >= 0 or sinks is None
+        else mx.contiguous(sinks.reshape(b * h * length).astype(mx.float32))
+    )
+    return full_p2(
+        inputs=[partials, sums, maxs, sinks_in, y, meta],
+        template=[
+            ("T", q.dtype),
+            ("NH", h),
+            ("YW", y.shape[-1]),
+            ("O_GATE", o_gate),
+            ("O_SINK", o_sink_val),
+        ],
+        grid=(32, b * h * length, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(b, length, h * d)],
+        output_dtypes=[q.dtype],
+    )[0]

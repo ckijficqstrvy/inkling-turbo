@@ -15,7 +15,14 @@ from mlx_lm.models.switch_layers import (
     _scatter_unsort,
 )
 
-from .cache import ConvStateCache, Inkling2Cache, SinkKVCache, SinkRingKVCache, VisitCache
+from .cache import (
+    ConvStateCache,
+    HadamardK8V4SinkKVCache,
+    Inkling2Cache,
+    SinkKVCache,
+    SinkRingKVCache,
+    VisitCache,
+)
 from .config import RuntimeConfig, TextConfig
 from .kernels import (
     gather_qmv,
@@ -40,6 +47,7 @@ from .kernels.attention import (
 )
 from .kernels.conv import dynamic_conv, short_conv
 from .kernels.depth import NormCache, attention_residual, depth_mix, message_gates
+from .kernels.kv_hadamard import full_decode_attention_k8v4_gated
 from .kernels.moe import (
     combine_routes,
     combine_routes_sconv_1tok,
@@ -785,6 +793,30 @@ class Attention(nn.Module):
                 prev_keys=old_k,
                 prev_values=old_v,
                 prev_start=old_start,
+            )
+            return self.o_proj(out)
+
+        if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length <= 8 and self.head_dim == 128:
+            k_q, k_s, v_q, v_s = kv.update_k8v4(k, v)
+            f2_meta = None
+            if step_metas is not None and length == 1 and "full2" in step_metas:
+                fo, fm = step_metas["full2"]
+                if fo == kv.offset:
+                    f2_meta = fm
+            out = full_decode_attention_k8v4_gated(
+                q,
+                k_q,
+                k_s,
+                v_q,
+                v_s,
+                kv.offset,
+                r,
+                self._rel_table(x.dtype),
+                None,
+                y,
+                o1,
+                o_sink=o3,
+                meta=f2_meta,
             )
             return self.o_proj(out)
 
@@ -1925,11 +1957,12 @@ class Inkling2LoopForCausalLM(nn.Module):
     def make_cache(self) -> Inkling2Cache:
         cfg = self.config
         visits: list[VisitCache] = []
+        use_k8v4 = self.runtime.global_kv_mode == "k8v4"
         for idx in cfg.layer_indices:
             kv = (
                 SinkRingKVCache(cfg.sliding_window_size)
                 if cfg.layer_is_sliding(idx)
-                else SinkKVCache()
+                else (HadamardK8V4SinkKVCache() if use_k8v4 else SinkKVCache())
             )
             visits.append(VisitCache(kv=kv, conv=ConvStateCache(4)))
         return Inkling2Cache(visits)

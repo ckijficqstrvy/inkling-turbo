@@ -1,0 +1,391 @@
+{
+  "scaling_fp16_vs_k8v4": {
+    "fp16": [
+      {
+        "label": "9.6K",
+        "mode": "fp16",
+        "prompt_tokens": 9588,
+        "completion_tokens": 48,
+        "prefill_tps": 847.07,
+        "decode_tps": 50.25,
+        "ttft_s": 11.32,
+        "peak_metal_gib": 13.61,
+        "active_metal_gib": 12.103,
+        "rss_gib": 6.024,
+        "global_kv_mib": 301.1,
+        "needle_hit": false,
+        "elapsed_s": 12.29,
+        "preview": "The user asks in Chinese: \"請仔細閱讀以下長篇文章，並在最後只回答文中提到的「唯一通行密鑰」字串：... 【系統核心驗證碼】"
+      },
+      {
+        "label": "32K",
+        "mode": "fp16",
+        "prompt_tokens": 31987,
+        "completion_tokens": 9,
+        "prefill_tps": 783.23,
+        "decode_tps": 34.37,
+        "ttft_s": 40.84,
+        "peak_metal_gib": 14.289,
+        "active_metal_gib": 12.806,
+        "rss_gib": 6.024,
+        "global_kv_mib": 999.9,
+        "needle_hit": true,
+        "elapsed_s": 41.12,
+        "preview": "INK-M5-32K-BETA"
+      },
+      {
+        "label": "64K",
+        "mode": "fp16",
+        "prompt_tokens": 63987,
+        "completion_tokens": 9,
+        "prefill_tps": 601.99,
+        "decode_tps": 5.31,
+        "ttft_s": 106.29,
+        "peak_metal_gib": 15.266,
+        "active_metal_gib": 13.783,
+        "rss_gib": 6.024,
+        "global_kv_mib": 1999.9,
+        "needle_hit": true,
+        "elapsed_s": 108.02,
+        "preview": "INK-M5-64K-GAMMA"
+      }
+    ],
+    "k8v4": [
+      {
+        "label": "9.6K",
+        "mode": "k8v4",
+        "prompt_tokens": 9588,
+        "completion_tokens": 10,
+        "prefill_tps": 955.21,
+        "decode_tps": 32.76,
+        "ttft_s": 10.04,
+        "peak_metal_gib": 13.422,
+        "active_metal_gib": 11.947,
+        "rss_gib": 6.024,
+        "global_kv_mib": 114.8,
+        "needle_hit": true,
+        "elapsed_s": 10.36,
+        "preview": "INK-M5-9K6-ALPHA"
+      },
+      {
+        "label": "32K",
+        "mode": "k8v4",
+        "prompt_tokens": 31987,
+        "completion_tokens": 9,
+        "prefill_tps": 830.03,
+        "decode_tps": 34.84,
+        "ttft_s": 38.54,
+        "peak_metal_gib": 13.682,
+        "active_metal_gib": 12.199,
+        "rss_gib": 6.024,
+        "global_kv_mib": 382.8,
+        "needle_hit": true,
+        "elapsed_s": 38.82,
+        "preview": "INK-M5-32K-BETA"
+      },
+      {
+        "label": "64K",
+        "mode": "k8v4",
+        "prompt_tokens": 63987,
+        "completion_tokens": 9,
+        "prefill_tps": 690.06,
+        "decode_tps": 8.09,
+        "ttft_s": 92.73,
+        "peak_metal_gib": 14.327,
+        "active_metal_gib": 12.572,
+        "rss_gib": 6.024,
+        "global_kv_mib": 765.6,
+        "needle_hit": true,
+        "elapsed_s": 93.92,
+        "preview": "INK-M5-64K-GAMMA"
+      }
+    ]
+  },
+  "accuracy_30item_k8v4": {
+    "passed": 26,
+    "total": 30,
+    "mean_decode_tps": 63.72,
+    "by_difficulty": {
+      "easy": {
+        "passed": 8,
+        "total": 9
+      },
+      "medium": {
+        "passed": 9,
+        "total": 11
+      },
+      "hard": {
+        "passed": 9,
+        "total": 10
+      }
+    },
+    "by_domain": {
+      "math": {
+        "passed": 6,
+        "total": 6
+      },
+      "coding": {
+        "passed": 5,
+        "total": 6
+      },
+      "logic": {
+        "passed": 5,
+        "total": 6
+      },
+      "json": {
+        "passed": 3,
+        "total": 4
+      },
+      "long_context": {
+        "passed": 4,
+        "total": 4
+      },
+      "zhtw_instruction": {
+        "passed": 3,
+        "total": 4
+      }
+    },
+    "items": [
+      {
+        "id": "M01_word_system",
+        "domain": "math",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 44.78,
+        "detail": "expect 雞 23, 兔 12"
+      },
+      {
+        "id": "M02_prob_no_replace",
+        "domain": "math",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 72.47,
+        "detail": "expect 5/14"
+      },
+      {
+        "id": "M03_crt_mod",
+        "domain": "math",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 64.74,
+        "detail": "expect x=23"
+      },
+      {
+        "id": "M04_comb_nonadj",
+        "domain": "math",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 65.28,
+        "detail": "expect 14400"
+      },
+      {
+        "id": "M05_expected_hh",
+        "domain": "math",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 43.56,
+        "detail": "expect E=6"
+      },
+      {
+        "id": "M06_calc_extrema",
+        "domain": "math",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 68.24,
+        "detail": "expect M=6, m=2, M+m=8"
+      },
+      {
+        "id": "C01_lru_cache",
+        "domain": "coding",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 87.55,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C02_merge_intervals",
+        "domain": "coding",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 104.3,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C03_search_rotated",
+        "domain": "coding",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 96.81,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C04_lis_length",
+        "domain": "coding",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 99.16,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "C05_topo_sort",
+        "domain": "coding",
+        "difficulty": "hard",
+        "passed": false,
+        "decode_tps": 93.12,
+        "detail": "rc=1 err=Traceback (most recent call last):\n  File \"<string>\", line 11, in <module>\n  File \"<string>\", line 6, in valid\nTypeError: object of type 'NoneType' has"
+      },
+      {
+        "id": "C06_edit_distance",
+        "domain": "coding",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 96.56,
+        "detail": "ALL_TESTS_PASSED"
+      },
+      {
+        "id": "L01_bat_ball",
+        "domain": "logic",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 44.69,
+        "detail": "expect 5元 (not 10元)"
+      },
+      {
+        "id": "L02_contrapositive",
+        "domain": "logic",
+        "difficulty": "easy",
+        "passed": false,
+        "decode_tps": 43.72,
+        "detail": "expect 可以 (contrapositive)"
+      },
+      {
+        "id": "L03_knights_knaves",
+        "domain": "logic",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 44.56,
+        "detail": "expect A=騎士, B=無賴"
+      },
+      {
+        "id": "L04_ranking_puzzle",
+        "domain": "logic",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 101.69,
+        "detail": "expect 乙 > 丙 > 丁 > 甲 > 戊"
+      },
+      {
+        "id": "L05_12coins_weighing",
+        "domain": "logic",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 43.7,
+        "detail": "expect 3 次 (3^3=27 >= 24)"
+      },
+      {
+        "id": "L06_bayes_medical",
+        "domain": "logic",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 43.97,
+        "detail": "expect ~16.7% (0.0099 / 0.0594)"
+      },
+      {
+        "id": "J01_simple_json",
+        "domain": "json",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 84.68,
+        "detail": "{'name': '林志明', 'city': '台北', 'qty': 8, 'unit_price': 68900}"
+      },
+      {
+        "id": "J02_calc_json",
+        "domain": "json",
+        "difficulty": "medium",
+        "passed": false,
+        "decode_tps": 79.67,
+        "detail": "{'subtotal': 0, 'after_discount': 0, 'total_with_tax': 0}"
+      },
+      {
+        "id": "J03_nested_log_json",
+        "domain": "json",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 93.2,
+        "detail": "{'incident_id': 'INC-2026-884', 'severity': 'P1', 'affected_services': ['auth-api', 'billing-worker'], 'resolved': True}"
+      },
+      {
+        "id": "J04_disambig_json",
+        "domain": "json",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 88.93,
+        "detail": "{'owner': '張雅婷', 'qty': 5, 'unit_price': 42000, 'total': 210000}"
+      },
+      {
+        "id": "R01_4k_single_needle",
+        "domain": "long_context",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 41.38,
+        "detail": "expect TPE-9042-INKLING"
+      },
+      {
+        "id": "R02_8k_dual_sum",
+        "domain": "long_context",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 42.61,
+        "detail": "expect 855 (340+515)"
+      },
+      {
+        "id": "R03_8k_override_needle",
+        "domain": "long_context",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 10.58,
+        "detail": "expect 2048 (overriding 1280)"
+      },
+      {
+        "id": "R04_9k6_multihop",
+        "domain": "long_context",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 33.01,
+        "detail": "expect 475ms via ALPHA-7"
+      },
+      {
+        "id": "Z01_3bullets_zhtw",
+        "domain": "zhtw_instruction",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 43.85,
+        "detail": "bullets=3 simp=[]"
+      },
+      {
+        "id": "Z02_markdown_table",
+        "domain": "zhtw_instruction",
+        "difficulty": "medium",
+        "passed": false,
+        "decode_tps": 43.64,
+        "detail": "table_rows=0 sep=False simp=[]"
+      },
+      {
+        "id": "Z03_no_english_2sent",
+        "domain": "zhtw_instruction",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 43.69,
+        "detail": "sents=2 ascii=False simp=[]"
+      },
+      {
+        "id": "Z04_roofline_diag_zhtw",
+        "domain": "zhtw_instruction",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 47.37,
+        "detail": "has_68=True reason=True simp=[]"
+      }
+    ]
+  }
+}

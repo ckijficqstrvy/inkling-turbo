@@ -184,6 +184,7 @@ class Settings:
     vision_max_side: int = 1280
     prefix_cache: bool = True
     prefix_cache_max_gib: float = 2.0
+    global_kv_mode: str = "fp16"
 
     @classmethod
     def load(cls, env_file: Optional[Path | str] = None) -> "Settings":
@@ -272,6 +273,7 @@ class Settings:
             vision_max_side=_get_int("INKLING_VISION_MAX_SIDE", 1280, dotenv),
             prefix_cache=_get_bool("INKLING_PREFIX_CACHE", True, dotenv),
             prefix_cache_max_gib=_get_float("INKLING_PREFIX_CACHE_MAX_GIB", 2.0, dotenv),
+            global_kv_mode=_get_str("INKLING_GLOBAL_KV_MODE", "fp16", dotenv),
         )
 
     def to_runtime_config(self) -> RuntimeConfig:
@@ -290,6 +292,7 @@ class Settings:
             varloop_cos_thresh=self.varloop_cos_thresh,
             varloop_pass3_k=self.varloop_pass3_k,
             varloop_max_passes=self.varloop_max_passes,
+            global_kv_mode=self.global_kv_mode,
         )
 
     def summary_dict(self) -> dict[str, Any]:

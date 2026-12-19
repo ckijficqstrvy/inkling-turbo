@@ -84,6 +84,104 @@ class SinkKVCache:
         return int(self.keys.nbytes + self.values.nbytes)
 
 
+class HadamardK8V4SinkKVCache(SinkKVCache):
+    """FWHT-128 rotated k8v4 Global KV cache (196 B/tok/head vs 512 B FP16, 2.61x compression)."""
+
+    step: int = 256
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.k_q: Optional[mx.array] = None
+        self.k_s: Optional[mx.array] = None
+        self.v_q: Optional[mx.array] = None
+        self.v_s: Optional[mx.array] = None
+
+    def update_k8v4(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
+        from .kernels.kv_hadamard import hadamard_k8v4_quantize
+
+        prev = self.offset
+        seq_len = keys.shape[2]
+        need = prev + seq_len
+        alloc_need = max(need, self._reserve_len)
+        kq_new, ks_new, vq_new, vs_new = hadamard_k8v4_quantize(keys, values)
+
+        if self.k_q is None or need > self.k_q.shape[2]:
+            b, h = keys.shape[0], keys.shape[1]
+            have = 0 if self.k_q is None else prev
+            n_steps = (alloc_need - have + self.step - 1) // self.step
+            cap_add = n_steps * self.step
+            new_kq = mx.zeros((b, h, cap_add, 128), mx.int8)
+            new_ks = mx.zeros((b, h, cap_add, 1), mx.float16)
+            new_vq = mx.zeros((b, h, cap_add, 64), mx.uint8)
+            new_vs = mx.zeros((b, h, cap_add, 1), mx.float16)
+            if self.k_q is None:
+                self.k_q, self.k_s, self.v_q, self.v_s = new_kq, new_ks, new_vq, new_vs
+            else:
+                self.k_q = mx.concatenate([self.k_q[..., :prev, :], new_kq], axis=2)
+                self.k_s = mx.concatenate([self.k_s[..., :prev, :], new_ks], axis=2)
+                self.v_q = mx.concatenate([self.v_q[..., :prev, :], new_vq], axis=2)
+                self.v_s = mx.concatenate([self.v_s[..., :prev, :], new_vs], axis=2)
+            self._reserve_len = 0
+
+        self.offset += seq_len
+        self.k_q[..., prev : self.offset, :] = kq_new
+        self.k_s[..., prev : self.offset, :] = ks_new
+        self.v_q[..., prev : self.offset, :] = vq_new
+        self.v_s[..., prev : self.offset, :] = vs_new
+        return self.k_q, self.k_s, self.v_q, self.v_s
+
+    def update_and_fetch_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array]:
+        from .kernels.kv_hadamard import hadamard_k8v4_dequantize
+
+        prev = self.offset
+        self.update_k8v4(keys, values)
+        b, h, _, d = keys.shape
+        zero_k = mx.zeros((b, h, 1, d), keys.dtype)
+        zero_v = mx.zeros((b, h, 1, values.shape[3]), values.dtype)
+        if prev == 0:
+            return mx.concatenate([keys, zero_k], axis=2), mx.concatenate(
+                [values, zero_v], axis=2
+            )
+        assert (
+            self.k_q is not None
+            and self.k_s is not None
+            and self.v_q is not None
+            and self.v_s is not None
+        )
+        pk, pv = hadamard_k8v4_dequantize(
+            self.k_q[..., :prev, :],
+            self.k_s[..., :prev, :],
+            self.v_q[..., :prev, :],
+            self.v_s[..., :prev, :],
+            out_dtype=keys.dtype,
+        )
+        return mx.concatenate([pk, keys, zero_k], axis=2), mx.concatenate(
+            [pv, values, zero_v], axis=2
+        )
+
+    def trim(self, n: int) -> int:
+        if n <= 0:
+            return 0
+        trimmed = min(self.offset, n)
+        self.offset -= trimmed
+        return trimmed
+
+    def restore(self, snap: dict[str, Any]) -> None:
+        self.offset = snap["offset"]
+
+    @property
+    def nbytes(self) -> int:
+        if self.k_q is None:
+            return 0
+        return int(
+            self.k_q.nbytes + self.k_s.nbytes + self.v_q.nbytes + self.v_s.nbytes
+        )
+
+
 class SinkRingKVCache:
     """Fixed-window (W=1024) rotating FP16/BF16 KV cache with permanent zero sink at slot W."""
 

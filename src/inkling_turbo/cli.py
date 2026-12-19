@@ -104,6 +104,12 @@ def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
         help="Confidence calibration exponent for adaptive_verify=roofline (env: INKLING_VERIFY_CONF_POWER)",
     )
     p.add_argument(
+        "--global-kv",
+        choices=("fp16", "k8v4"),
+        default=settings.global_kv_mode,
+        help="Global KV cache precision: fp16 or FWHT-128 rotated k8v4 (env: INKLING_GLOBAL_KV_MODE)",
+    )
+    p.add_argument(
         "--moe-top-k",
         type=int,
         default=settings.moe_top_k,
@@ -287,6 +293,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         use_fused_kernels=getattr(args, "fuse", settings.use_fused_kernels),
         dense_bits=getattr(args, "dense_bits", settings.dense_bits),
         head_bits=getattr(args, "head_bits", settings.head_bits),
+        global_kv_mode=getattr(args, "global_kv", settings.global_kv_mode),
         moe_top_k=getattr(args, "moe_top_k", settings.moe_top_k),
         moe_core_top_k=getattr(args, "moe_core_k", settings.moe_core_top_k),
         moe_pass3_top_k=getattr(args, "moe_pass3_k", settings.moe_pass3_top_k),

@@ -200,4 +200,5 @@ class RuntimeConfig:
     varloop_max_passes: int = 3
     enable_early_exit: bool = False
     capture_target_layers: tuple[int, ...] = ()
+    global_kv_mode: str = "fp16"
     profile: bool = False
