@@ -642,7 +642,7 @@ def full_decode_attention_k8v4_gated(
     kv = k_q.shape[1]
     g = h // kv
     _, _, full_p1, full_p1_shared, full_p2, _ = _get_kernels()
-    if length > 1:
+    if length > 1 and n >= 4096:
         # Batch-Shared KV Load: 1 KV read from DRAM shared across all L verify tokens via SRAM tile!
         blocks = max(1, min(128, (n + 511) // 512))
         parts = blocks
