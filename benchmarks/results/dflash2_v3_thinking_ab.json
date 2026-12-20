@@ -1,0 +1,280 @@
+{
+  "timestamp": "2026-12-20T09:18:48+0800",
+  "runtime": {
+    "dense_bits": 4,
+    "head_bits": 4,
+    "moe_top_k": 5,
+    "moe_core_top_k": 3,
+    "global_kv_mode": "k8v4",
+    "global_kv_sparse_budget": 4096,
+    "adaptive_draft": true,
+    "adaptive_verify": "roofline",
+    "block_size": 8,
+    "draft_bits": 4
+  },
+  "summary": {
+    "thinking": {
+      "v2": {
+        "avg_tok_s": 54.85,
+        "avg_tau": 2.843,
+        "total_fallback_1tok": 0,
+        "total_output_tokens": 1664
+      },
+      "v3": {
+        "avg_tok_s": 57.78,
+        "avg_tau": 3.082,
+        "total_fallback_1tok": 0,
+        "total_output_tokens": 1664
+      },
+      "delta_tok_s": 2.93,
+      "delta_tok_s_pct": 5.34,
+      "delta_tau": 0.239
+    },
+    "non_thinking": {
+      "v2": {
+        "avg_tok_s": 61.25,
+        "avg_tau": 3.734,
+        "total_fallback_1tok": 0,
+        "total_output_tokens": 747
+      },
+      "v3": {
+        "avg_tok_s": 62.42,
+        "avg_tau": 3.655,
+        "total_fallback_1tok": 0,
+        "total_output_tokens": 702
+      },
+      "delta_tok_s": 1.17,
+      "delta_tok_s_pct": 1.91,
+      "delta_tau": -0.079
+    },
+    "overall": {
+      "v2": {
+        "avg_tok_s": 58.05,
+        "avg_tau": 3.289,
+        "total_fallback_1tok": 0,
+        "total_output_tokens": 2411
+      },
+      "v3": {
+        "avg_tok_s": 60.1,
+        "avg_tau": 3.368,
+        "total_fallback_1tok": 0,
+        "total_output_tokens": 2366
+      },
+      "delta_tok_s": 2.05,
+      "delta_tok_s_pct": 3.53,
+      "delta_tau": 0.079
+    }
+  },
+  "v2_rows": [
+    {
+      "id": "think_low_zhtw_tech",
+      "group": "thinking",
+      "reasoning_effort": "low",
+      "temperature": 0.0,
+      "output_tokens": 384,
+      "decode_tok_s": 49.84,
+      "mean_accept_len": 2.424,
+      "draft_accept_rate": 0.491,
+      "fallback_1tok": 0,
+      "dflash_steps": 147,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "think_med_math_zhtw",
+      "group": "thinking",
+      "reasoning_effort": "medium",
+      "temperature": 0.0,
+      "output_tokens": 512,
+      "decode_tok_s": 68.99,
+      "mean_accept_len": 3.908,
+      "draft_accept_rate": 0.627,
+      "fallback_1tok": 0,
+      "dflash_steps": 106,
+      "peak_metal_gib": 12.35
+    },
+    {
+      "id": "think_low_code_py",
+      "group": "thinking",
+      "reasoning_effort": "low",
+      "temperature": 0.0,
+      "output_tokens": 384,
+      "decode_tok_s": 53.64,
+      "mean_accept_len": 2.909,
+      "draft_accept_rate": 0.472,
+      "fallback_1tok": 0,
+      "dflash_steps": 120,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "think_low_zhtw_samp",
+      "group": "thinking",
+      "reasoning_effort": "low",
+      "temperature": 0.7,
+      "output_tokens": 384,
+      "decode_tok_s": 46.94,
+      "mean_accept_len": 2.133,
+      "draft_accept_rate": 0.59,
+      "fallback_1tok": 0,
+      "dflash_steps": 180,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_zhtw_tech",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.0,
+      "output_tokens": 243,
+      "decode_tok_s": 40.2,
+      "mean_accept_len": 1.718,
+      "draft_accept_rate": 0.406,
+      "fallback_1tok": 0,
+      "dflash_steps": 138,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_zhtw_samp",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.7,
+      "output_tokens": 256,
+      "decode_tok_s": 37.94,
+      "mean_accept_len": 1.574,
+      "draft_accept_rate": 0.419,
+      "fallback_1tok": 0,
+      "dflash_steps": 162,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_code_py",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.0,
+      "output_tokens": 184,
+      "decode_tok_s": 97.31,
+      "mean_accept_len": 6.643,
+      "draft_accept_rate": 0.845,
+      "fallback_1tok": 0,
+      "dflash_steps": 23,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_json_zhtw",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.0,
+      "output_tokens": 64,
+      "decode_tok_s": 69.55,
+      "mean_accept_len": 5.0,
+      "draft_accept_rate": 0.605,
+      "fallback_1tok": 0,
+      "dflash_steps": 10,
+      "peak_metal_gib": 12.35
+    }
+  ],
+  "v3_rows": [
+    {
+      "id": "think_low_zhtw_tech",
+      "group": "thinking",
+      "reasoning_effort": "low",
+      "temperature": 0.0,
+      "output_tokens": 384,
+      "decode_tok_s": 49.9,
+      "mean_accept_len": 2.446,
+      "draft_accept_rate": 0.504,
+      "fallback_1tok": 0,
+      "dflash_steps": 147,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "think_med_math_zhtw",
+      "group": "thinking",
+      "reasoning_effort": "medium",
+      "temperature": 0.0,
+      "output_tokens": 512,
+      "decode_tok_s": 65.51,
+      "mean_accept_len": 3.631,
+      "draft_accept_rate": 0.591,
+      "fallback_1tok": 0,
+      "dflash_steps": 115,
+      "peak_metal_gib": 12.35
+    },
+    {
+      "id": "think_low_code_py",
+      "group": "thinking",
+      "reasoning_effort": "low",
+      "temperature": 0.0,
+      "output_tokens": 384,
+      "decode_tok_s": 70.01,
+      "mean_accept_len": 4.085,
+      "draft_accept_rate": 0.62,
+      "fallback_1tok": 0,
+      "dflash_steps": 88,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "think_low_zhtw_samp",
+      "group": "thinking",
+      "reasoning_effort": "low",
+      "temperature": 0.7,
+      "output_tokens": 384,
+      "decode_tok_s": 45.71,
+      "mean_accept_len": 2.164,
+      "draft_accept_rate": 0.552,
+      "fallback_1tok": 0,
+      "dflash_steps": 177,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_zhtw_tech",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.0,
+      "output_tokens": 198,
+      "decode_tok_s": 45.39,
+      "mean_accept_len": 1.961,
+      "draft_accept_rate": 0.478,
+      "fallback_1tok": 0,
+      "dflash_steps": 99,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_zhtw_samp",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.7,
+      "output_tokens": 256,
+      "decode_tok_s": 39.39,
+      "mean_accept_len": 1.723,
+      "draft_accept_rate": 0.473,
+      "fallback_1tok": 0,
+      "dflash_steps": 148,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_code_py",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.0,
+      "output_tokens": 184,
+      "decode_tok_s": 88.76,
+      "mean_accept_len": 5.935,
+      "draft_accept_rate": 0.732,
+      "fallback_1tok": 0,
+      "dflash_steps": 21,
+      "peak_metal_gib": 12.34
+    },
+    {
+      "id": "nothink_json_zhtw",
+      "group": "non_thinking",
+      "reasoning_effort": "none",
+      "temperature": 0.0,
+      "output_tokens": 64,
+      "decode_tok_s": 76.16,
+      "mean_accept_len": 5.0,
+      "draft_accept_rate": 0.571,
+      "fallback_1tok": 0,
+      "dflash_steps": 10,
+      "peak_metal_gib": 12.35
+    }
+  ]
+}

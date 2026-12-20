@@ -559,6 +559,8 @@ def stream_speculative_generate(
         ewma_tau = float(eff_block_size)
         ewma_step_ms = _M5_DRAFT_MS + _M5_VERIFY_MS[min(eff_block_size, len(_M5_VERIFY_MS)) - 1]
         dflash_emitted_total = 0
+        dflash_ms_total = 0.0
+        slow_streak = 0
         fallback_to_1tok = False
 
         use_plookup = enable_prompt_lookup and temperature <= 0.0
@@ -755,6 +757,7 @@ def stream_speculative_generate(
                     if eff_bs <= len(_M5_VERIFY_MS)
                     else _M5_VERIFY_MS[-1] + 4.7 * (eff_bs - len(_M5_VERIFY_MS))
                 )
+                dflash_ms_total += step_ms
                 ewma_tau = (
                     float(step_emitted)
                     if stats.dflash_steps == 1
@@ -765,6 +768,10 @@ def stream_speculative_generate(
                     if stats.dflash_steps == 1
                     else 0.70 * ewma_step_ms + 0.30 * step_ms
                 )
+                if (ewma_tau / max(ewma_step_ms, 1e-6)) < (1.0 / 29.0):
+                    slow_streak += 1
+                else:
+                    slow_streak = 0
 
             eos_idx = next(
                 (
@@ -802,12 +809,15 @@ def stream_speculative_generate(
             else:
                 hidden = kept_hidden
 
-            if adaptive_draft and not used_plookup and stats.dflash_steps >= 6:
+            if adaptive_draft and not used_plookup and stats.dflash_steps >= 8:
                 if adaptive_verify != "off":
-                    # Throughput-aware fallback: only fall back if effective Roofline
-                    # throughput genuinely trails 1-token decode (~34.5 tok/s = 1/29.0 tok/ms)
-                    # to avoid false one-way lockouts on opening sentences in Agent/k8v4 mode.
-                    if (ewma_tau / max(ewma_step_ms, 1e-6)) < (1.0 / 29.0):
+                    # Sustained throughput-aware fallback: require 4 consecutive slow steps
+                    # AND genuinely poor cumulative throughput so brief thought->answer
+                    # transitions never trigger a permanent one-way 1-tok lockout.
+                    if (
+                        slow_streak >= 4
+                        and (dflash_emitted_total / max(dflash_ms_total, 1e-6)) < (1.0 / 26.5)
+                    ):
                         fallback_to_1tok = True
                         break
                 elif (
