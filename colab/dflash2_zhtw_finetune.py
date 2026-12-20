@@ -48,7 +48,7 @@ from inkling2_teacher_pt import (  # noqa: E402
 
 MODEL_ROLE_PREFIX = "<|message_model|><|content_text|>"
 MODEL_ROLE_OPEN = "<|message_model|>"
-THOUGHT_TAG = "<|content_thought|>"
+THOUGHT_TAG = "<|content_thinking|>"
 _GEN_TAG_RE = __import__("re").compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 
 
