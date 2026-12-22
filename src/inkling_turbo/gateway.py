@@ -43,12 +43,7 @@ MAX_CONCURRENT_REQUESTS = 32
 AUTH_FAIL_WINDOW_S = 30.0
 AUTH_FAIL_MAX = 12
 MODEL_PRIMARY = "inkling-2-mini-turbo"
-MODEL_ALIASES = (
-    "inkling-2-mini",
-    "inkling-2-mini-turbo",
-    "inkling-2-mini:latest",
-    "inkling",
-)
+MODEL_ALIASES = (MODEL_PRIMARY,)
 
 
 def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]:
@@ -1203,9 +1198,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
     def _active_model_info(self, eng_st: Optional[dict[str, Any]] = None) -> dict[str, Any]:
         st = eng_st or self.mgr.engine.status()
         cfg = self.mgr.get_config()
-        model_id = str(cfg.get("model") or MODEL_PRIMARY)
-        short_name = Path(model_id).name.lower().replace("--", "-") if "/" in model_id else model_id
-        aliases = list(dict.fromkeys([*MODEL_ALIASES, short_name]))
+        aliases = [MODEL_PRIMARY]
         health = st.get("health") if isinstance(st, dict) else None
         if st.get("state") == "running" and isinstance(health, dict) and "vision_enabled" in health:
             vision = bool(health.get("vision_enabled"))
@@ -1220,13 +1213,17 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "default_effort": cfg["default_reasoning_effort"],
         }
 
-    def _resolve_effort(self, req: dict[str, Any]) -> str | float:
+    def _resolve_effort(self, req: dict[str, Any], *, has_tools: bool = False) -> str | float:
         cfg = self.mgr.get_config()
         if cfg.get("force_reasoning_effort"):
             return cfg["default_reasoning_effort"]
         hdr = self.headers.get("X-Thinking-Level")
         eff, _ = extract_request_thinking(req, header_effort=hdr)
-        return eff if eff is not None else cfg["default_reasoning_effort"]
+        resolved = eff if eff is not None else cfg["default_reasoning_effort"]
+        # Guard against Inkling-2-Mini effort=none + tools degeneration for external Agent clients
+        if has_tools and str(resolved).strip().lower() in ("none", "0", "0.0", "off"):
+            return "low"
+        return resolved
 
     def _open_sse(self) -> None:
         self.send_response(200)
@@ -1583,7 +1580,6 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         self._send_json({
             "models": [
                 self._ollama_entry("inkling-2-mini:latest", info),
-                self._ollama_entry(f"{info['key']}:latest", info),
             ]
         })
 
@@ -1616,15 +1612,16 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         model_name = str(req.get("model") or MODEL_PRIMARY)
         stream = bool(req.get("stream", False))
         include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
-        effort = self._resolve_effort(req)
-        max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 1024)
+        tools_req = req.get("tools")
+        effort = self._resolve_effort(req, has_tools=bool(tools_req))
+        max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 8192)
         payload = {
             "messages": req.get("messages") or [],
             "max_tokens": max_tokens,
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
             "reasoning_effort": effort,
-            "tools": req.get("tools"),
+            "tools": tools_req,
             "stop": req.get("stop"),
             "stream": stream,
         }
@@ -1730,7 +1727,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         stream = bool(req.get("stream", False))
         payload = {
             "messages": mapped["messages"],
-            "max_tokens": int(req.get("max_tokens") or 512),
+            "max_tokens": int(req.get("max_tokens") or 4096),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
             "reasoning_effort": self._resolve_effort(mapped),
@@ -1787,13 +1784,14 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
                     msgs.append({"role": item.get("role") or "user", "content": item.get("content") or ""})
         model_name = str(req.get("model") or MODEL_PRIMARY)
         stream = bool(req.get("stream", False))
+        tools_req = req.get("tools")
         payload = {
             "messages": msgs,
-            "max_tokens": int(req.get("max_output_tokens") or 1024),
+            "max_tokens": int(req.get("max_output_tokens") or 8192),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req),
-            "tools": req.get("tools"),
+            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools_req)),
+            "tools": tools_req,
             "stream": stream,
         }
         rid = f"resp_{uuid.uuid4().hex[:16]}"
@@ -1866,10 +1864,10 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         msgs, tools = _convert_anthropic_messages(req)
         payload = {
             "messages": msgs,
-            "max_tokens": int(req.get("max_tokens") or 1024),
+            "max_tokens": int(req.get("max_tokens") or 8192),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req),
+            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools)),
             "tools": tools,
             "stop": req.get("stop_sequences"),
             "stream": stream,
@@ -1970,13 +1968,14 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         model_name = str(req.get("model") or "inkling-2-mini:latest")
         stream = bool(req.get("stream", True))
         opts = req.get("options") if isinstance(req.get("options"), dict) else {}
+        tools_req = req.get("tools")
         payload = {
             "messages": req.get("messages") or [],
-            "max_tokens": int(opts.get("num_predict") or 1024),
+            "max_tokens": int(opts.get("num_predict") or 8192),
             "temperature": opts.get("temperature", 0.7),
             "top_p": opts.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req),
-            "tools": req.get("tools"),
+            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools_req)),
+            "tools": tools_req,
             "stop": opts.get("stop"),
             "stream": stream,
         }
@@ -2033,7 +2032,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         opts = req.get("options") if isinstance(req.get("options"), dict) else {}
         payload = {
             "messages": mapped["messages"],
-            "max_tokens": int(opts.get("num_predict") or 1024),
+            "max_tokens": int(opts.get("num_predict") or 8192),
             "temperature": opts.get("temperature", 0.7),
             "top_p": opts.get("top_p", 0.95),
             "reasoning_effort": self._resolve_effort(mapped),
@@ -2391,6 +2390,9 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
                 str(body.get("description") or ""),
                 str(body.get("body") or ""),
             )
+            return self._send_json({"ok": ok, "message": msg, "skills": self.ctrl.agent.skills.list_skills()})
+        if path == "/api/skills/import":
+            ok, msg = self.ctrl.agent.skills.import_skill(str(body.get("source_path") or ""))
             return self._send_json({"ok": ok, "message": msg, "skills": self.ctrl.agent.skills.list_skills()})
         if path == "/api/skills/delete":
             ok, msg = self.ctrl.agent.skills.delete_skill(str(body.get("name") or ""))

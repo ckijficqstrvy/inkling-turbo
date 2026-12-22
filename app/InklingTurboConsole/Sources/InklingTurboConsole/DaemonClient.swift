@@ -385,6 +385,29 @@ final class ConsoleStore: ObservableObject {
         Task { await refreshStatus() }
     }
 
+    func restartDaemon() {
+        guard !isBusyAction else { return }
+        isBusyAction = true
+        showToast("正在重啟背景服務…")
+        Task {
+            defer { self.isBusyAction = false }
+            _ = await postJSON(path: "/api/shutdown", body: ["stop_services": true])
+            self.daemonConnected = false
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            self.launchDetachedDaemon()
+            for _ in 0..<24 {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                if await self.pingDaemon() {
+                    self.daemonConnected = true
+                    await self.refreshStatus()
+                    self.showToast("背景服務已重啟完成")
+                    return
+                }
+            }
+            self.errorBanner = "重啟背景服務逾時，請檢查 daemon.log。"
+        }
+    }
+
     func shutdownConsole(stopServices: Bool) {
         if stopServices {
             Task {

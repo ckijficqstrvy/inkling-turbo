@@ -7,7 +7,13 @@ import UniformTypeIdentifiers
 final class AgentStore: ObservableObject {
     let controlPort: Int = 18088
 
-    @Published var sessionId: String = "default"
+    static func makeFreshSessionId() -> String {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "MMdd-HHmmss"
+        return "sess-\(formatter.string(from: Date()))"
+    }
+
+    @Published var sessionId: String = AgentStore.makeFreshSessionId()
     @Published var mode: String = "agent" // "agent" | "plain"
     @Published var reasoningEffort: String = "default"
     @Published var timeline: [AgentTimelineEntry] = []
@@ -127,9 +133,7 @@ final class AgentStore: ObservableObject {
         queuedPrompts = []
         pendingAttachments = []
 
-        let formatter = DateFormatter()
-        formatter.dateFormat = "MMdd-HHmmss"
-        sessionId = "sess-\(formatter.string(from: Date()))"
+        sessionId = AgentStore.makeFreshSessionId()
         timeline = []
         todos = []
         Task {
@@ -207,7 +211,7 @@ final class AgentStore: ObservableObject {
                     )
                 )
             } else {
-                let text = String(data: data.prefix(16_384), encoding: .utf8) ?? "[二進位檔案，請用工具檢視路徑：\(url.path)]"
+                let text = String(data: data.prefix(262_144), encoding: .utf8) ?? "[二進位檔案，請用工具檢視路徑：\(url.path)]"
                 pendingAttachments.append(
                     ChatAttachment(
                         kind: "file",
@@ -772,6 +776,25 @@ final class AgentStore: ObservableObject {
                let resp = try? JSONDecoder().decode(SkillsResponse.self, from: data) {
                 self.skills = resp.skills
                 flash(resp.message ?? "已建立 Skill")
+            }
+        }
+    }
+
+    func importSkillFromPanel() {
+        let panel = NSOpenPanel()
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = true
+        panel.prompt = "匯入 Skill"
+        panel.message = "請選擇包含 SKILL.md 的資料夾，或直接選擇 SKILL.md 檔案"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        Task {
+            if let data = await postDict(path: "/api/skills/import", body: ["source_path": url.path]),
+               let resp = try? JSONDecoder().decode(SkillsResponse.self, from: data) {
+                self.skills = resp.skills
+                flash(resp.message ?? "已匯入 Skill")
+            } else {
+                flash("匯入 Skill 失敗，請確認背景服務已連線")
             }
         }
     }

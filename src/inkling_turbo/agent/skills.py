@@ -3,20 +3,22 @@
 3-Tier Progressive Disclosure (keeps local M5 prompt tokens minimal):
 - Tier 1 (Startup Discovery): Inject ONLY `name` + `description` (~40-80 tokens/skill)
   for enabled skills into `<AVAILABLE_SKILLS>`. Disabled skills cost 0 tokens.
-- Tier 2 (On-Demand Activation): `load_skill(name)` loads the full `SKILL.md` body
-  (capped at 500 lines / 12,000 chars) + lists available `references/` & `scripts/`.
+- Tier 2 (On-Demand Activation): `load_skill(name)` loads the FULL `SKILL.md` body
+  + lists available `references/` & `scripts/` when the model actually needs the skill.
 - Tier 3 (Execution Resource): `read_skill_resource(name, rel_path)` loads bundled
   reference docs or templates strictly inside the skill's own directory.
 """
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 from pathlib import Path
 from typing import Any
 
 _SKILL_NAME_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$")
+_MAX_SKILL_READ_CHARS = 250_000
 
 SKILL_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -43,6 +45,23 @@ SKILL_TOOLS_SCHEMA: list[dict[str, Any]] = [
                     "rel_path": {"type": "string", "description": "Skill 目錄內的相對路徑"},
                 },
                 "required": ["name", "rel_path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "import_skill",
+            "description": "從本機目錄或 SKILL.md 檔案路徑安全匯入並安裝 Skill 至工作區的 skills/ 目錄。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "source_path": {
+                        "type": "string",
+                        "description": "來源 Skill 資料夾路徑（內含 SKILL.md）或 SKILL.md 檔案完整路徑",
+                    },
+                },
+                "required": ["source_path"],
             },
         },
     },
@@ -217,6 +236,74 @@ class SkillsManager:
         self.refresh()
         return True, f"已建立 Skill「{clean}」"
 
+    def import_skill(self, source_path: str) -> tuple[bool, str]:
+        """Safely import a local skill directory or SKILL.md file into `skills/`."""
+        raw_src = source_path.strip()
+        if not raw_src:
+            return False, "來源路徑不可為空"
+        src = Path(os.path.expanduser(raw_src)).resolve()
+        if not src.exists():
+            return False, f"找不到來源路徑：{src}"
+
+        if src.is_file():
+            if src.name != "SKILL.md":
+                return False, f"來源檔案必須為 SKILL.md（目前為 {src.name}）"
+            src_dir = src.parent
+            md_path = src
+        elif src.is_dir():
+            src_dir = src
+            md_path = src / "SKILL.md"
+            if not md_path.is_file():
+                return False, f"目錄內找不到 SKILL.md：{src}"
+        else:
+            return False, f"無效的來源路徑：{src}"
+
+        try:
+            raw_md = md_path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            return False, f"無法讀取 SKILL.md：{exc}"
+
+        fm, _ = _parse_yaml_frontmatter(raw_md)
+        raw_name = str(fm.get("name") or src_dir.name).strip().lower()
+        clean = re.sub(r"[^a-z0-9-]+", "-", raw_name).strip("-")
+        clean = re.sub(r"-{2,}", "-", clean)[:64]
+        if not clean or not _SKILL_NAME_RE.match(clean):
+            return False, f"Skill 名稱格式無效：{raw_name}"
+
+        self.skills_dir.mkdir(parents=True, exist_ok=True)
+        target_dir = (self.skills_dir / clean).resolve()
+        try:
+            target_dir.relative_to(self.skills_dir.resolve())
+        except ValueError:
+            return False, "拒絕寫入 skills 目錄外的路徑"
+
+        if src_dir.resolve() == target_dir:
+            self.refresh()
+            return True, f"Skill「{clean}」已存在於 skills 目錄並已重新載入"
+
+        try:
+            if target_dir.exists():
+                shutil.rmtree(target_dir)
+            if src.is_file():
+                # If user picked SKILL.md inside a dedicated skill folder, copy the whole folder;
+                # if it's sitting in a shared folder with unrelated files, copy only SKILL.md.
+                siblings = list(src_dir.iterdir())
+                if len(siblings) <= 20 and src_dir.name.lower() in (clean, raw_name):
+                    shutil.copytree(src_dir, target_dir)
+                else:
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(md_path, target_dir / "SKILL.md")
+            else:
+                shutil.copytree(src_dir, target_dir)
+        except Exception as exc:
+            return False, f"複製 Skill 失敗：{exc}"
+
+        self.refresh()
+        meta = self._skills.get(clean)
+        if meta and not meta.get("valid"):
+            return True, f"已匯入 Skill「{clean}」（有格式提醒：{'；'.join(meta.get('errors') or [])}）"
+        return True, f"已成功匯入並啟用 Skill「{clean}」"
+
     def delete_skill(self, name: str) -> tuple[bool, str]:
         self.refresh()
         meta = self._skills.get(name)
@@ -253,17 +340,14 @@ class SkillsManager:
         md_path = Path(meta["path"])
         raw = md_path.read_text(encoding="utf-8", errors="replace")
         _, body = _parse_yaml_frontmatter(raw)
-        lines = body.splitlines()
         truncated = False
-        if len(lines) > 500:
-            body = "\n".join(lines[:500])
-            truncated = True
-        if len(body) > 12000:
-            body = body[:12000]
+        if len(body) > _MAX_SKILL_READ_CHARS:
+            body = body[:_MAX_SKILL_READ_CHARS] + f"\n\n[已達安全上限 {_MAX_SKILL_READ_CHARS} 字元，原檔共 {len(body)} 字元]"
             truncated = True
         return {
             "ok": True,
             "name": name,
+            "path": str(md_path),
             "body": body,
             "truncated": truncated,
             "resources": meta.get("resources", []),
@@ -282,5 +366,7 @@ class SkillsManager:
             return {"ok": False, "error": "安全邊界：拒絕讀取 Skill 目錄外的檔案"}
         if not target.is_file():
             return {"ok": False, "error": f"找不到資源檔案：{rel_path}"}
-        content = target.read_text(encoding="utf-8", errors="replace")[:12000]
+        content = target.read_text(encoding="utf-8", errors="replace")
+        if len(content) > _MAX_SKILL_READ_CHARS:
+            content = content[:_MAX_SKILL_READ_CHARS] + f"\n\n[已達安全上限 {_MAX_SKILL_READ_CHARS} 字元]"
         return {"ok": True, "name": name, "rel_path": rel_path, "content": content}

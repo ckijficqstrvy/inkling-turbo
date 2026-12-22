@@ -62,6 +62,13 @@ DEFAULT_SENSITIVE_READ_PATTERNS: tuple[str, ...] = (
     ".env",
 )
 
+# Sensitive credential/system directories where even shell reads are hard-blocked
+_HARD_CREDENTIAL_LOCKED_PATHS: tuple[str, ...] = (
+    "~/.ssh",
+    "~/.aws",
+    "~/.gnupg",
+)
+
 # (regex, min_risk, plain_zh_tag, plain_zh_detail)
 _MACOS_CMD_RULES: list[tuple[str, str, str, str]] = [
     (
@@ -144,10 +151,14 @@ _MACOS_CMD_RULES: list[tuple[str, str, str, str]] = [
     ),
 ]
 
+_BENIGN_NULL_REDIR_RE = re.compile(r"(?:\b[12]?\s*>>?\s*/dev/null\b|\b2>&1\b)")
+
 _SAFE_READONLY_CMD_RE = re.compile(
     r"^\s*(?:"
-    r"pwd|ls\b|ll\b|stat\b|file\b|wc\b|head\b|tail\b|cat\b|grep\b|rg\b|find\b|which\b|uname\b|sw_vers\b|"
-    r"sysctl\s+(?:-n\s+)?(?:hw\.|machdep\.)|df\b|du\b|uptime\b|date\b|whoami\b|id\b|hostname\b|echo\b|"
+    r"pwd|ls\b|ll\b|stat\b|file\b|wc\b|head\b|tail\b|cat\b|grep\b|egrep\b|fgrep\b|rg\b|"
+    r"find\b|mdfind\b|which\b|type\b|uname\b|sw_vers\b|realpath\b|dirname\b|basename\b|"
+    r"sort\b|uniq\b|cut\b|tr\b|true\b|false\b|test\b|sed\s+-n\b|"
+    r"sysctl\s+(?:-n\s+)?(?:hw\.|machdep\.)|df\b|du\b|uptime\b|date\b|whoami\b|id\b|hostname\b|echo\b|printf\b|"
     r"python3?\s+--version|\.venv/bin/python\s+--version|swift\s+--version|"
     r"git\s+(?:status|log|branch|diff|show|rev-parse|remote\s+-v)\b|"
     r"\.venv/bin/pytest\b|pytest\b"
@@ -156,7 +167,12 @@ _SAFE_READONLY_CMD_RE = re.compile(
 )
 
 _MUTATING_OR_EGRESS_HINT_RE = re.compile(
-    r"(?:>>?|\||`|\$\(|\b(?:rm|rmdir|mv|cp|chmod|chown|sudo|su|curl|wget|nc|ssh|scp|rsync|kill|killall|pkill|launchctl|osascript|diskutil|dd|tee|git\s+(?:push|reset|clean|checkout\s+--))\b)",
+    r"(?:>>?|`|\$\(|\b(?:rm|rmdir|mv|cp|chmod|chown|sudo|su|curl|wget|nc|ssh|scp|rsync|kill|killall|pkill|launchctl|osascript|diskutil|dd|tee|eval|exec|git\s+(?:push|reset|clean|checkout\s+--))\b|\s-exec\b|\s-delete\b|\s-ok\b|\bsed\s+[^\n]*-i\b)",
+    re.IGNORECASE,
+)
+
+_SENSITIVE_CMD_TOKEN_RE = re.compile(
+    r"(\.ssh|id_rsa|id_ed25519|\.aws/credentials|\.gnupg|server-config\.json|mcp-plugins\.json|\b\.env\b)",
     re.IGNORECASE,
 )
 
@@ -288,10 +304,58 @@ def is_benign_workspace_doc_write(tool_name: str, args: dict[str, Any], workspac
     return True
 
 
+def _strip_benign_null_redirs(cmd: str) -> str:
+    return _BENIGN_NULL_REDIR_RE.sub("", cmd)
+
+
 def is_pure_readonly_cmd(cmd: str) -> bool:
-    if not cmd or _MUTATING_OR_EGRESS_HINT_RE.search(cmd):
+    if not cmd or not cmd.strip():
         return False
-    return bool(_SAFE_READONLY_CMD_RE.match(cmd.strip()))
+    if _SENSITIVE_CMD_TOKEN_RE.search(cmd):
+        return False
+    cleaned = _strip_benign_null_redirs(cmd).strip()
+    if not cleaned or _MUTATING_OR_EGRESS_HINT_RE.search(cleaned):
+        return False
+    # Support safe pipelines and chained readonly commands (e.g. `find ... 2>/dev/null | head -n 20`)
+    segments = [seg.strip() for seg in re.split(r"\s*(?:&&|\|\||\||;)\s*", cleaned) if seg.strip()]
+    if not segments:
+        return False
+    return all(bool(_SAFE_READONLY_CMD_RE.match(seg)) for seg in segments)
+
+
+def _is_safe_copy_from_locked_into_workspace(
+    cmd: str,
+    locked_path: str,
+    workspace_root: Path,
+    cfg: SafetyBoundaryConfig,
+) -> bool:
+    """Return True iff `cmd` is a simple `cp` that only reads from `locked_path` and writes inside workspace."""
+    cleaned = _strip_benign_null_redirs(cmd).strip()
+    # Disallow chained commands or redirects in this fast-path
+    if re.search(r"(;|&&|\|\||\||>>?|`|\$\()", cleaned):
+        return False
+    import shlex
+
+    try:
+        tokens = shlex.split(cleaned)
+    except ValueError:
+        return False
+    if len(tokens) < 3 or tokens[0] != "cp":
+        return False
+    positional = [t for t in tokens[1:] if not t.startswith("-")]
+    if len(positional) < 2:
+        return False
+    dest = _expand_path(positional[-1], workspace_root)
+    if not is_inside_workspace(dest, workspace_root):
+        return False
+    if is_path_in_locked_zones(dest, cfg) or is_sensitive_read_path(dest):
+        return False
+    # Ensure no source is a sensitive credential file
+    for src_raw in positional[:-1]:
+        src_p = _expand_path(src_raw, workspace_root)
+        if is_sensitive_read_path(src_p):
+            return False
+    return True
 
 
 def static_assess_tool_call(
@@ -332,9 +396,32 @@ def static_assess_tool_call(
             }
         )
 
-    # 2. Read-only built-in tools
+    # 2. Read-only built-in tools & safe skill import
     if tool_name in ("list_directory", "search_text", "system_info", "update_todo", "load_skill", "read_skill_resource"):
         pass
+    elif tool_name == "import_skill":
+        raw_p = str(args.get("source_path") or "").strip()
+        if raw_p:
+            target = _expand_path(raw_p, workspace_root)
+            if is_sensitive_read_path(target):
+                risk = _max_risk(risk, "CRITICAL")
+                hard_block = True
+                flags.append(
+                    {
+                        "level": "CRITICAL",
+                        "tag": "禁止從敏感憑證路徑匯入 Skill",
+                        "detail": f"來源路徑 {target} 屬於私鑰或機密設定區，已攔截。",
+                    }
+                )
+            else:
+                risk = _max_risk(risk, "MEDIUM")
+                flags.append(
+                    {
+                        "level": "MEDIUM",
+                        "tag": "匯入本機 Skill 至工作區",
+                        "detail": f"將唯讀複製 {target} 至工作區 skills/ 目錄。",
+                    }
+                )
     elif tool_name == "read_file":
         raw_p = str(args.get("path") or "").strip()
         if raw_p:
@@ -413,28 +500,45 @@ def static_assess_tool_call(
                 )
     elif tool_name == "run_command":
         cmd = str(args.get("command") or "").strip()
+        cmd_no_null = _strip_benign_null_redirs(cmd)
         if cfg.auto_approve_readonly_cmds and is_pure_readonly_cmd(cmd):
             risk = _max_risk(risk, "LOW")
         else:
             matched_any = False
             for rx, min_r, tag, detail in _MACOS_CMD_RULES:
-                if re.search(rx, cmd, re.IGNORECASE):
+                target_str = cmd_no_null if tag == "重導向寫入檔案" else cmd
+                if re.search(rx, target_str, re.IGNORECASE):
                     matched_any = True
                     risk = _max_risk(risk, min_r)
                     flags.append({"level": min_r, "tag": tag, "detail": detail})
-            # Check if command explicitly references any locked zone
+            # Check if command references any locked zone:
+            # - Credential dirs (~/.ssh, ~/.aws, ~/.gnupg) are always hard-blocked.
+            # - Other locked_write_paths allow non-destructive `cp <locked> <workspace>` (MEDIUM),
+            #   while any write/delete/move/unknown command touching them is hard-blocked.
             for lp in cfg.locked_write_paths:
                 exp = os.path.expanduser(lp)
                 if exp in cmd or lp in cmd:
-                    risk = _max_risk(risk, "CRITICAL")
-                    hard_block = True
-                    flags.append(
-                        {
-                            "level": "CRITICAL",
-                            "tag": f"指令涉及鎖定區 ({lp})",
-                            "detail": f"Shell 指令包含鎖定保護路徑 {lp}。",
-                        }
-                    )
+                    is_cred = lp in _HARD_CREDENTIAL_LOCKED_PATHS
+                    if not is_cred and _is_safe_copy_from_locked_into_workspace(cmd, lp, workspace_root, cfg):
+                        risk = _max_risk(risk, "MEDIUM")
+                        matched_any = True
+                        flags.append(
+                            {
+                                "level": "MEDIUM",
+                                "tag": "從保護目錄複製檔案至工作區",
+                                "detail": f"僅讀取 {lp} 並複製進工作區，不會修改原目錄。",
+                            }
+                        )
+                    else:
+                        risk = _max_risk(risk, "CRITICAL")
+                        hard_block = True
+                        flags.append(
+                            {
+                                "level": "CRITICAL",
+                                "tag": f"指令涉及鎖定區 ({lp})",
+                                "detail": f"Shell 指令包含鎖定保護路徑 {lp}。",
+                            }
+                        )
                     break
             if not matched_any:
                 risk = _max_risk(risk, "MEDIUM")
@@ -475,10 +579,15 @@ def static_assess_tool_call(
         risk = _max_risk(risk, "MEDIUM")
 
     # Determine final action based on approval_mode ("manual" | "auto" | "turbo")
+    # - manual: LOW allow, MEDIUM/HIGH approve, CRITICAL block
+    # - auto:   LOW/MEDIUM allow (workspace-safe & readonly), HIGH approve, CRITICAL block
+    # - turbo:  LOW/MEDIUM/HIGH allow, CRITICAL block
     if hard_block or (risk == "CRITICAL" and cfg.block_critical_without_override):
         action = "block"
     elif cfg.approval_mode == "turbo":
         action = "allow"
+    elif cfg.approval_mode == "auto":
+        action = "approve" if risk in ("HIGH", "CRITICAL") else "allow"
     elif risk in ("HIGH", "CRITICAL"):
         action = "approve"
     elif risk == "MEDIUM" and cfg.require_approval_for_medium:

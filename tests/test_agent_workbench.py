@@ -86,6 +86,62 @@ def test_safety_boundary_macos_rules_and_dlp(tmp_path: Path) -> None:
     assert r_out["action"] == "block" and r_out["risk"] == "CRITICAL"
 
 
+def test_safety_auto_mode_readonly_pipes_and_locked_read_vs_write(tmp_path: Path) -> None:
+    auto_cfg = SafetyBoundaryConfig(workspace_root=str(tmp_path), approval_mode="auto")
+
+    # Pure readonly commands with 2>/dev/null, pipes, and chained lookups -> LOW + allow
+    r_find = static_assess_tool_call(
+        "run_command",
+        {"command": "find ~/Documents/GenOffice -maxdepth 3 2>/dev/null | head -n 20"},
+        cfg=auto_cfg,
+    )
+    assert r_find["risk"] == "LOW" and r_find["action"] == "allow"
+
+    r_sed = static_assess_tool_call(
+        "run_command",
+        {"command": "sed -n '1,120p' README.md && ls -la skills"},
+        cfg=auto_cfg,
+    )
+    assert r_sed["risk"] == "LOW" and r_sed["action"] == "allow"
+
+    # Non-destructive copy FROM a non-credential locked dir INTO workspace -> MEDIUM -> auto-allowed
+    r_cp_in = static_assess_tool_call(
+        "run_command",
+        {"command": "cp ~/reflect-workspace/.reflect/skills/genoffice/SKILL.md skills/genoffice/SKILL.md"},
+        cfg=auto_cfg,
+    )
+    assert r_cp_in["risk"] == "MEDIUM" and r_cp_in["action"] == "allow"
+
+    # Writing/deleting inside locked dir -> CRITICAL + hard-block
+    r_cp_out = static_assess_tool_call(
+        "run_command",
+        {"command": "cp foo.txt ~/reflect-workspace/foo.txt"},
+        cfg=auto_cfg,
+    )
+    assert r_cp_out["risk"] == "CRITICAL" and r_cp_out["action"] == "block"
+
+    r_redir_locked = static_assess_tool_call(
+        "run_command",
+        {"command": "echo hi > ~/Documents/GenOffice/evil.txt"},
+        cfg=auto_cfg,
+    )
+    assert r_redir_locked["risk"] == "CRITICAL" and r_redir_locked["action"] == "block"
+
+    # Credential dirs (~/.ssh) remain hard-blocked even for readonly or cp commands
+    r_ssh_ls = static_assess_tool_call("run_command", {"command": "ls ~/.ssh"}, cfg=auto_cfg)
+    assert r_ssh_ls["risk"] == "CRITICAL" and r_ssh_ls["action"] == "block"
+    r_ssh_cp = static_assess_tool_call("run_command", {"command": "cp ~/.ssh/id_rsa ./stolen"}, cfg=auto_cfg)
+    assert r_ssh_cp["risk"] == "CRITICAL" and r_ssh_cp["action"] == "block"
+
+    # HIGH-risk actions still require human approval in auto mode
+    r_curl = static_assess_tool_call("run_command", {"command": "curl -s https://example.com"}, cfg=auto_cfg)
+    assert r_curl["risk"] == "HIGH" and r_curl["action"] == "approve"
+
+    # Workspace MEDIUM code write is auto-allowed in auto mode
+    r_ws_py = static_assess_tool_call("write_file", {"path": "app.py", "content": "print(1)"}, cfg=auto_cfg)
+    assert r_ws_py["risk"] == "MEDIUM" and r_ws_py["action"] == "allow"
+
+
 def test_ssrf_and_posix_acl_and_audit_log(tmp_path: Path) -> None:
     ok_lo, _ = is_public_http_url("http://127.0.0.1:8081/health")
     assert not ok_lo
@@ -145,6 +201,21 @@ def test_skills_manager_progressive_disclosure(tmp_path: Path) -> None:
     # Disable -> 0 tokens in Tier 1
     mgr.set_enabled("demo-audit", False)
     assert mgr.build_tier1_prompt_block() == ""
+
+    # Full-read large skill (>12,000 chars, >500 lines) without truncation + import_skill
+    ext_skill_dir = tmp_path / "external" / "big-skill"
+    ext_skill_dir.mkdir(parents=True, exist_ok=True)
+    big_body = "\n".join(f"Line {i}: " + ("x" * 60) for i in range(600))
+    (ext_skill_dir / "SKILL.md").write_text(
+        f"---\nname: big-skill\ndescription: Large skill manual\n---\n\n{big_body}\n",
+        encoding="utf-8",
+    )
+    ok_imp, _ = mgr.import_skill(str(ext_skill_dir))
+    assert ok_imp is True
+    loaded_big = mgr.load_skill("big-skill")
+    assert loaded_big["ok"] is True
+    assert loaded_big["truncated"] is False
+    assert "Line 599:" in loaded_big["body"] and len(loaded_big["body"]) > 35_000
 
 
 # ---------------------------------------------------------------------------
@@ -421,7 +492,7 @@ def test_daemon_agent_e2e_sse_and_approval_gate(tmp_path: Path) -> None:
         assert undo_res["ok"] is True
         assert not (tmp_path / "hello.py").exists()
 
-        # 6. Verify multimodal image + file attachment payload builder
+        # 6. Verify multimodal image + file attachment payload builder & session persistence
         built = ctrl.agent._build_user_content(
             "看這張圖",
             [
@@ -431,6 +502,8 @@ def test_daemon_agent_e2e_sse_and_approval_gate(tmp_path: Path) -> None:
         )
         assert isinstance(built, list) and built[0]["type"] == "text" and "[附件檔案: a.py" in built[0]["text"]
         assert built[1]["type"] == "image_url"
+        att_ctx = ctrl.agent._build_attachment_context_text([{"kind": "file", "name": "SKILL.md", "path": "/tmp/SKILL.md", "text": "# Demo Skill"}])
+        assert "[附件檔案: SKILL.md (/tmp/SKILL.md)]" in att_ctx and "# Demo Skill" in att_ctx
 
         # 7. Verify Plugins toggle, Red-Team 6-vector suite, Fork, and Context HUD APIs
         plist = get_api("/api/plugins")

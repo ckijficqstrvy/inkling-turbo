@@ -248,6 +248,8 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
         st, txt = _http_call(gw_port, "GET", "/v1/models", headers=auth_h)
         assert st == 200
         models = json.loads(txt)["data"]
+        assert len(models) == 1
+        assert models[0]["id"] == "inkling-2-mini-turbo"
         assert models[0]["context_length"] == 65536
         assert models[0]["capabilities"]["vision"] is False
         assert models[0]["architecture"]["input_modalities"] == ["text"]
@@ -280,6 +282,22 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
         j = json.loads(txt)
         assert j["choices"][0]["message"]["content"] == "繁中回覆 OK"
         assert j["choices"][0]["message"]["reasoning_content"] == "thought trace"
+
+        # Tool-calling request with effort=none auto-upgrades to low
+        st, txt = _http_call(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "inkling-2-mini-turbo",
+                "messages": [{"role": "user", "content": "check"}],
+                "reasoning_effort": "none",
+                "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            },
+            headers=auth_h,
+        )
+        assert st == 200
+        assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "low"
 
         st, txt = _http_call(
             gw_port,
@@ -338,7 +356,8 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
 
         # 5. Ollama /api/tags, /api/chat
         st, txt = _http_call(gw_port, "GET", "/api/tags", headers=auth_h)
-        assert st == 200 and len(json.loads(txt)["models"]) >= 2
+        tags_models = json.loads(txt)["models"]
+        assert st == 200 and len(tags_models) == 1 and tags_models[0]["name"] == "inkling-2-mini:latest"
         st, txt = _http_call(gw_port, "POST", "/api/chat", {"model": "inkling-2-mini:latest", "messages": [{"role": "user", "content": "hi"}], "stream": False}, headers=auth_h)
         assert st == 200 and json.loads(txt)["done"] is True
 

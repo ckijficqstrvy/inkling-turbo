@@ -54,6 +54,13 @@ struct McpSkillsView: View {
                     .buttonStyle(.borderedProminent)
                 } else if section == 1 {
                     Button {
+                        agent.importSkillFromPanel()
+                    } label: {
+                        Label("匯入本機 Skill", systemImage: "square.and.arrow.down")
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button {
                         showAddSkill = true
                     } label: {
                         Label("新增 Skill", systemImage: "plus")

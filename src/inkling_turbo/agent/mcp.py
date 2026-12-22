@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -24,9 +25,49 @@ from typing import Any
 
 from .security import harden_secret_file_posix, redact_secrets
 
-MCP_SPEC_LATEST = "2026-07-28"
-MCP_SPEC_LEGACY = "2025-11-25"
+MCP_SPEC_LATEST = "2025-11-25"
+MCP_SPEC_LEGACY = "2025-03-26"
 CLIENT_INFO = {"name": "Inkling-Turbo-Agent", "version": "2.0.0"}
+
+
+def _build_augmented_env(extra_env: dict[str, Any] | None = None) -> dict[str, str]:
+    """Ensure macOS GUI-launched daemon can find Homebrew/Node/local CLI binaries (npx, uvx, node, etc.)."""
+    env = dict(os.environ)
+    existing = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    home = Path.home()
+    candidates = [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        str(home / ".local" / "bin"),
+        str(home / ".volta" / "bin"),
+        str(home / ".bun" / "bin"),
+        str(home / ".cargo" / "bin"),
+    ]
+    nvm_dir = home / ".nvm" / "versions" / "node"
+    try:
+        if nvm_dir.is_dir():
+            for vdir in sorted(nvm_dir.iterdir(), reverse=True):
+                bdir = vdir / "bin"
+                if bdir.is_dir():
+                    candidates.append(str(bdir))
+                    break
+    except OSError:
+        pass
+    merged: list[str] = []
+    for p in existing + candidates:
+        if not p or p in merged:
+            continue
+        try:
+            if Path(p).is_dir():
+                merged.append(p)
+        except OSError:
+            continue
+    env["PATH"] = os.pathsep.join(merged) if merged else env.get("PATH", "/usr/bin:/bin")
+    if isinstance(extra_env, dict):
+        for k, v in extra_env.items():
+            env[str(k)] = str(v)
+    return env
 
 MCP_TEMPLATES: dict[str, dict[str, Any]] = {
     "inkling_builtin": {
@@ -178,17 +219,17 @@ class MCPServerClient:
         body_obj: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if not is_notification:
             body_obj["id"] = str(uuid.uuid4())
-        p = dict(params or {})
-        p["_meta"] = make_mcp_meta(self.protocol_version)
-        body_obj["params"] = p
+        if params is not None:
+            body_obj["params"] = dict(params)
 
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": self.protocol_version,
+            "User-Agent": "InklingTurboAgent/2.0 (MCP Client; macOS)",
         }
         if self.session_id:
             headers["Mcp-Session-Id"] = self.session_id
+            headers["MCP-Protocol-Version"] = self.protocol_version
         hdr_name = str(self.cfg.get("api_key_header") or "").strip()
         if api_key and hdr_name:
             prefix = str(self.cfg.get("api_key_prefix") or "")
@@ -200,17 +241,30 @@ class MCPServerClient:
             headers=headers,
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
-            sid = resp.headers.get("Mcp-Session-Id")
-            if sid:
-                self.session_id = sid
-            raw = resp.read().decode("utf-8", errors="replace")
-            ctype = str(resp.headers.get("Content-Type") or "").lower()
-            if is_notification or not raw.strip():
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+                sid = resp.headers.get("Mcp-Session-Id")
+                if sid:
+                    self.session_id = sid
+                raw = resp.read().decode("utf-8", errors="replace")
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                if is_notification or not raw.strip():
+                    return {}
+                if "text/event-stream" in ctype or raw.lstrip().startswith("event:") or raw.lstrip().startswith("data:"):
+                    return _parse_sse_jsonrpc(raw)
+                return json.loads(raw)
+        except urllib.error.HTTPError as exc:
+            err_detail = ""
+            try:
+                err_detail = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except Exception:
+                pass
+            if is_notification and exc.code in (202, 204, 405):
                 return {}
-            if "text/event-stream" in ctype or raw.lstrip().startswith("event:") or raw.lstrip().startswith("data:"):
-                return _parse_sse_jsonrpc(raw)
-            return json.loads(raw)
+            msg = f"HTTP {exc.code} {exc.reason}"
+            if err_detail:
+                msg = f"{msg} — {err_detail}"
+            raise RuntimeError(msg) from exc
 
     def _ensure_stdio_proc(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -218,17 +272,14 @@ class MCPServerClient:
         cmd = str(self.cfg.get("command") or "").strip()
         if not cmd:
             raise RuntimeError("MCP Stdio 缺少 command")
-        args = self.cfg.get("args")
-        argv = [cmd] + ([str(a) for a in args] if isinstance(args, list) else [])
-        env = dict(os.environ)
-        extra_env = self.cfg.get("env")
-        if isinstance(extra_env, dict):
-            for k, v in extra_env.items():
-                env[str(k)] = str(v)
+        env = _build_augmented_env(self.cfg.get("env") if isinstance(self.cfg.get("env"), dict) else None)
         api_key = str(self.cfg.get("api_key") or "").strip()
         api_key_env = str(self.cfg.get("api_key_env") or "").strip()
         if api_key and api_key_env:
             env[api_key_env] = api_key
+        resolved_cmd = shutil.which(cmd, path=env.get("PATH")) or cmd
+        args = self.cfg.get("args")
+        argv = [resolved_cmd] + ([str(a) for a in args] if isinstance(args, list) else [])
         self._proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
@@ -281,27 +332,24 @@ class MCPServerClient:
         return self._rpc_http(method, params, is_notification=is_notification)
 
     def connect_and_discover(self) -> tuple[bool, str]:
-        """Discover server capabilities (MCP 2026-07-28 -> Legacy 2025-11-25 fallback) and fetch tool list."""
+        """Standard MCP handshake (initialize -> notifications/initialized -> tools/list)."""
         try:
-            # Try legacy initialize first for stdio (most local MCP servers expect initialize),
-            # and stateless server/discover -> fallback initialize for streamable_http.
-            if self.transport == "streamable_http":
-                disc = self._rpc("server/discover", {})
-                err = disc.get("error") if isinstance(disc, dict) else None
-                if isinstance(err, dict) and err.get("code") == -32601:
-                    self.protocol_version = MCP_SPEC_LEGACY
-                    self._rpc(
-                        "initialize",
-                        {"protocolVersion": MCP_SPEC_LEGACY, "capabilities": {}, "clientInfo": dict(CLIENT_INFO)},
-                    )
-                    self._rpc("notifications/initialized", {}, is_notification=True)
-            else:
-                self.protocol_version = MCP_SPEC_LEGACY
-                self._rpc(
-                    "initialize",
-                    {"protocolVersion": MCP_SPEC_LEGACY, "capabilities": {}, "clientInfo": dict(CLIENT_INFO)},
-                )
+            self.session_id = None
+            self.protocol_version = MCP_SPEC_LEGACY
+            init_res = self._rpc(
+                "initialize",
+                {"protocolVersion": MCP_SPEC_LEGACY, "capabilities": {}, "clientInfo": dict(CLIENT_INFO)},
+            )
+            if isinstance(init_res, dict) and "error" in init_res:
+                raise RuntimeError(str(init_res["error"]))
+            srv_ver = (init_res.get("result") or {}).get("protocolVersion") if isinstance(init_res, dict) else None
+            if isinstance(srv_ver, str) and srv_ver.strip():
+                self.protocol_version = srv_ver.strip()
+            try:
                 self._rpc("notifications/initialized", {}, is_notification=True)
+            except Exception:
+                # Some stateless Streamable HTTP endpoints omit notifications/initialized
+                pass
 
             res = self._rpc("tools/list", {})
             if isinstance(res, dict) and "error" in res:

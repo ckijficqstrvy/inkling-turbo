@@ -204,7 +204,7 @@ struct SidebarView: View {
                 }
                 .pickerStyle(.segmented)
 
-                HStack(spacing: 8) {
+                HStack(spacing: 6) {
                     Button {
                         store.openFolder("")
                     } label: {
@@ -212,15 +212,28 @@ struct SidebarView: View {
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        store.restartDaemon()
+                    } label: {
+                        Label("重啟服務", systemImage: "arrow.triangle.2.circlepath")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(store.isBusyAction)
+                    .help("重新啟動背景 Daemon（套用最新程式與規則）")
 
                     Button {
                         store.showCloseDialog = true
                     } label: {
-                        Label("關閉", systemImage: "power")
-                            .frame(maxWidth: .infinity)
+                        Image(systemName: "power")
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                     .tint(.red)
+                    .help("關閉控制台")
                 }
             }
         }
