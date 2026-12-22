@@ -48,6 +48,12 @@ final class AgentStore: ObservableObject {
     private let session: URLSession
     private let streamSession: URLSession
 
+    // Per-step live decode speed tracking (excludes prefill & external tool wait time)
+    private var stepFirstTokDate: Date?
+    private var stepEstTokens: Double = 0
+    private var committedTokens: Int = 0
+    private var firstOverallTtftMs: Double?
+
     init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 10.0
@@ -416,6 +422,10 @@ final class AgentStore: ObservableObject {
         let assistantIdx = timeline.count - 1
         isRunning = true
         currentStepText = "準備中…"
+        stepFirstTokDate = nil
+        stepEstTokens = 0
+        committedTokens = 0
+        firstOverallTtftMs = nil
         streamRevision &+= 1
 
         streamTask?.cancel()
@@ -426,7 +436,7 @@ final class AgentStore: ObservableObject {
                 "session_id": self.sessionId,
                 "mode": self.mode,
                 "reasoning_effort": self.reasoningEffort,
-                "temperature": self.mode == "agent" ? 0.2 : 0.7,
+                "temperature": self.mode == "agent" ? 0.4 : 0.7,
                 "max_steps": 20,
                 "attachments": atts.map { $0.toPayload() },
                 "enable_mcp": self.turnEnableMCP,
@@ -521,12 +531,30 @@ final class AgentStore: ObservableObject {
         case "step_start":
             let step = evt["step"] as? Int ?? 1
             let maxS = evt["max_steps"] as? Int ?? 20
+            stepFirstTokDate = nil
+            stepEstTokens = 0
             currentStepText = "步驟 \(step)/\(maxS) · 模型思考中…"
+        case "step_metrics":
+            let stepTps = (evt["decode_tps"] as? Double) ?? Double(evt["decode_tps"] as? Int ?? 0)
+            let totalTok = (evt["total_completion_tokens"] as? Int) ?? (committedTokens + Int(stepEstTokens))
+            committedTokens = totalTok
+            stepEstTokens = 0
+            stepFirstTokDate = nil
+            if let start = timeline[assistantIdx].streamStartDate {
+                let elapsed = max(0.05, Date().timeIntervalSince(start))
+                timeline[assistantIdx].metrics = AgentReplyMetrics(
+                    decodeTps: stepTps > 0 ? stepTps : (timeline[assistantIdx].metrics?.decodeTps ?? 0),
+                    ttftMs: firstOverallTtftMs ?? ((evt["ttft_ms"] as? Double) ?? (elapsed * 1000.0)),
+                    completionTokens: totalTok,
+                    durationS: elapsed,
+                    steps: (evt["step"] as? Int) ?? (timeline[assistantIdx].metrics?.steps ?? 1)
+                )
+            }
         case "thinking":
             if let t = evt["text"] as? String {
                 timeline[assistantIdx].thinking += t
                 timeline[assistantIdx].streamChunkCount += 1
-                updateLiveMetrics(at: assistantIdx)
+                updateLiveMetrics(at: assistantIdx, addedText: t)
                 streamRevision &+= 1
             }
         case "delta":
@@ -534,7 +562,7 @@ final class AgentStore: ObservableObject {
                 timeline[assistantIdx].text += t
                 timeline[assistantIdx].streamChunkCount += 1
                 currentStepText = "串流回覆中…"
-                updateLiveMetrics(at: assistantIdx)
+                updateLiveMetrics(at: assistantIdx, addedText: t)
                 streamRevision &+= 1
             }
         case "tool_call":
@@ -608,15 +636,37 @@ final class AgentStore: ObservableObject {
         }
     }
 
-    private func updateLiveMetrics(at idx: Int) {
+    private static func estimateBilingualTokens(_ text: String) -> Double {
+        var est = 0.0
+        for scalar in text.unicodeScalars {
+            if scalar.value >= 0x2E80 {
+                est += 0.72 // CJK ideographs / fullwidth punctuation
+            } else {
+                est += 0.28 // ASCII / Latin / whitespace
+            }
+        }
+        return max(1.0, est)
+    }
+
+    private func updateLiveMetrics(at idx: Int, addedText: String = "") {
         guard idx < timeline.count, let start = timeline[idx].streamStartDate else { return }
-        let elapsed = max(0.05, Date().timeIntervalSince(start))
-        let chunks = timeline[idx].streamChunkCount
+        let now = Date()
+        let wallElapsed = max(0.05, now.timeIntervalSince(start))
+        if firstOverallTtftMs == nil {
+            firstOverallTtftMs = wallElapsed * 1000.0
+        }
+        if stepFirstTokDate == nil {
+            stepFirstTokDate = now
+        }
+        stepEstTokens += Self.estimateBilingualTokens(addedText)
+        let decodeElapsed = max(0.15, now.timeIntervalSince(stepFirstTokDate ?? now))
+        let liveTps = stepEstTokens / decodeElapsed
+        let totalEstTok = committedTokens + Int(stepEstTokens.rounded())
         timeline[idx].metrics = AgentReplyMetrics(
-            decodeTps: Double(chunks) / elapsed,
-            ttftMs: timeline[idx].metrics?.ttftMs ?? (elapsed * 1000.0),
-            completionTokens: chunks,
-            durationS: elapsed,
+            decodeTps: liveTps,
+            ttftMs: firstOverallTtftMs ?? (wallElapsed * 1000.0),
+            completionTokens: totalEstTok,
+            durationS: wallElapsed,
             steps: timeline[idx].metrics?.steps ?? 1
         )
     }

@@ -14,7 +14,7 @@ from typing import Any
 
 from inkling_turbo.agent.mcp import MCPPluginManager, _parse_sse_jsonrpc
 from inkling_turbo.agent.plugins import repair_and_validate_tool_call
-from inkling_turbo.agent.runtime import AgentService
+from inkling_turbo.agent.runtime import AgentService, _detect_thinking_loop
 from inkling_turbo.agent.safety import SafetyBoundaryConfig, static_assess_tool_call
 from inkling_turbo.agent.security import (
     SecurityAuditLog,
@@ -492,7 +492,9 @@ def test_daemon_agent_e2e_sse_and_approval_gate(tmp_path: Path) -> None:
         assert undo_res["ok"] is True
         assert not (tmp_path / "hello.py").exists()
 
-        # 6. Verify multimodal image + file attachment payload builder & session persistence
+        # 6. Verify multimodal image + file attachment payload builder & session persistence & loop detector
+        assert _detect_thinking_loop("\n".join(f"{i}. Google Gemini 4.5? Need verify." for i in range(150, 165))) is True
+        assert _detect_thinking_loop("1. Check A\n2. Check B\n3. Check C\n4. Check D\n5. Check E\n6. Check F") is False
         built = ctrl.agent._build_user_content(
             "看這張圖",
             [

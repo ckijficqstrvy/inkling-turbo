@@ -212,6 +212,29 @@ def _local_spatiotemporal_context() -> str:
     return f"[本機時空上下文: {now.strftime('%Y-%m-%d')} ({weekday}) {now.strftime('%H:%M:%S %z')} · {loc}]"
 
 
+def _detect_thinking_loop(text: str) -> bool:
+    """Detect both exact-text and incrementing-numbered-line repetition loops inside <think>."""
+    if len(text) < 400:
+        return False
+    # 1. Exact tail repetition
+    if len(text) >= 600:
+        tail = text[-120:]
+        if text.count(tail) >= 3:
+            return True
+    # 2. Normalized line repetition (catches `157. X`, `158. X`, `159. X`, ...)
+    lines = [ln.strip() for ln in text.splitlines() if len(ln.strip()) >= 8]
+    if len(lines) >= 6:
+        recent = lines[-14:]
+        norm_counts: dict[str, int] = {}
+        for ln in recent:
+            norm = re.sub(r"\d+", "#", ln).strip()
+            if len(norm) >= 8:
+                norm_counts[norm] = norm_counts.get(norm, 0) + 1
+                if norm_counts[norm] >= 5:
+                    return True
+    return False
+
+
 class _StallWatchdog:
     """Detects identical repeated tool calls to stop local LLM loops."""
 
@@ -565,6 +588,7 @@ class AgentService:
             "model": str(cfg.get("model") or "inkling-2-mini"),
             "messages": messages,
             "stream": True,
+            "stream_options": {"include_usage": True},
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
@@ -633,14 +657,12 @@ class AgentService:
                     thinking_parts.append(str(rc))
                     on_thinking(str(rc))
                     # Detect degenerate infinite repetition loop inside <think>
-                    if chunk_count % 40 == 0:
+                    if chunk_count % 15 == 0:
                         joined_th = "".join(thinking_parts)
-                        if len(joined_th) >= 600:
-                            tail = joined_th[-120:]
-                            if joined_th.count(tail) >= 3:
-                                repetition_detected = True
-                                finish_reason = "repetition_loop"
-                                break
+                        if _detect_thinking_loop(joined_th):
+                            repetition_detected = True
+                            finish_reason = "repetition_loop"
+                            break
                 txt = delta.get("content")
                 if txt:
                     if t_first_tok is None:
@@ -1272,6 +1294,16 @@ class AgentService:
                     last_ttft_ms = float(m["ttft_ms"])
                 if m.get("decode_tps"):
                     last_decode_tps = float(m["decode_tps"])
+                emit(
+                    {
+                        "type": "step_metrics",
+                        "step": step,
+                        "decode_tps": float(m.get("decode_tps") or 0.0),
+                        "ttft_ms": float(m.get("ttft_ms") or 0.0),
+                        "completion_tokens": int(m.get("completion_tokens") or 0),
+                        "total_completion_tokens": total_comp_tokens,
+                    }
+                )
                 tcs = res.get("tool_calls") or []
                 text = res.get("content") or ""
                 if text:
@@ -1285,9 +1317,29 @@ class AgentService:
                     continue
 
                 if res.get("finish_reason") == "repetition_loop":
-                    loop_msg = "⚠️ 偵測到模型思考進入無限重複迴圈，已自動熔斷中斷（建議切換思考等級或換個問法重試）。"
-                    emit({"type": "delta", "text": loop_msg})
-                    final_text = loop_msg
+                    emit({"type": "status", "message": "偵測到思考進入重複迴圈，自動切為直接彙整輸出…"})
+                    recovery_msgs = list(messages) + [
+                        {
+                            "role": "user",
+                            "content": "[系統提示：剛才的內部思考進入重複列舉迴圈，已強制中斷思考。請立即根據前面已取得的工具與搜尋結果，直接輸出完整、清晰的最終繁體中文回答，勿再反覆驗證。]",
+                        }
+                    ]
+                    rec = self._stream_completion(
+                        messages=recovery_msgs,
+                        tools=None,
+                        reasoning_effort="none",
+                        temperature=max(0.4, temperature),
+                        max_tokens=4096,
+                        on_delta=lambda s: emit({"type": "delta", "text": s}),
+                        on_thinking=lambda _s: None,
+                    )
+                    rec_text = (rec.get("content") or "").strip()
+                    if rec_text:
+                        final_text = rec_text
+                    else:
+                        loop_msg = "⚠️ 偵測到模型思考進入無限重複迴圈，已自動熔斷中斷（建議切換思考等級或換個問法重試）。"
+                        emit({"type": "delta", "text": loop_msg})
+                        final_text = loop_msg
                     break
 
                 if not tcs or mode != "agent" or self._stop_flag.is_set():
