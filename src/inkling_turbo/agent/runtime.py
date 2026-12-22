@@ -44,13 +44,16 @@ DEFAULT_MAX_AGENT_STEPS = 20
 
 AGENT_SYSTEM_PROMPT = """你是 Inkling Turbo 內建本機 Agent（運行於 macOS Apple Silicon）。
 規則：
-1. 回覆使用清晰簡潔的繁體中文，不編造未查證的檔案內容或指令輸出。
+1. 無論使用者以何種語言輸入（包含英文、簡體中文、日文等），除非使用者明確指定其他語言，否則一律使用清晰簡潔的台灣繁體中文（台灣慣用語）回覆，且不編造未查證的檔案內容或指令輸出。
 2. 複雜任務請先呼叫 `update_todo` 列出步驟並隨進度更新。
 3. 修改檔案或執行變更型指令前先確認路徑與影響範圍，嚴格遵守安全邊界，不存取鎖定目錄與機密金鑰。
 4. 遇到符合 `<AVAILABLE_SKILLS>` 的任務時，先呼叫 `load_skill` 讀取完整規範再動手。
 5. 需要多個獨立子任務時可呼叫 `delegate_subagent`。"""
 
-PLAIN_SYSTEM_PROMPT = "你是 Inkling Turbo 本機助理（運行於 macOS Apple Silicon）。請使用清晰簡潔的繁體中文直接回答。"
+PLAIN_SYSTEM_PROMPT = (
+    "你是 Inkling Turbo 本機助理（運行於 macOS Apple Silicon）。"
+    "無論使用者以何種語言輸入（包含英文、簡體中文、日文等），除非使用者明確指定其他語言，否則一律使用清晰簡潔的台灣繁體中文（台灣慣用語）直接回答。"
+)
 
 
 def _builtin_tools_schema() -> list[dict[str, Any]]:
@@ -883,7 +886,7 @@ class AgentService:
                 return {"ok": False, "error": "缺少 task 說明"}
             sub_res = self._stream_completion(
                 messages=[
-                    {"role": "system", "content": "你是隔離上下文的子 Agent，請用繁體中文精簡回答指定子任務。"},
+                    {"role": "system", "content": "你是隔離上下文的子 Agent。無論輸入為何種語言，除非明確指定其他語言，否則一律以台灣繁體中文（台灣慣用語）精簡回答指定子任務。"},
                     {"role": "user", "content": task},
                 ],
                 tools=None,

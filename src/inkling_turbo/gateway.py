@@ -2436,6 +2436,8 @@ def run_daemon(
             ctrl.daemon_log.write_text(f"[daemon] gateway start failed: {res.get('error')}\n", encoding="utf-8")
     if auto_start_engine:
         ctrl.engine.start()
+    # Auto-connect enabled MCP servers in background on daemon startup (non-blocking)
+    threading.Thread(target=ctrl.agent.mcp.sync_enabled, name="mcp-auto-connect", daemon=True).start()
 
     class CtrlHandler(_ControlHTTPHandler):
         pass

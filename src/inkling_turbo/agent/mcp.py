@@ -537,13 +537,24 @@ class MCPPluginManager:
         return ok, msg
 
     def sync_enabled(self) -> None:
-        """Connect all enabled servers that are not yet connected."""
+        """Connect all enabled servers (that have required credentials) not yet connected."""
         with self._lock:
-            to_probe = [
-                str(s.get("id") or "")
-                for s in self._cfg.get("servers", [])
-                if s.get("enabled") and (str(s.get("id") or "") not in self._clients or not self._clients[str(s.get("id") or "")].connected)
-            ]
+            to_probe: list[str] = []
+            for s in self._cfg.get("servers", []):
+                if not s.get("enabled"):
+                    continue
+                sid = str(s.get("id") or "")
+                if not sid:
+                    continue
+                if sid in self._clients and self._clients[sid].connected:
+                    continue
+                if (
+                    s.get("transport") == "streamable_http"
+                    and (s.get("api_key_header") or s.get("api_key_query_param"))
+                    and not str(s.get("api_key") or "").strip()
+                ):
+                    continue
+                to_probe.append(sid)
         for sid in to_probe:
             self.probe_server(sid)
 
