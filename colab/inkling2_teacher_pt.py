@@ -27,6 +27,29 @@ _NVFP4_LUT = torch.tensor(
     [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
     dtype=torch.float32,
 )
+_NVFP4_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_nvfp4_lut(device: torch.device) -> torch.Tensor:
+    lut = _NVFP4_LUT_CACHE.get(device)
+    if lut is None:
+        lut = _NVFP4_LUT.to(device)
+        _NVFP4_LUT_CACHE[device] = lut
+    return lut
+
+
+def _sim_affine_quant(w: torch.Tensor, bits: int = 3, group_size: int = 64) -> torch.Tensor:
+    """Simulate MLX affine group quantization (`bits=3` MoE or `bits=4` dense) on BF16 weights."""
+    out_f, in_f = w.shape
+    if in_f % group_size != 0:
+        return w
+    qmax = float((1 << bits) - 1)
+    wf = w.float().reshape(out_f, in_f // group_size, group_size)
+    wmin = wf.amin(dim=-1, keepdim=True)
+    wmax = wf.amax(dim=-1, keepdim=True)
+    scale = ((wmax - wmin) / qmax).clamp(min=1e-7)
+    q = torch.round((wf - wmin) / scale).clamp(0.0, qmax)
+    return (q * scale + wmin).reshape(out_f, in_f).to(w.dtype)
 
 
 @dataclass
@@ -182,7 +205,7 @@ def dequant_nvfp4(
     out_dtype: torch.dtype = torch.bfloat16,
 ) -> torch.Tensor:
     """Dequantize packed NVFP4 ``[..., N, K//2]`` -> ``[..., N, K]``."""
-    lut = _NVFP4_LUT.to(weight_u8.device)
+    lut = _get_nvfp4_lut(weight_u8.device)
     lo = lut[(weight_u8 & 0x0F).long()]
     hi = lut[((weight_u8 >> 4) & 0x0F).long()]
     unpacked = torch.stack([lo, hi], dim=-1).reshape(*weight_u8.shape[:-1], weight_u8.shape[-1] * 2)
@@ -251,20 +274,27 @@ class _TeacherExperts(nn.Module):
         offload_experts: bool,
         device: torch.device,
         dtype: torch.dtype,
+        *,
+        cpu_offload: bool = False,
+        sim_moe_bits: int = 0,
     ) -> None:
         super().__init__()
         self.cfg = cfg
-        self.offload = offload_experts
+        self.offload = offload_experts or cpu_offload
+        self.cpu_offload = cpu_offload
+        self.exec_device = device
+        self.sim_moe_bits = int(sim_moe_bits)
         self.is_nvfp4 = "mlp.experts.w13_weight_amax" in d
-        if offload_experts:
+        store_dev = torch.device("cpu") if cpu_offload else device
+        if self.offload:
             for tag in ("w13", "w2"):
-                self.register_buffer(f"{tag}_w", d.pop(f"mlp.experts.{tag}_weight").to(device))
-                self.register_buffer(f"{tag}_s", d.pop(f"mlp.experts.{tag}_weight_scale").to(device))
+                self.register_buffer(f"{tag}_w", d.pop(f"mlp.experts.{tag}_weight").to(store_dev))
+                self.register_buffer(f"{tag}_s", d.pop(f"mlp.experts.{tag}_weight_scale").to(store_dev))
                 if self.is_nvfp4:
-                    self.register_buffer(f"{tag}_amax", d.pop(f"mlp.experts.{tag}_weight_amax").to(device))
+                    self.register_buffer(f"{tag}_amax", d.pop(f"mlp.experts.{tag}_weight_amax").to(store_dev))
                     self.register_buffer(
                         f"{tag}_den",
-                        d.pop(f"mlp.experts.{tag}_weight_outer_scale_denominator").to(device),
+                        d.pop(f"mlp.experts.{tag}_weight_outer_scale_denominator").to(store_dev),
                     )
         else:
             for tag in ("w13", "w2"):
@@ -276,18 +306,25 @@ class _TeacherExperts(nn.Module):
                     dq = dequant_nvfp4(w, s, amax, den, out_dtype=dtype)
                 else:
                     dq = dequant_mxfp8(w, s, out_dtype=dtype)
+                if self.sim_moe_bits > 0:
+                    for ei in range(dq.shape[0]):
+                        dq[ei] = _sim_affine_quant(dq[ei], bits=self.sim_moe_bits, group_size=64)
                 self.register_buffer(f"{tag}_bf16", dq)
 
     def _expert_mat(self, tag: str, e_id: int) -> torch.Tensor:
         if not self.offload:
             return getattr(self, f"{tag}_bf16")[e_id]
-        w = getattr(self, f"{tag}_w")[e_id]
-        s = getattr(self, f"{tag}_s")[e_id]
+        w = getattr(self, f"{tag}_w")[e_id].to(self.exec_device, non_blocking=True)
+        s = getattr(self, f"{tag}_s")[e_id].to(self.exec_device, non_blocking=True)
         if self.is_nvfp4:
-            return dequant_nvfp4(
-                w, s, getattr(self, f"{tag}_amax")[e_id : e_id + 1], getattr(self, f"{tag}_den")
-            )
-        return dequant_mxfp8(w, s)
+            amax = getattr(self, f"{tag}_amax")[e_id : e_id + 1].to(self.exec_device, non_blocking=True)
+            den = getattr(self, f"{tag}_den").to(self.exec_device, non_blocking=True)
+            mat = dequant_nvfp4(w, s, amax, den)
+        else:
+            mat = dequant_mxfp8(w, s)
+        if self.sim_moe_bits > 0:
+            mat = _sim_affine_quant(mat, bits=self.sim_moe_bits, group_size=64)
+        return mat
 
     def forward(self, x: torch.Tensor, topk_idx: torch.Tensor, topk_w: torch.Tensor) -> torch.Tensor:
         # x: [N, H] (bf16), topk_idx: [N, K], topk_w: [N, K] fp32
@@ -334,6 +371,10 @@ class _TeacherLayer(nn.Module):
         offload_experts: bool,
         device: torch.device,
         dtype: torch.dtype,
+        *,
+        cpu_offload_experts: bool = False,
+        sim_moe_bits: int = 0,
+        sim_dense_bits: int = 0,
     ) -> None:
         super().__init__()
         self.cfg = cfg
@@ -365,13 +406,19 @@ class _TeacherLayer(nn.Module):
             self.register_buffer("k_wproj", d.pop("attn.k_sconv.weight_proj").to(device=device, dtype=dtype))
             self.register_buffer("v_wproj", d.pop("attn.v_sconv.weight_proj").to(device=device, dtype=dtype))
 
-        self.register_buffer("wq", d.pop("attn.wq_du.weight").to(device=device, dtype=dtype))
-        self.register_buffer("wk", d.pop("attn.wk_dv.weight").to(device=device, dtype=dtype))
-        self.register_buffer("wv", d.pop("attn.wv_dv.weight").to(device=device, dtype=dtype))
-        self.register_buffer("wr", d.pop("attn.wr_du.weight").to(device=device, dtype=dtype))
-        self.register_buffer("wgate", d.pop("attn.gate_attn.weight").to(device=device, dtype=dtype))
-        self.register_buffer("wsink", d.pop("attn.attn_sink_proj.weight").to(device=device, dtype=dtype))
-        self.register_buffer("wo", d.pop("attn.wo_ud.weight").to(device=device, dtype=dtype))
+        def _dq_dense(t: torch.Tensor) -> torch.Tensor:
+            t_gpu = t.to(device=device, dtype=dtype)
+            if sim_dense_bits > 0 and t_gpu.ndim == 2:
+                return _sim_affine_quant(t_gpu, bits=sim_dense_bits, group_size=64)
+            return t_gpu
+
+        self.register_buffer("wq", _dq_dense(d.pop("attn.wq_du.weight")))
+        self.register_buffer("wk", _dq_dense(d.pop("attn.wk_dv.weight")))
+        self.register_buffer("wv", _dq_dense(d.pop("attn.wv_dv.weight")))
+        self.register_buffer("wr", _dq_dense(d.pop("attn.wr_du.weight")))
+        self.register_buffer("wgate", _dq_dense(d.pop("attn.gate_attn.weight")))
+        self.register_buffer("wsink", _dq_dense(d.pop("attn.attn_sink_proj.weight")))
+        self.register_buffer("wo", _dq_dense(d.pop("attn.wo_ud.weight")))
         self.register_buffer("q_scale", d.pop("attn.q_l2_clip.scale").to(device=device))
         self.register_buffer("r_scale", d.pop("attn.rel_l2_clip.scale").to(device=device))
         self.register_buffer("rel_proj", d.pop("attn.rel_logits_proj.proj").to(device=device, dtype=dtype))
@@ -381,7 +428,15 @@ class _TeacherLayer(nn.Module):
         self.register_buffer("mlp_norm_w", d.pop("mlp_norm.weight").to(device=device, dtype=dtype))
         self.register_buffer("router_w", d.pop("mlp.gate.weight").float().to(device))
         self.register_buffer("router_bias", d.pop("mlp.gate.bias").float().to(device))
-        self.experts = _TeacherExperts(cfg, d, offload_experts, device, dtype)
+        self.experts = _TeacherExperts(
+            cfg,
+            d,
+            offload_experts,
+            device,
+            dtype,
+            cpu_offload=cpu_offload_experts,
+            sim_moe_bits=sim_moe_bits,
+        )
 
         if "controllers.attn.down_weight" in d:
             downs, forgets, gains = [], [], []
@@ -563,7 +618,18 @@ class _TeacherLayer(nn.Module):
 class Inkling2TeacherPT(nn.Module):
     """Exact 48-visit pure-PyTorch ``thinkingmachines/Inkling-2-Mini`` text Teacher."""
 
-    def __init__(self, cfg: Inkling2TeacherConfig, tensors: dict[str, torch.Tensor], *, device: torch.device, dtype: torch.dtype, offload_experts: bool) -> None:
+    def __init__(
+        self,
+        cfg: Inkling2TeacherConfig,
+        tensors: dict[str, torch.Tensor],
+        *,
+        device: torch.device,
+        dtype: torch.dtype,
+        offload_experts: bool,
+        cpu_offload_experts: bool = False,
+        sim_moe_bits: int = 0,
+        sim_dense_bits: int = 0,
+    ) -> None:
         super().__init__()
         self.cfg = cfg
         self.dtype = dtype
@@ -574,7 +640,10 @@ class Inkling2TeacherPT(nn.Module):
         self.register_buffer("embed_w", d.pop("embed.weight").to(device=device, dtype=dtype))
         self.register_buffer("embed_norm_w", d.pop("embed_norm.weight").to(device=device, dtype=dtype))
         self.register_buffer("norm_w", d.pop("norm.weight").to(device=device, dtype=dtype))
-        self.register_buffer("unembed_w", d.pop("unembed.weight").to(device=device, dtype=dtype))
+        unemb = d.pop("unembed.weight").to(device=device, dtype=dtype)
+        if sim_dense_bits > 0:
+            unemb = _sim_affine_quant(unemb, bits=sim_dense_bits, group_size=64)
+        self.register_buffer("unembed_w", unemb)
         self.register_buffer("final_query", d.pop("attn_res.output_query").reshape(1, cfg.hidden_size).float().to(device))
 
         q_main = d.pop("middle_cycle_cross_pass_queries")
@@ -604,6 +673,9 @@ class Inkling2TeacherPT(nn.Module):
                     offload_experts=offload_experts,
                     device=device,
                     dtype=dtype,
+                    cpu_offload_experts=cpu_offload_experts,
+                    sim_moe_bits=sim_moe_bits,
+                    sim_dense_bits=sim_dense_bits,
                 )
                 for i in range(cfg.num_hidden_layers)
             ]
@@ -618,12 +690,24 @@ class Inkling2TeacherPT(nn.Module):
         device: str | torch.device = "cuda",
         dtype: torch.dtype = torch.bfloat16,
         offload_experts: bool = False,
+        cpu_offload_experts: bool = False,
+        sim_moe_bits: int = 0,
+        sim_dense_bits: int = 0,
     ) -> "Inkling2TeacherPT":
         model_dir = resolve_teacher_dir(repo_or_dir)
         raw_cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
         cfg = Inkling2TeacherConfig.from_dict(raw_cfg)
         tensors = _open_teacher_tensors(model_dir)
-        return cls(cfg, tensors, device=torch.device(device), dtype=dtype, offload_experts=offload_experts)
+        return cls(
+            cfg,
+            tensors,
+            device=torch.device(device),
+            dtype=dtype,
+            offload_experts=offload_experts,
+            cpu_offload_experts=cpu_offload_experts,
+            sim_moe_bits=sim_moe_bits,
+            sim_dense_bits=sim_dense_bits,
+        )
 
     @torch.no_grad()
     def extract_features(

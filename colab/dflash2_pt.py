@@ -373,7 +373,8 @@ class CandidateSelectorPT(nn.Module):
         if softcap_mode == "before_correction" and post_softcap:
             unary_logits = torch.tanh(unary_logits / post_softcap) * post_softcap
 
-        unary, candidates = torch.topk(unary_logits, self.top_k, dim=-1)
+        eff_top_k = max(self.top_k, 32) if temperature > 0.0 else self.top_k
+        unary, candidates = torch.topk(unary_logits, min(eff_top_k, vocab_lim), dim=-1)
         h_proj = self.hidden_projection(hidden).float()
 
         predecessor = anchor_ids.long()
@@ -400,6 +401,42 @@ class CandidateSelectorPT(nn.Module):
             candidates,
             torch.stack(q_rows, dim=1) if q_rows else None,
         )
+
+
+class QATLinearPT(nn.Module):
+    """4-bit affine group-64 STE fake-quantized Linear matching MLX `nn.quantize(bits=4, gs=64)`."""
+
+    def __init__(self, base: nn.Linear, bits: int = 4, group_size: int = 64) -> None:
+        super().__init__()
+        self.base = base
+        self.bits = int(bits)
+        self.group_size = int(group_size)
+        self.qmax = float((1 << self.bits) - 1)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        return self.base.weight
+
+    def _fake_quant_weight(self, w: torch.Tensor) -> torch.Tensor:
+        out_f, in_f = w.shape
+        gs = self.group_size
+        if in_f % gs != 0:
+            return w
+        wf = w.float().reshape(out_f, in_f // gs, gs)
+        wmin = wf.amin(dim=-1, keepdim=True)
+        wmax = wf.amax(dim=-1, keepdim=True)
+        scale = ((wmax - wmin) / self.qmax).clamp(min=1e-7)
+        q = torch.round((wf - wmin) / scale).clamp(0.0, self.qmax)
+        deq = (q * scale + wmin).reshape(out_f, in_f).to(w.dtype)
+        # Straight-Through Estimator: forward uses exact 4-bit quantized weight, backward passes grad cleanly
+        return w + (deq - w).detach()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        wq = self._fake_quant_weight(self.base.weight) if self.training else self._fake_quant_weight(self.base.weight)
+        return F.linear(x, wq, self.base.bias)
+
+    def unwrap_linear(self) -> nn.Linear:
+        return self.base
 
 
 class LoRALinearPT(nn.Module):
@@ -580,23 +617,58 @@ def configure_trainable_pt(
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+def enable_qat_4bit_pt(
+    model: DFlash2DraftModelPT,
+    *,
+    bits: int = 4,
+    group_size: int = 64,
+) -> int:
+    """Wrap trunk Linear layers (matching MLX `load_dflash2_draft(draft_bits=4)`) with 4-bit affine STE QAT."""
+    wrapped = 0
+    if isinstance(model.fc, nn.Linear):
+        model.fc = QATLinearPT(model.fc, bits=bits, group_size=group_size)
+        wrapped += 1
+    for layer in model.layers:
+        for attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            mod = getattr(layer.self_attn, attr)
+            if isinstance(mod, nn.Linear):
+                setattr(layer.self_attn, attr, QATLinearPT(mod, bits=bits, group_size=group_size))
+                wrapped += 1
+        for attr in ("gate_proj", "up_proj", "down_proj"):
+            mod = getattr(layer.mlp, attr)
+            if isinstance(mod, nn.Linear):
+                setattr(layer.mlp, attr, QATLinearPT(mod, bits=bits, group_size=group_size))
+                wrapped += 1
+    return wrapped
+
+
 def merge_lora_pt(model: DFlash2DraftModelPT) -> None:
     if isinstance(model.fc, LoRALinearPT):
         model.fc = model.fc.merged_linear()
+    elif isinstance(model.fc, QATLinearPT):
+        model.fc = model.fc.unwrap_linear()
     for layer in model.layers:
         attn = layer.self_attn
         for attr in ("q_proj", "k_proj", "v_proj", "o_proj"):
             mod = getattr(attn, attr)
             if isinstance(mod, LoRALinearPT):
                 setattr(attn, attr, mod.merged_linear())
+            elif isinstance(mod, QATLinearPT):
+                setattr(attn, attr, mod.unwrap_linear())
         mlp = layer.mlp
         for attr in ("gate_proj", "up_proj", "down_proj"):
             mod = getattr(mlp, attr)
             if isinstance(mod, LoRALinearPT):
                 setattr(mlp, attr, mod.merged_linear())
+            elif isinstance(mod, QATLinearPT):
+                setattr(mlp, attr, mod.unwrap_linear())
     if isinstance(model.candidate_selector.hidden_projection, LoRALinearPT):
         model.candidate_selector.hidden_projection = (
             model.candidate_selector.hidden_projection.merged_linear()
+        )
+    elif isinstance(model.candidate_selector.hidden_projection, QATLinearPT):
+        model.candidate_selector.hidden_projection = (
+            model.candidate_selector.hidden_projection.unwrap_linear()
         )
 
 

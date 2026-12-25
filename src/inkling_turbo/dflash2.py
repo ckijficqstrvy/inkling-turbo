@@ -515,16 +515,25 @@ class DFlash2DraftModel(nn.Module):
         *,
         target_size: int = 49152,
         lm_head: Optional[nn.Module] = None,
+        shortlist_path: Optional[str | Path] = None,
     ) -> int:
-        """Enable lossless bilingual shortlist (48K draft head vs full 200K target verify)."""
+        """Enable lossless bilingual shortlist (prefers empirical `.npy` bundled with checkpoint)."""
         if target_size <= 0 or target_size >= self.candidate_selector.vocab_size:
             self.shortlist_ids = None
             return self.candidate_selector.vocab_size
         from .shortlist import build_bilingual_shortlist, slice_lm_head_for_shortlist
+        import numpy as np
 
-        ids_np = build_bilingual_shortlist(
-            tokenizer, self.candidate_selector.vocab_size, target_size=int(target_size)
-        )
+        ids_np = None
+        cand_path = Path(shortlist_path) if shortlist_path is not None else getattr(self, "_bundled_shortlist_path", None)
+        if cand_path is not None and Path(cand_path).exists():
+            loaded = np.load(str(cand_path)).astype(np.int32)
+            if 1024 <= loaded.shape[0] < self.candidate_selector.vocab_size:
+                ids_np = loaded
+        if ids_np is None:
+            ids_np = build_bilingual_shortlist(
+                tokenizer, self.candidate_selector.vocab_size, target_size=int(target_size)
+            )
         self.shortlist_ids = mx.array(ids_np, dtype=mx.int32)
         mx.eval(self.shortlist_ids)
         if lm_head is not None:
@@ -708,6 +717,9 @@ def load_dflash2_draft(
 
     codebook_vocab = int(weights["candidate_selector.predecessor_codebook.weight"].shape[0])
     draft = DFlash2DraftModel(config, codebook_vocab=codebook_vocab)
+    sl_cand = path / "shortlist_empirical.npy"
+    if sl_cand.exists():
+        draft._bundled_shortlist_path = sl_cand
     draft.eval()
     draft.load_weights(list(weights.items()))
 

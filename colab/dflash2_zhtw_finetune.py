@@ -38,6 +38,7 @@ if str(THIS_DIR) not in sys.path:
 from dflash2_pt import (  # noqa: E402
     DFlash2DraftModelPT,
     configure_trainable_pt,
+    enable_qat_4bit_pt,
     load_dflash2_pt,
     save_dflash2_pt,
 )
@@ -307,11 +308,21 @@ def _extract_split(
 
 
 def stage_extract(args: argparse.Namespace) -> None:
-    """Stage 2: Extract [5, 23, 41, 48] hidden features + softcapped top-16 logits to safetensors shards."""
+    """Stage 2: Extract [5, 23, 41, 48] hidden features + softcapped top-64 logits to safetensors shards."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"[extract] Loading Inkling2TeacherPT on {device} (offload_experts={args.offload_experts})...", flush=True)
+    print(
+        f"[extract] Loading Inkling2TeacherPT on {device} "
+        f"(offload_experts={args.offload_experts}, cpu_offload={args.cpu_offload_experts}, "
+        f"sim_moe_bits={args.sim_moe_bits}, sim_dense_bits={args.sim_dense_bits})...",
+        flush=True,
+    )
     teacher = Inkling2TeacherPT.from_pretrained(
-        args.teacher_repo, device=device, offload_experts=args.offload_experts
+        args.teacher_repo,
+        device=device,
+        offload_experts=args.offload_experts,
+        cpu_offload_experts=args.cpu_offload_experts,
+        sim_moe_bits=args.sim_moe_bits,
+        sim_dense_bits=args.sim_dense_bits,
     )
     work_dir = Path(args.work_dir)
     shard_root = Path(args.shard_dir)
@@ -470,6 +481,49 @@ def _collate_anchor_batch(
     return out
 
 
+def _build_empirical_shortlist_from_store(
+    store: _ShardSampleStore,
+    vocab_size: int,
+    target_size: int,
+    out_path: Path,
+) -> Path:
+    """Build a true empirical-frequency bilingual shortlist (`shortlist_48k.npy`) from all training shards."""
+    from collections import Counter
+    import numpy as np
+
+    counts: Counter[int] = Counter()
+    for sf in sorted(store.split_dir.glob("shard_*.safetensors")):
+        with safe_open(str(sf), framework="pt", device="cpu") as f:
+            for k in f.keys():
+                if k.endswith(".token_ids"):
+                    arr = f.get_tensor(k).tolist()
+                    counts.update(t for t in arr if 0 <= t < vocab_size)
+                elif k.endswith(".top_ids"):
+                    arr = f.get_tensor(k)[:, :4].reshape(-1).tolist()
+                    counts.update(t for t in arr if 0 <= t < vocab_size)
+
+    sel: set[int] = set(range(0, min(512, vocab_size)))
+    sel.update(range(max(0, vocab_size - 128), vocab_size))
+    for tid, _ in counts.most_common():
+        if len(sel) >= target_size:
+            break
+        sel.add(int(tid))
+    for tid in range(vocab_size):
+        if len(sel) >= target_size:
+            break
+        sel.add(tid)
+
+    arr_np = np.array(sorted(sel)[:target_size], dtype=np.int32)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    np.save(str(out_path), arr_np)
+    total_occ = sum(counts.values())
+    sel_set = set(arr_np.tolist())
+    hit_occ = sum(c for tid, c in counts.items() if tid in sel_set)
+    cov = 100.0 * hit_occ / max(1, total_occ)
+    print(f"[shortlist] Saved {len(arr_np)} empirical tokens -> {out_path} (train coverage={cov:.2f}%)", flush=True)
+    return out_path
+
+
 def _batch_loss(
     draft: DFlash2DraftModelPT,
     embed_fn,
@@ -479,6 +533,8 @@ def _batch_loss(
     valid_vocab: int,
     pos_weights: torch.Tensor,
     ce_weight: float = 0.0,
+    sched_sample_prob: float = 0.0,
+    use_student_union: bool = True,
 ) -> tuple[torch.Tensor, float]:
     h_pred = draft.hidden_states(
         batch["queries"],
@@ -519,24 +575,78 @@ def _batch_loss(
         )
     kl_loss = torch.mean(torch.sum(pos_weights[None, :] * kl_per_pos, dim=-1))
 
+    # CandidateSelector loss: fix Exposure Bias via Student-TopK ∪ Teacher-TopK + Scheduled Sampling!
     sel = draft.candidate_selector
+    bsz, gamma = batch["preds"].shape
     sel_k = min(int(sel.top_k), int(t_ids.shape[-1]))
-    t_ids_sel = t_ids[..., :sel_k]
-    t_probs_sel = F.softmax(batch["t_logits"][..., :sel_k], dim=-1)
     h_proj = sel.hidden_projection(h_pred).float()  # [B, gamma, rank]
+
+    if use_student_union:
+        # Build per-position candidate pool: Teacher top-K + Student's own top-8 (zero-prob for non-teacher extras)
+        with torch.no_grad():
+            s_top_ids = torch.topk(unary_logits.detach(), k=min(8, valid_vocab), dim=-1).indices  # [B, G, 8]
+            t_ids_sel = t_ids[..., :sel_k]  # [B, G, sel_k]
+            # Mask out duplicates from s_top_ids that already exist in t_ids_sel
+            is_dup = (s_top_ids.unsqueeze(-1) == t_ids_sel.unsqueeze(-2)).any(dim=-1)  # [B, G, 8]
+            cand_ids = torch.cat([t_ids_sel, s_top_ids], dim=-1)  # [B, G, sel_k + 8]
+            dup_mask = torch.cat(
+                [torch.zeros_like(t_ids_sel, dtype=torch.bool), is_dup], dim=-1
+            )
+            # Teacher probabilities over cand_ids (teacher top-K gets softmax mass; student-only distractors get 0)
+            t_probs_base = F.softmax(batch["t_logits"][..., :sel_k], dim=-1)
+            t_probs_ext = torch.cat(
+                [t_probs_base, torch.zeros((bsz, gamma, s_top_ids.shape[-1]), device=t_probs_base.device)],
+                dim=-1,
+            )
+    else:
+        cand_ids = t_ids[..., :sel_k]
+        dup_mask = None
+        t_probs_ext = F.softmax(batch["t_logits"][..., :sel_k], dim=-1)
+
+    u_cand = torch.gather(unary_logits, -1, cand_ids)
     with torch.set_grad_enabled(sel.predecessor_codebook.requires_grad):
-        p_emb = F.embedding(batch["preds"], sel.predecessor_codebook).float()[:, :, None, :]
-        s_emb = F.embedding(t_ids_sel, sel.successor_codebook).float()
-    edges = torch.sum(p_emb * h_proj[:, :, None, :] * s_emb, dim=-1)
-    u_cand = torch.gather(unary_logits, -1, t_ids_sel)
-    sel_scores = torch.tanh((u_cand + edges) / cap) * cap
-    sel_lp = sel_scores - torch.logsumexp(sel_scores, dim=-1, keepdim=True)
-    sel_kl_pos = torch.sum(
-        t_probs_sel * (torch.log(torch.clamp(t_probs_sel, min=1e-12)) - sel_lp), dim=-1
-    )
+        s_emb = F.embedding(cand_ids, sel.successor_codebook).float()
+
+    if sched_sample_prob > 0.0 and draft.training:
+        # Sequential Markov rollout with Scheduled Sampling: cures pos 2..7 exposure bias!
+        prev_tok = batch["preds"][:, 0]
+        sel_kl_list = []
+        for pos in range(gamma):
+            with torch.set_grad_enabled(sel.predecessor_codebook.requires_grad):
+                p_emb_p = F.embedding(prev_tok, sel.predecessor_codebook).float()[:, None, :]
+            edges_p = torch.sum(p_emb_p * h_proj[:, pos, None, :] * s_emb[:, pos], dim=-1)
+            scores_p = torch.tanh((u_cand[:, pos] + edges_p) / cap) * cap
+            if dup_mask is not None:
+                scores_p = scores_p.masked_fill(dup_mask[:, pos], -1e4)
+            lp_p = scores_p - torch.logsumexp(scores_p, dim=-1, keepdim=True)
+            tp_p = t_probs_ext[:, pos]
+            kl_p = torch.sum(
+                torch.where(tp_p > 1e-12, tp_p * (torch.log(torch.clamp(tp_p, min=1e-12)) - lp_p), torch.zeros_like(lp_p)),
+                dim=-1,
+            )
+            sel_kl_list.append(kl_p)
+            if pos + 1 < gamma:
+                with torch.no_grad():
+                    stu_pred = torch.gather(cand_ids[:, pos], 1, torch.argmax(scores_p, dim=-1, keepdim=True)).squeeze(1)
+                    use_stu = torch.rand((bsz,), device=prev_tok.device) < sched_sample_prob
+                    prev_tok = torch.where(use_stu, stu_pred, batch["preds"][:, pos + 1])
+        sel_kl_pos = torch.stack(sel_kl_list, dim=1)
+    else:
+        with torch.set_grad_enabled(sel.predecessor_codebook.requires_grad):
+            p_emb = F.embedding(batch["preds"], sel.predecessor_codebook).float()[:, :, None, :]
+        edges = torch.sum(p_emb * h_proj[:, :, None, :] * s_emb, dim=-1)
+        sel_scores = torch.tanh((u_cand + edges) / cap) * cap
+        if dup_mask is not None:
+            sel_scores = sel_scores.masked_fill(dup_mask, -1e4)
+        sel_lp = sel_scores - torch.logsumexp(sel_scores, dim=-1, keepdim=True)
+        sel_kl_pos = torch.sum(
+            torch.where(t_probs_ext > 1e-12, t_probs_ext * (torch.log(torch.clamp(t_probs_ext, min=1e-12)) - sel_lp), torch.zeros_like(sel_lp)),
+            dim=-1,
+        )
+
     sel_kl = torch.mean(torch.sum(pos_weights[None, :] * sel_kl_pos, dim=-1))
 
-    total = kl_loss + 0.5 * sel_kl
+    total = kl_loss + 0.55 * sel_kl
     if ce_weight > 0.0:
         target_lp = torch.gather(capped_unary, -1, batch["targets"].unsqueeze(-1)).squeeze(-1) - lse.squeeze(-1)
         ce_loss = -torch.mean(torch.sum(pos_weights[None, :] * target_lp, dim=-1))
@@ -688,9 +798,32 @@ def stage_train(args: argparse.Namespace) -> None:
         train_convs=not args.freeze_convs,
         train_codebooks=args.train_codebooks,
     )
+    if args.qat_4bit:
+        n_qat = enable_qat_4bit_pt(draft, bits=4, group_size=64)
+        print(f"[train] Enabled 4-bit affine gs=64 STE QAT on {n_qat} trunk Linear layers", flush=True)
     print(f"[train] Mode={args.mode}, trainable={n_trainable / 1e6:.2f}M params", flush=True)
 
     valid_vocab = min(draft.candidate_selector.vocab_size, unpadded_vocab)
+    if args.build_shortlist > 0:
+        _build_empirical_shortlist_from_store(
+            train_store, valid_vocab, args.build_shortlist, out_dir / "shortlist_empirical.npy"
+        )
+
+    # Optional Stock-Anchor L2 regularization reference & EMA shadow weights (stored on CPU to save VRAM!)
+    anchor_ref: Optional[dict[str, torch.Tensor]] = None
+    if args.anchor_reg > 0.0:
+        anchor_ref = {
+            k: p.detach().to(device="cpu", dtype=torch.bfloat16).clone()
+            for k, p in draft.named_parameters()
+            if p.requires_grad and "codebook" not in k
+        }
+    ema_state: Optional[dict[str, torch.Tensor]] = None
+    if args.ema_decay > 0.0:
+        ema_state = {
+            k: p.detach().to(device="cpu", dtype=torch.float32).clone()
+            for k, p in draft.named_parameters()
+            if p.requires_grad
+        }
     bs = draft.config.block_size
     gamma = bs - 1
     mask_id = draft.config.mask_token_id
@@ -753,21 +886,52 @@ def stage_train(args: argparse.Namespace) -> None:
         step_p1 = 0.0
         for _ in range(args.grad_accum):
             samples: list[tuple[dict[str, Any], int]] = []
-            for _ in range(args.batch_size):
+            anchors_per = max(1, int(args.anchors_per_sample))
+            n_trajs = max(1, (args.batch_size + anchors_per - 1) // anchors_per)
+            for _ in range(n_trajs):
                 if think_ids and (not (zh_ids or rep_ids) or rng.random() < args.think_ratio):
                     pool = think_ids
                 else:
                     pool = non_think_zh if (non_think_zh and (not non_think_rep or rng.random() < args.zh_ratio)) else non_think_rep
                 rec = train_store.get(rng.choice(pool))
                 lo, hi = int(rec["p_len"]), int(rec["total_len"]) - bs - 1
-                samples.append((rec, rng.randint(lo, max(lo, hi))))
+                span = max(0, hi - lo)
+                if anchors_per == 1 or span < anchors_per:
+                    samples.append((rec, rng.randint(lo, max(lo, hi))))
+                else:
+                    # Dense stratified multi-anchor sampling across the trajectory!
+                    seg = span / anchors_per
+                    for ak in range(anchors_per):
+                        if len(samples) >= args.batch_size:
+                            break
+                        a_lo = lo + int(ak * seg)
+                        a_hi = min(hi, lo + max(int((ak + 1) * seg) - 1, int(ak * seg)))
+                        samples.append((rec, rng.randint(a_lo, max(a_lo, a_hi))))
+            samples = samples[: args.batch_size]
             batch = _collate_anchor_batch(
                 samples, mask_id=mask_id, block_size=bs, max_ctx=args.max_ctx, device=device
             )
+            ss_ramp = min(1.0, step / max(1, int(args.steps * 0.35)))
+            eff_ss = float(args.sched_sample_prob) * ss_ramp
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
                 loss, p1 = _batch_loss(
-                    draft, embed_fn, lm_head, batch, valid_vocab=valid_vocab, pos_weights=pos_weights, ce_weight=args.ce_weight
+                    draft,
+                    embed_fn,
+                    lm_head,
+                    batch,
+                    valid_vocab=valid_vocab,
+                    pos_weights=pos_weights,
+                    ce_weight=args.ce_weight,
+                    sched_sample_prob=eff_ss,
+                    use_student_union=not args.no_student_union,
                 )
+            if anchor_ref is not None and args.anchor_reg > 0.0:
+                reg = torch.tensor(0.0, device=device, dtype=torch.float32)
+                for k, p in draft.named_parameters():
+                    if k in anchor_ref:
+                        diff = p.float() - anchor_ref[k].to(device=device, dtype=torch.float32)
+                        reg = reg + diff.pow(2).mean()
+                loss = loss + float(args.anchor_reg) * reg
             (loss / args.grad_accum).backward()
             step_loss += float(loss.item()) / args.grad_accum
             step_p1 += p1 / args.grad_accum
@@ -777,6 +941,13 @@ def stage_train(args: argparse.Namespace) -> None:
         )
         optimizer.step()
         scheduler.step()
+
+        if ema_state is not None and step % 4 == 0:
+            dec = float(args.ema_decay)
+            with torch.no_grad():
+                for k, p in draft.named_parameters():
+                    if k in ema_state:
+                        ema_state[k].mul_(dec).add_(p.detach().to(device="cpu", dtype=torch.float32), alpha=1.0 - dec)
 
         if step % 25 == 0 or step == 1:
             cur_lr = optimizer.param_groups[0]["lr"]
@@ -800,7 +971,46 @@ def stage_train(args: argparse.Namespace) -> None:
             if val_m["score"] > best_score:
                 best_score = val_m["score"]
                 save_dflash2_pt(draft, base_dir, out_dir / "best")
+                sl_src = out_dir / "shortlist_empirical.npy"
+                if sl_src.exists():
+                    import shutil as _shutil
+                    _shutil.copy2(sl_src, out_dir / "best" / "shortlist_empirical.npy")
                 print(f"  ** Saved new BEST checkpoint -> {out_dir / 'best'}", flush=True)
+
+            # Also evaluate EMA weights if enabled and save if EMA beats raw!
+            if ema_state is not None and step >= max(args.val_every, 200):
+                backup = {
+                    k: p.detach().clone()
+                    for k, p in draft.named_parameters()
+                    if k in ema_state
+                }
+                with torch.no_grad():
+                    for k, p in draft.named_parameters():
+                        if k in ema_state:
+                            p.copy_(ema_state[k].to(device=p.device, dtype=p.dtype))
+                val_ema = _run_validation(
+                    draft, embed_fn, lm_head, val_store, valid_vocab=valid_vocab, pos_weights=pos_weights, max_ctx=args.max_ctx, device=device
+                )
+                print(
+                    f"  >> VAL-EMA step {step}: loss={val_ema['val_loss']:.4f} | "
+                    f"zh_g={val_ema['val_tau_zh']:.3f} | zh_t1={val_ema['val_tau_zh_t1']:.3f} | "
+                    f"think_g={val_ema['val_tau_think']:.3f} | think_t1={val_ema['val_tau_think_t1']:.3f} | "
+                    f"rep={val_ema['val_tau_rep']:.3f} | score={val_ema['score']:.3f}",
+                    flush=True,
+                )
+                if val_ema["score"] > best_score:
+                    best_score = val_ema["score"]
+                    save_dflash2_pt(draft, base_dir, out_dir / "best")
+                    sl_src = out_dir / "shortlist_empirical.npy"
+                    if sl_src.exists():
+                        import shutil as _shutil
+                        _shutil.copy2(sl_src, out_dir / "best" / "shortlist_empirical.npy")
+                    print(f"  ** Saved new BEST (EMA) checkpoint -> {out_dir / 'best'}", flush=True)
+                with torch.no_grad():
+                    for k, p in draft.named_parameters():
+                        if k in backup:
+                            p.copy_(backup[k])
+                del backup
             torch.save(
                 {
                     "step": step,
@@ -846,18 +1056,28 @@ def main() -> None:
 
     # Stage 2 (feature extraction)
     parser.add_argument("--offload-experts", action="store_true")
+    parser.add_argument("--cpu-offload-experts", action="store_true")
+    parser.add_argument("--sim-moe-bits", type=int, default=0, help="Simulate MLX affine bits on MoE experts (e.g. 3) for target-matched extraction")
+    parser.add_argument("--sim-dense-bits", type=int, default=0, help="Simulate MLX affine bits on dense/head weights (e.g. 4) for target-matched extraction")
     parser.add_argument("--max-seq-len", type=int, default=1280)
     parser.add_argument("--shard-size", type=int, default=250)
     parser.add_argument("--extract-batch-size", type=int, default=4)
     parser.add_argument("--top-k", type=int, default=64)
     parser.add_argument("--shard-dtype", choices=["int8", "bf16"], default="int8")
 
-    # Stage 3 (draft training)
+    # Stage 3 (draft v4 training — fixes all 6 structural defects!)
     parser.add_argument("--mode", choices=["full", "lora"], default="full")
     parser.add_argument("--lora-rank", type=int, default=64)
     parser.add_argument("--steps", type=int, default=2500)
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--grad-accum", type=int, default=2)
+    parser.add_argument("--anchors-per-sample", type=int, default=4, help="Dense stratified multi-anchor count per trajectory")
+    parser.add_argument("--qat-4bit", action="store_true", help="Enable 4-bit affine gs=64 STE QAT during training")
+    parser.add_argument("--sched-sample-prob", type=float, default=0.25, help="Scheduled sampling prob for Markov predecessor rollout")
+    parser.add_argument("--no-student-union", action="store_true", help="Disable Student-TopK union Teacher-TopK selector loss")
+    parser.add_argument("--ema-decay", type=float, default=0.992, help="EMA shadow weight decay (0 disables EMA)")
+    parser.add_argument("--anchor-reg", type=float, default=5e-4, help="Stock-anchor L2 regularization against forgetting")
+    parser.add_argument("--build-shortlist", type=int, default=49152, help="Build empirical bilingual shortlist_empirical.npy (0 disables)")
     parser.add_argument("--lr", type=float, default=2e-5)
     parser.add_argument("--cb-lr", type=float, default=5e-5)
     parser.add_argument("--ce-weight", type=float, default=0.0)
