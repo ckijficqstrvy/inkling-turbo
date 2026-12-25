@@ -256,6 +256,7 @@ class SinkRingKVCache:
             None,
             0,
         )
+        self._pending_verify: Optional[tuple[mx.array, mx.array]] = None
 
     def _temporal_order(self, v: mx.array) -> mx.array:
         w = self.max_size
@@ -385,8 +386,39 @@ class SinkRingKVCache:
         self._idx = (start + length) % w
         return self.keys, self.values, self._idx, min(self.offset, w)
 
+    def prepare_verify_ring_block(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array, int, int]:
+        """Read-only ring verify prep: avoids 160 MiB copy-on-write until commit_verify."""
+        w = self.max_size
+        length = keys.shape[2]
+        if length > w:
+            raise ValueError(f"Ring block length {length} exceeds max_size {w}")
+        if self.keys is None:
+            b, h, _, d = keys.shape
+            self.keys = mx.zeros((b, h, w + 1, d), keys.dtype)
+            self.values = mx.zeros((b, h, w + 1, values.shape[3]), values.dtype)
+            self._idx = 0
+        self._verify_backup = None
+        self._pending_verify = (keys, values)
+        n_hist = min(self.offset, w)
+        oldest_hist = self._idx if self.offset >= w else 0
+        return self.keys, self.values, oldest_hist, n_hist
+
     def commit_verify(self, n_keep: int) -> None:
-        """Roll back rejected suffix slots in O(L - n_keep) without full buffer copy."""
+        """Commit accepted verify tokens in-place (read-only path) or roll back legacy backup."""
+        pending = self._pending_verify
+        self._pending_verify = None
+        if pending is not None:
+            new_k, new_v = pending
+            if n_keep > 0 and self.keys is not None and self.values is not None:
+                w = self.max_size
+                self._write_ring_slots(self.keys, new_k[..., :n_keep, :], self._idx, n_keep)
+                self._write_ring_slots(self.values, new_v[..., :n_keep, :], self._idx, n_keep)
+                self.offset += n_keep
+                self._idx = (self._idx + n_keep) % w
+            return
+
         backup = self._verify_backup
         self._verify_backup = None
         if backup is None:

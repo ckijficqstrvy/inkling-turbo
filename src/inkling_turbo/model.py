@@ -42,6 +42,7 @@ from .kernels.attention import (
     nax_available,
     ring_decode_attention_1pass_gated,
     ring_verify_attention_gated,
+    ring_verify_ro_attention_gated,
     swa_sconv_attn_prep_1tok,
     swa_sconv_attn_prep_block,
 )
@@ -778,26 +779,44 @@ class Attention(nn.Module):
             and self.head_dim == 128
         ):
             record_b = bool(conv is not None and conv.recording)
-            k, v, oldest, n = kv.update_and_fetch_ring_block(
-                k, v, record_backup=record_b
-            )
-            old_k, old_v, old_start = kv._last_overwritten
-            out = ring_verify_attention_gated(
-                q,
-                k,
-                v,
-                n,
-                oldest,
-                kv.max_size,
-                r,
-                self._rel_table(x.dtype),
-                y,
-                o1,
-                o_sink=o3,
-                prev_keys=old_k,
-                prev_values=old_v,
-                prev_start=old_start,
-            )
+            if record_b:
+                k_buf, v_buf, oldest, n_hist = kv.prepare_verify_ring_block(k, v)
+                out = ring_verify_ro_attention_gated(
+                    q,
+                    k_buf,
+                    v_buf,
+                    k,
+                    v,
+                    n_hist,
+                    oldest,
+                    kv.max_size,
+                    r,
+                    self._rel_table(x.dtype),
+                    y,
+                    o1,
+                    o_sink=o3,
+                )
+            else:
+                k, v, oldest, n = kv.update_and_fetch_ring_block(
+                    k, v, record_backup=False
+                )
+                old_k, old_v, old_start = kv._last_overwritten
+                out = ring_verify_attention_gated(
+                    q,
+                    k,
+                    v,
+                    n,
+                    oldest,
+                    kv.max_size,
+                    r,
+                    self._rel_table(x.dtype),
+                    y,
+                    o1,
+                    o_sink=o3,
+                    prev_keys=old_k,
+                    prev_values=old_v,
+                    prev_start=old_start,
+                )
             return self.o_proj(out)
 
         if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length <= 8 and self.head_dim == 128:

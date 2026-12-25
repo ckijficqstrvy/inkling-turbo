@@ -9,7 +9,7 @@ from inkling_turbo.cache import SinkRingKVCache
 from inkling_turbo.config import LoopConfig, RuntimeConfig, TextConfig
 from inkling_turbo.dflash2 import load_dflash2_draft
 from inkling_turbo.generate import generate
-from inkling_turbo.kernels.attention import ring_verify_attention_gated
+from inkling_turbo.kernels.attention import ring_verify_attention_gated, ring_verify_ro_attention_gated
 from inkling_turbo.loader import DEFAULT_MODEL_REPO, LOCAL_MODEL_DIR, load_bundle
 from inkling_turbo.model import Inkling2LoopForCausalLM, banded_additive_mask
 from inkling_turbo.speculative import speculative_generate
@@ -70,6 +70,39 @@ def test_ring_verify_attention_gated_parity() -> None:
             mx.eval(out_c, out_k)
             diff = mx.max(mx.abs(out_k.astype(mx.float32) - out_c.astype(mx.float32))).item()
             assert diff < 3e-2, f"Verify ring mismatch for pre={prefill_len} L={length}: {diff}"
+
+            # Also verify read-only prepare_verify_ring_block + ring_verify_ro_attention_gated + commit_verify
+            ring_ro = SinkRingKVCache(1024)
+            ring_ro.update_and_fetch_chrono_with_sink(kp, vp)
+            k_ro, v_ro, oldest_ro, n_hist_ro = ring_ro.prepare_verify_ring_block(k_b, v_b)
+            out_ro = ring_verify_ro_attention_gated(
+                q_b,
+                k_ro,
+                v_ro,
+                k_b,
+                v_b,
+                n_hist_ro,
+                oldest_ro,
+                1024,
+                r_b,
+                rel_t,
+                y_b,
+                o1,
+                o_sink=o3,
+            )
+            mx.eval(out_ro)
+            diff_ro = mx.max(mx.abs(out_ro.astype(mx.float32) - out_c.astype(mx.float32))).item()
+            assert diff_ro < 3e-2, f"RO verify ring mismatch for pre={prefill_len} L={length}: {diff_ro}"
+            # Verify commit_verify(n_keep) matches exact incremental state
+            n_keep = max(1, length // 2)
+            ring_ro.commit_verify(n_keep)
+            ring_inc = SinkRingKVCache(1024)
+            ring_inc.update_and_fetch_chrono_with_sink(kp, vp)
+            ring_inc.update_and_fetch_chrono_with_sink(k_b[..., :n_keep, :], v_b[..., :n_keep, :])
+            mx.eval(ring_ro.keys, ring_ro.values, ring_inc.keys, ring_inc.values)
+            assert ring_ro.offset == ring_inc.offset
+            assert mx.max(mx.abs(ring_ro._temporal_order(ring_ro.keys) - ring_inc._temporal_order(ring_inc.keys))).item() == 0.0
+            assert mx.max(mx.abs(ring_ro._temporal_order(ring_ro.values) - ring_inc._temporal_order(ring_inc.values))).item() == 0.0
 
 
 def test_inkling2_cache_verify_commit_rollback_parity() -> None:

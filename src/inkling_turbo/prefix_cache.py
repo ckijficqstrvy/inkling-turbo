@@ -243,6 +243,7 @@ class PrefixCacheManager:
                 visit.kv._idx = r_idx_val
                 visit.kv._verify_backup = None
                 visit.kv._last_overwritten = (None, None, 0)
+                visit.kv._pending_verify = None
                 if visit.kv.keys is not None:
                     eval_list.append(visit.kv.keys)
                 if visit.kv.values is not None:

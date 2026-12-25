@@ -27,8 +27,13 @@ from .vision import build_chunk_inputs_embeds
 
 
 _M5_DRAFT_MS = 6.16
+_M5_LONG_DRAFT_MS = 7.68
 # Empirically measured median Target verify(L) latency (ms) for L = 1..8 on Apple M5 (d4h4 + k5_core3)
 _M5_VERIFY_MS = (23.56, 30.36, 35.58, 39.45, 45.40, 46.72, 50.89, 56.58)
+# Long-context (>=4K, full W=1024 sliding + k8v4 sparse=4096, read-only ring verify) latency curve (ms)
+_M5_LONG_VERIFY_MS = (30.90, 39.50, 45.90, 50.90, 57.90, 60.20, 65.10, 71.50)
+_ROOFLINE_SHORT_CTX = 512
+_ROOFLINE_LONG_CTX = 4096
 
 
 def _choose_adaptive_verify_len(
@@ -38,6 +43,7 @@ def _choose_adaptive_verify_len(
     min_p: float,
     conf_power: float,
     max_len: int,
+    context_len: int = 0,
 ) -> int:
     """Select verify block length L in [1, max_len] from per-position draft probabilities."""
     n_draft = min(len(conf_probs), max_len - 1)
@@ -53,8 +59,27 @@ def _choose_adaptive_verify_len(
         return 1 + keep
 
     if mode == "roofline":
+        if context_len <= _ROOFLINE_SHORT_CTX:
+            alpha = 0.0
+        elif context_len >= _ROOFLINE_LONG_CTX:
+            alpha = 1.0
+        else:
+            alpha = (context_len - _ROOFLINE_SHORT_CTX) / (
+                _ROOFLINE_LONG_CTX - _ROOFLINE_SHORT_CTX
+            )
+        draft_ms = _M5_DRAFT_MS + alpha * (_M5_LONG_DRAFT_MS - _M5_DRAFT_MS)
+
+        def _v_ms(cand_l: int) -> float:
+            if cand_l <= len(_M5_VERIFY_MS):
+                short_v = _M5_VERIFY_MS[cand_l - 1]
+                long_v = _M5_LONG_VERIFY_MS[cand_l - 1]
+                return short_v + alpha * (long_v - short_v)
+            slope = 4.7 + alpha * 1.1
+            base = _M5_VERIFY_MS[-1] + alpha * (_M5_LONG_VERIFY_MS[-1] - _M5_VERIFY_MS[-1])
+            return base + slope * (cand_l - len(_M5_VERIFY_MS))
+
         best_l = 1
-        best_tps = 1.0 / (_M5_DRAFT_MS + _M5_VERIFY_MS[0])
+        best_tps = 1.0 / (draft_ms + _v_ms(1))
         cum_p = 1.0
         exp_emitted = 1.0
         for idx in range(n_draft):
@@ -63,12 +88,8 @@ def _choose_adaptive_verify_len(
             cum_p *= p_cal
             exp_emitted += cum_p
             cand_l = idx + 2
-            verify_ms = (
-                _M5_VERIFY_MS[cand_l - 1]
-                if cand_l <= len(_M5_VERIFY_MS)
-                else _M5_VERIFY_MS[-1] + 4.7 * (cand_l - len(_M5_VERIFY_MS))
-            )
-            tps = exp_emitted / (_M5_DRAFT_MS + verify_ms)
+            verify_ms = _v_ms(cand_l)
+            tps = exp_emitted / (draft_ms + verify_ms)
             if tps > best_tps:
                 best_tps = tps
                 best_l = cand_l
@@ -676,6 +697,7 @@ def stream_speculative_generate(
                         min_p=verify_min_p,
                         conf_power=verify_conf_power,
                         max_len=eff_bs,
+                        context_len=int(target_cache.offset),
                     )
                     if chosen_bs < eff_bs:
                         stats.truncated_steps += 1

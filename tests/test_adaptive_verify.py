@@ -56,6 +56,30 @@ def test_choose_adaptive_verify_len_roofline() -> None:
     )
     assert chosen == 3
 
+    # Long-context (>=4K) roofline: high confidence still keeps L=8, low confidence truncates to L=1
+    assert (
+        _choose_adaptive_verify_len(
+            [0.98] * 7, mode="roofline", min_p=0.35, conf_power=1.0, max_len=8, context_len=8192
+        )
+        == 8
+    )
+    assert (
+        _choose_adaptive_verify_len(
+            [0.05] * 7, mode="roofline", min_p=0.35, conf_power=1.0, max_len=8, context_len=8192
+        )
+        == 1
+    )
+    # Mid-context interpolation stays within valid bounds
+    mid = _choose_adaptive_verify_len(
+        [0.85, 0.70, 0.40, 0.35, 0.30, 0.25, 0.20],
+        mode="roofline",
+        min_p=0.35,
+        conf_power=1.0,
+        max_len=8,
+        context_len=2048,
+    )
+    assert 1 <= mid <= 8
+
 
 def test_candidate_select_greedy_probs_parity() -> None:
     mx.random.seed(7)

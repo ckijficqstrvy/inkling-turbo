@@ -955,6 +955,106 @@ _RING_VERIFY_GATED_SRC = r"""
 """
 
 
+_RING_VERIFY_RO_GATED_SRC = r"""
+    constexpr int NSG = 8;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const int n_hist = meta[0], oldest = meta[1], full = meta[2], L = meta[3];
+    const int h = threadgroup_position_in_grid.x;
+    const int l = threadgroup_position_in_grid.y;
+    const int simd_lid = thread_index_in_simdgroup;
+    const int sg = simdgroup_index_in_threadgroup;
+    const int kv_head = h / G;
+    const int q_pos = n_hist + l;
+    const int chunk = (n_hist + NSG - 1) / NSG;
+    const int s0 = sg * chunk, s1 = min(n_hist, s0 + chunk);
+    const int64_t ks = k_strides[2], vs = v_strides[2];
+    const device T* kp = k + kv_head * k_strides[1] + int64_t(s0) * ks + simd_lid * 4;
+    const device T* vp = v + kv_head * v_strides[1] + int64_t(s0) * vs + simd_lid * 4;
+
+    float qv[4];
+    for (int i = 0; i < 4; i++) {
+        qv[i] = SCALE * float(queries[(h * L + l) * 128 + simd_lid * 4 + i]);
+    }
+    float rq = simd_lid < D_REL ? float(r[(int64_t(l) * H + h) * D_REL + simd_lid]) : 0.0f;
+
+    float mx_loc = -INFINITY, se_loc = 0.0f;
+    float o[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int t = s0; t < s1; t++) {
+        int c = full ? (t - oldest) : t;
+        if (c < 0) c += W;
+        const int dist = q_pos - c;
+        if (dist < W) {
+            float kr[4], vr[4];
+            for (int i = 0; i < 4; i++) { kr[i] = float(kp[i]); vr[i] = float(vp[i]); }
+            float score = simd_sum(qv[0] * kr[0] + qv[1] * kr[1] + qv[2] * kr[2] + qv[3] * kr[3]);
+            if (dist < REL) {
+                float b = simd_sum(simd_lid < D_REL ? rq * float(rel_table[dist * D_REL + simd_lid]) : 0.0f);
+                score += float(static_cast<T>(b));
+            }
+            score *= LOG2E;
+            float new_max = max(mx_loc, score);
+            float factor = fast::exp2(mx_loc - new_max);
+            float e = fast::exp2(score - new_max);
+            mx_loc = new_max;
+            se_loc = se_loc * factor + e;
+            for (int i = 0; i < 4; i++) o[i] = o[i] * factor + e * vr[i];
+        }
+        kp += ks; vp += vs;
+    }
+
+    if (sg == 0) {
+        const int64_t nks = new_k_strides[2], nvs = new_v_strides[2];
+        const device T* nkp = new_k + kv_head * new_k_strides[1] + simd_lid * 4;
+        const device T* nvp = new_v + kv_head * new_v_strides[1] + simd_lid * 4;
+        for (int j = 0; j <= l; j++) {
+            float kr[4], vr[4];
+            for (int i = 0; i < 4; i++) { kr[i] = float(nkp[i]); vr[i] = float(nvp[i]); }
+            nkp += nks; nvp += nvs;
+            float score = simd_sum(qv[0] * kr[0] + qv[1] * kr[1] + qv[2] * kr[2] + qv[3] * kr[3]);
+            const int dist = l - j;
+            if (dist < REL) {
+                float b = simd_sum(simd_lid < D_REL ? rq * float(rel_table[dist * D_REL + simd_lid]) : 0.0f);
+                score += float(static_cast<T>(b));
+            }
+            score *= LOG2E;
+            float new_max = max(mx_loc, score);
+            float factor = fast::exp2(mx_loc - new_max);
+            float e = fast::exp2(score - new_max);
+            mx_loc = new_max;
+            se_loc = se_loc * factor + e;
+            for (int i = 0; i < 4; i++) o[i] = o[i] * factor + e * vr[i];
+        }
+    }
+
+    threadgroup float tg_o[NSG][128];
+    threadgroup float tg_m[NSG];
+    threadgroup float tg_s[NSG];
+    for (int i = 0; i < 4; i++) tg_o[sg][simd_lid * 4 + i] = o[i];
+    if (simd_lid == 0) { tg_m[sg] = mx_loc; tg_s[sg] = se_loc; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 4) {
+        const int d = sg * 32 + simd_lid;
+        const device T* yr = y + int64_t(l) * y_shape[2];
+        float sink = ((O_SINK >= 0) ? float(yr[O_SINK + h]) : float(sinks[h * L + l])) * LOG2E;
+        float M = sink;
+        for (int p = 0; p < NSG; p++) M = max(M, tg_m[p]);
+        float denom = fast::exp2(sink - M);
+        float acc = 0.0f;
+        for (int p = 0; p < NSG; p++) {
+            float w = (tg_m[p] == -INFINITY) ? 0.0f : fast::exp2(tg_m[p] - M);
+            denom += w * tg_s[p];
+            acc += w * tg_o[p][d];
+        }
+        float a = float(static_cast<T>(acc / denom));
+        float g = float(yr[O_GATE + h * 128 + d]);
+        float sy = 1.0f / (1.0f + metal::exp(-metal::abs(g)));
+        float sg_val = g < 0.0f ? 1.0f - sy : sy;
+        out[(int64_t(l) * H + h) * 128 + d] = static_cast<T>(a * sg_val);
+    }
+"""
+
+
 def _get_1pass_kernels():
     if "ring_1pass" not in _KERNELS:
         scale_str = f"{128 ** -0.5:.9e}f"
@@ -979,7 +1079,66 @@ def _get_1pass_kernels():
             source=_RING_VERIFY_GATED_SRC.replace("SCALE", scale_str),
             ensure_row_contiguous=False,
         )
+        _KERNELS["ring_verify_ro"] = mx.fast.metal_kernel(
+            name="inkling_turbo_ring_verify_ro_gated",
+            input_names=["queries", "k", "v", "new_k", "new_v", "r", "rel_table", "sinks", "y", "meta"],
+            output_names=["out"],
+            source=_RING_VERIFY_RO_GATED_SRC.replace("SCALE", scale_str),
+            ensure_row_contiguous=False,
+        )
     return _KERNELS["ring_1pass"], _KERNELS["full_1pass"]
+
+
+def ring_verify_ro_attention_gated(
+    q: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    new_keys: mx.array,
+    new_values: mx.array,
+    n_hist: int,
+    oldest_hist: int,
+    window: int,
+    r: mx.array,
+    rel_table: mx.array,
+    y: mx.array,
+    o_gate: int,
+    o_sink: int = -1,
+    sinks: Optional[mx.array] = None,
+    meta: Optional[mx.array] = None,
+) -> mx.array:
+    """Read-only SWA ring verify kernel (L <= 16, B=1) with NSG=8, exp2, and zero CoW."""
+    b, h, length, d = q.shape
+    assert b == 1
+    kv = keys.shape[1]
+    g = h // kv
+    _get_1pass_kernels()
+    kern = _KERNELS["ring_verify_ro"]
+    full = int(n_hist >= window)
+    if meta is None:
+        meta = mx.array([n_hist, oldest_hist if full else 0, full, length], mx.int32)
+    dummy = _dummy_sink(q.dtype)
+    sinks_in = (
+        dummy
+        if o_sink >= 0 or sinks is None
+        else mx.contiguous(sinks.reshape(h * length).astype(mx.float32))
+    )
+    return kern(
+        inputs=[mx.contiguous(q.reshape(h, length, d)), keys, values, new_keys, new_values, r, rel_table, sinks_in, y, meta],
+        template=[
+            ("T", q.dtype),
+            ("H", h),
+            ("G", g),
+            ("REL", rel_table.shape[0]),
+            ("W", window),
+            ("D_REL", rel_table.shape[1]),
+            ("O_GATE", o_gate),
+            ("O_SINK", int(o_sink)),
+        ],
+        grid=(h * 32, length * 8, 1),
+        threadgroup=(32, 8, 1),
+        output_shapes=[(1, length, h * d)],
+        output_dtypes=[q.dtype],
+    )[0]
 
 
 def ring_verify_attention_gated(
