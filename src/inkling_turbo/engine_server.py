@@ -67,7 +67,7 @@ class EngineWorkerState:
         prefill_token_budget: int = 0,
         disk_kv_cache: bool = False,
         disk_kv_max_gib: float = 8.0,
-        draft_shortlist_size: int = 0,
+        draft_shortlist_size: int = 65536,
         draft_max_ctx: int = 32768,
     ) -> None:
         self.model_id = model_id
@@ -823,7 +823,7 @@ def run_engine_server(
     prefill_token_budget: int = 0,
     disk_kv_cache: bool = False,
     disk_kv_max_gib: float = 8.0,
-    draft_shortlist_size: int = 0,
+    draft_shortlist_size: int = 65536,
     draft_max_ctx: int = 32768,
 ) -> None:
     mode_norm = "multi_user" if str(serving_mode).strip().lower() == "multi_user" else "solo_turbo"

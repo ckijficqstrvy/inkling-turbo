@@ -194,7 +194,7 @@ class Settings:
     prefill_token_budget: int = 0  # 0 = auto
     disk_kv_cache: bool = False
     disk_kv_max_gib: float = 8.0
-    draft_shortlist_size: int = 0  # 0 = full 200K, 49152 = 48K lossless bilingual shortlist
+    draft_shortlist_size: int = 65536  # 0 = full 200K, 65536 = 64K lossless hybrid bilingual shortlist
     draft_max_ctx: int = 32768  # 0 = unlimited
 
     @classmethod
@@ -294,7 +294,7 @@ class Settings:
             prefill_token_budget=_get_int("INKLING_PREFILL_TOKEN_BUDGET", 0, dotenv),
             disk_kv_cache=_get_bool("INKLING_DISK_KV_CACHE", False, dotenv),
             disk_kv_max_gib=_get_float("INKLING_DISK_KV_MAX_GIB", 8.0, dotenv),
-            draft_shortlist_size=_get_int("INKLING_DRAFT_SHORTLIST_SIZE", 0, dotenv),
+            draft_shortlist_size=_get_int("INKLING_DRAFT_SHORTLIST_SIZE", 65536, dotenv),
             draft_max_ctx=_get_int("INKLING_DRAFT_MAX_CTX", 32768, dotenv),
         )
 

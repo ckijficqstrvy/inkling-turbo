@@ -67,9 +67,8 @@ def main() -> None:
     d_v4_sl, t4s, _ = load_dflash2_draft(args.v4_dir, draft_bits=4)
     sl_count = d_v4_sl.apply_shortlist(
         bundle.tokenizer,
-        bundle.model.unembed.weight,
         target_size=args.shortlist_size,
-        head_bits=4,
+        lm_head=bundle.model.lm_head,
     )
     mx.eval(d_v3.parameters(), d_v4_full.parameters(), d_v4_sl.parameters())
     print(f"Loaded v3 ({t3:.2f}s), v4_full ({t4:.2f}s), v4_sl{sl_count} ({t4s:.2f}s)", flush=True)

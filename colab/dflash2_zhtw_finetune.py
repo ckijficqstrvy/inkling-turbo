@@ -522,6 +522,24 @@ def _build_empirical_shortlist_from_store(
         if len(sel) >= target_size:
             break
         sel.add(int(tid))
+    # Backfill remaining slots with decoded-BPE bilingual shortlist (zh-TW + EN + Code/JSON)
+    # rather than raw IDs 0..N so unseen CJK/code tokens never fall outside the shortlist.
+    if len(sel) < target_size:
+        try:
+            repo_src = Path(__file__).resolve().parents[1] / "src"
+            if str(repo_src) not in sys.path:
+                sys.path.insert(0, str(repo_src))
+            from tokenizers import Tokenizer
+            from inkling_turbo.shortlist import build_bilingual_shortlist
+
+            tok_path = Path(hf_hub_download("thinkingmachines/Inkling-2-Mini", "tokenizer.json"))
+            tok = Tokenizer.from_file(str(tok_path))
+            for tid in build_bilingual_shortlist(tok, vocab_size, target_size=target_size).tolist():
+                if len(sel) >= target_size:
+                    break
+                sel.add(int(tid))
+        except Exception:
+            pass
     for tid in range(vocab_size):
         if len(sel) >= target_size:
             break
