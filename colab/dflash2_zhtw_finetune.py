@@ -261,8 +261,22 @@ def _extract_split(
 
         tensors: dict[str, torch.Tensor] = {}
         local_idx = 0
-        for b0 in range(0, len(sub), batch_size):
-            batch = sub[b0 : b0 + batch_size]
+        b0 = 0
+        while b0 < len(sub):
+            # Length-aware dynamic batch sizing on L4: pack more short sequences per expert dequant!
+            # Peak activation memory scales ~linearly with B * max_l (safe up to 4 * 1024 = 4096 tokens on 22GB L4).
+            est_l = len(sub[min(len(sub) - 1, b0 + batch_size - 1)]["full_ids"])
+            if est_l <= 512:
+                dyn_bs = max(batch_size, 8)
+            elif est_l <= 768:
+                dyn_bs = max(batch_size, 6)
+            else:
+                dyn_bs = batch_size
+            batch = sub[b0 : b0 + dyn_bs]
+            # Clamp if the longest sequence in this expanded slice would exceed token budget (4096)
+            while len(batch) > batch_size and len(batch) * len(batch[-1]["full_ids"]) > 4096:
+                batch = batch[:-1]
+            b0 += len(batch)
             max_l = max(len(r["full_ids"]) for r in batch)
             inp = torch.zeros((len(batch), max_l), device=teacher.device, dtype=torch.long)
             for bi, r in enumerate(batch):
@@ -697,20 +711,21 @@ def _run_validation(
         batch = _collate_anchor_batch(
             chunk, mask_id=mask_id, block_size=bs, max_ctx=max_ctx, device=device
         )
-        loss, _ = _batch_loss(draft, embed_fn, lm_head, batch, valid_vocab=valid_vocab, pos_weights=pos_weights)
-        v_losses.append(float(loss.item()))
+        with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=(device.type == "cuda")):
+            loss, _ = _batch_loss(draft, embed_fn, lm_head, batch, valid_vocab=valid_vocab, pos_weights=pos_weights)
+            v_losses.append(float(loss.item()))
 
-        h_p = draft.hidden_states(
-            batch["queries"], batch["ctx_hidden"], embed_fn, logits_start=1, ctx_valid_mask=batch["ctx_mask"]
-        )
-        raw_l = lm_head(h_p.to(lm_head.weight.dtype))
-        if draft.config.output_multiplier != 1.0:
-            raw_l = raw_l * draft.config.output_multiplier
+            h_p = draft.hidden_states(
+                batch["queries"], batch["ctx_hidden"], embed_fn, logits_start=1, ctx_valid_mask=batch["ctx_mask"]
+            )
+            raw_l = lm_head(h_p.to(lm_head.weight.dtype))
+            if draft.config.output_multiplier != 1.0:
+                raw_l = raw_l * draft.config.output_multiplier
 
-        pred_greedy, _, _ = draft.candidate_selector.select(
-            h_p, raw_l, batch["queries"][:, 0], temperature=0.0, post_softcap=cap,
-            softcap_mode=draft.config.selector_softcap_mode, valid_vocab_size=valid_vocab,
-        )
+            pred_greedy, _, _ = draft.candidate_selector.select(
+                h_p, raw_l, batch["queries"][:, 0], temperature=0.0, post_softcap=cap,
+                softcap_mode=draft.config.selector_softcap_mode, valid_vocab_size=valid_vocab,
+            )
         t_top1 = batch["t_ids"][:, :, 0]
 
         # Exact t=1.0 speculative acceptance length using full-vocab softmax
@@ -786,7 +801,8 @@ def stage_train(args: argparse.Namespace) -> None:
         flush=True,
     )
 
-    draft, base_dir = load_dflash2_pt(args.draft_repo, device=device, dtype=torch.bfloat16)
+    draft_dtype = torch.float32 if args.master_fp32 else torch.bfloat16
+    draft, base_dir = load_dflash2_pt(args.draft_repo, device=device, dtype=draft_dtype)
     embed_fn, lm_head, unpadded_vocab, _ = load_frozen_embed_and_head_pt(
         args.teacher_repo, device=device, dtype=torch.bfloat16
     )
@@ -875,6 +891,10 @@ def stage_train(args: argparse.Namespace) -> None:
             flush=True,
         )
         save_dflash2_pt(draft, base_dir, out_dir / "best")
+        sl_src = out_dir / "shortlist_empirical.npy"
+        if sl_src.exists():
+            import shutil as _shutil
+            _shutil.copy2(sl_src, out_dir / "best" / "shortlist_empirical.npy")
 
     rng = random.Random(2026 + start_step)
     draft.train()
@@ -1073,6 +1093,7 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=2)
     parser.add_argument("--anchors-per-sample", type=int, default=4, help="Dense stratified multi-anchor count per trajectory")
     parser.add_argument("--qat-4bit", action="store_true", help="Enable 4-bit affine gs=64 STE QAT during training")
+    parser.add_argument("--master-fp32", action="store_true", help="Keep FP32 master weights under BF16 autocast to avoid small-LR BF16 underflow")
     parser.add_argument("--sched-sample-prob", type=float, default=0.25, help="Scheduled sampling prob for Markov predecessor rollout")
     parser.add_argument("--no-student-union", action="store_true", help="Disable Student-TopK union Teacher-TopK selector loss")
     parser.add_argument("--ema-decay", type=float, default=0.992, help="EMA shadow weight decay (0 disables EMA)")

@@ -239,12 +239,19 @@ def main() -> None:
         for row in ds:
             if added >= quotas["zh_think"]:
                 break
-            p = str(row.get("instruction") or row.get("prompt") or row.get("question") or "").strip()
-            inp = str(row.get("input") or "").strip()
-            if inp:
-                p = f"{p}\n{inp}"
-            resp = str(row.get("output") or row.get("response") or row.get("answer") or "").strip()
-            think = str(row.get("reasoning") or row.get("thought") or row.get("thinking") or "").strip()
+            convs = row.get("conversations") or row.get("messages")
+            if isinstance(convs, list) and len(convs) >= 2:
+                u_msg = next((m for m in convs if str(m.get("from") or m.get("role") or "").lower() in ("human", "user")), convs[0])
+                a_msg = next((m for m in convs if str(m.get("from") or m.get("role") or "").lower() in ("gpt", "assistant", "model")), convs[-1])
+                p = str(u_msg.get("value") or u_msg.get("content") or "").strip()
+                resp = str(a_msg.get("value") or a_msg.get("content") or "").strip()
+            else:
+                p = str(row.get("instruction") or row.get("prompt") or row.get("question") or "").strip()
+                inp = str(row.get("input") or "").strip()
+                if inp:
+                    p = f"{p}\n{inp}" if p else inp
+                resp = str(row.get("output") or row.get("response") or row.get("answer") or "").strip()
+            think = str(row.get("think") or row.get("reasoning") or row.get("thought") or row.get("thinking") or "").strip()
             m = _THINK_RE.match(resp)
             if m:
                 think = m.group(1).strip()

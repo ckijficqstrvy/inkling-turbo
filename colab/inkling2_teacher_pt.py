@@ -773,14 +773,28 @@ class Inkling2TeacherPT(nn.Module):
 
     @torch.no_grad()
     def softcapped_top_k_with_lse(
-        self, normed_slice: torch.Tensor, top_k: int = 64
+        self, normed_slice: torch.Tensor, top_k: int = 64, chunk_len: int = 256
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return ``(top_ids [B, L, K], top_logits [B, L, K], full_vocab_lse [B, L])``."""
-        logits = F.linear(normed_slice.to(self.unembed_w.dtype), self.unembed_w)
-        logits = logits[..., : self.cfg.unpadded_vocab_size].float()
-        cap = self.cfg.final_logit_softcapping
-        if cap:
-            logits = torch.tanh(logits / cap) * cap
-        lse = torch.logsumexp(logits, dim=-1)
-        vals, idx = torch.topk(logits, top_k, dim=-1)
-        return idx.to(torch.int32), vals.to(torch.float16), lse.to(torch.float32)
+        seq_l = normed_slice.shape[1]
+        if seq_l <= chunk_len:
+            logits = F.linear(normed_slice.to(self.unembed_w.dtype), self.unembed_w)
+            logits = logits[..., : self.cfg.unpadded_vocab_size].float()
+            cap = self.cfg.final_logit_softcapping
+            if cap:
+                logits = torch.tanh(logits / cap) * cap
+            lse = torch.logsumexp(logits, dim=-1)
+            vals, idx = torch.topk(logits, top_k, dim=-1)
+            return idx.to(torch.int32), vals.to(torch.float16), lse.to(torch.float32)
+
+        idx_chunks, val_chunks, lse_chunks = [], [], []
+        for start in range(0, seq_l, chunk_len):
+            ci, cv, cl = self.softcapped_top_k_with_lse(
+                normed_slice[:, start : start + chunk_len, :],
+                top_k=top_k,
+                chunk_len=chunk_len,
+            )
+            idx_chunks.append(ci)
+            val_chunks.append(cv)
+            lse_chunks.append(cl)
+        return torch.cat(idx_chunks, dim=1), torch.cat(val_chunks, dim=1), torch.cat(lse_chunks, dim=1)

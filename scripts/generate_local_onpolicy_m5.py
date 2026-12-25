@@ -102,8 +102,10 @@ def main() -> None:
     gw = GatewayManager(engine=eng, pool=pool, get_config=lambda: dict(cfg), save_config=lambda p: (cfg.update(p), dict(cfg))[1])
 
     try:
-        assert gw.start()[0]
-        assert eng.start()[0]
+        r_gw = gw.start()
+        assert r_gw.get("ok"), f"gw.start failed: {r_gw}"
+        r_eng = eng.start()
+        assert r_eng.get("ok"), f"eng.start failed: {r_eng}"
         deadline = time.time() + 120.0
         while time.time() < deadline:
             st = eng.status()
