@@ -637,13 +637,13 @@ def full_decode_attention_k8v4_gated(
     o_sink: Optional[int] = None,
     meta: Optional[mx.array] = None,
 ) -> mx.array:
-    """Split-K flash decode (L <= 8) over FWHT-128 rotated k8v4 Global KV Cache."""
+    """Split-K flash decode / verify (L <= 16) over FWHT-128 rotated k8v4 Global KV Cache."""
     b, h, length, d = q.shape
     kv = k_q.shape[1]
     g = h // kv
     _, _, full_p1, full_p1_shared, full_p2, _ = _get_kernels()
-    if length > 1 and n >= 4096:
-        # Batch-Shared KV Load: 1 KV read from DRAM shared across all L verify tokens via SRAM tile!
+    if length > 8 or (length > 1 and n >= 4096):
+        # Batch-Shared KV Load: supports L=1..16 (<=512 threads/TG) and 1 KV DRAM read shared via SRAM tile!
         blocks = max(1, min(128, (n + 511) // 512))
         parts = blocks
         meta_run = mx.array([n, parts, length], mx.int32)

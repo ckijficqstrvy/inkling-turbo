@@ -392,20 +392,30 @@ class CandidateSelector(nn.Module):
         softcap_mode: str = "after_correction",
         valid_vocab_size: Optional[int] = None,
         return_greedy_probs: bool = False,
+        shortlist_ids: Optional[mx.array] = None,
     ) -> tuple[mx.array, mx.array, Optional[mx.array]]:
-        vocab_lim = min(
-            raw_logits.shape[-1],
-            self.vocab_size,
-            valid_vocab_size if valid_vocab_size is not None else raw_logits.shape[-1],
-        )
+        if shortlist_ids is not None:
+            vocab_lim = min(raw_logits.shape[-1], int(shortlist_ids.shape[0]))
+        else:
+            vocab_lim = min(
+                raw_logits.shape[-1],
+                self.vocab_size,
+                valid_vocab_size if valid_vocab_size is not None else raw_logits.shape[-1],
+            )
+        # For T > 0 sampling, widen selector_top_k to 32 for higher lossless acceptance rate;
+        # for greedy T == 0, keep ultra-fast fused Metal vocab_top16_fused!
+        eff_top_k = max(self.top_k, 32) if temperature > 0.0 else self.top_k
+
         if (
             raw_logits.shape[0] == 1
-            and self.top_k == 16
+            and eff_top_k == 16
             and self.predecessor_codebook.weight.shape[1] == 256
             and vocab_lim >= 512
             and kernels_available()
         ):
             unary, candidates = vocab_top16_fused(raw_logits, vocab_lim)
+            if shortlist_ids is not None:
+                candidates = shortlist_ids[candidates]
             if softcap_mode == "before_correction" and post_softcap:
                 unary = mx.tanh(unary / post_softcap) * post_softcap
             h_proj = self.hidden_projection(hidden).astype(mx.float32)
@@ -427,9 +437,10 @@ class CandidateSelector(nn.Module):
         if softcap_mode == "before_correction" and post_softcap:
             unary_logits = mx.tanh(unary_logits / post_softcap) * post_softcap
 
-        top_k = self.top_k
-        candidates = mx.argpartition(unary_logits, -top_k, axis=-1)[..., -top_k:]
-        unary = mx.take_along_axis(unary_logits, candidates, axis=-1)
+        top_k = min(eff_top_k, vocab_lim)
+        local_cands = mx.argpartition(unary_logits, -top_k, axis=-1)[..., -top_k:]
+        unary = mx.take_along_axis(unary_logits, local_cands, axis=-1)
+        candidates = shortlist_ids[local_cands] if shortlist_ids is not None else local_cands
         h_proj = self.hidden_projection(hidden).astype(mx.float32)
 
         predecessor = anchor_ids
@@ -495,7 +506,30 @@ class DFlash2DraftModel(nn.Module):
         self.lm_head: Optional[nn.Module] = None
         self.head_dtype: mx.Dtype = mx.bfloat16
         self.valid_vocab_size: Optional[int] = codebook_vocab
-        self._draft_head_cache: dict[tuple[int, int], nn.Module] = {}
+        self._draft_head_cache: dict[tuple[int, int, int], nn.Module] = {}
+        self.shortlist_ids: Optional[mx.array] = None
+
+    def apply_shortlist(
+        self,
+        tokenizer: Any,
+        *,
+        target_size: int = 49152,
+        lm_head: Optional[nn.Module] = None,
+    ) -> int:
+        """Enable lossless bilingual shortlist (48K draft head vs full 200K target verify)."""
+        if target_size <= 0 or target_size >= self.candidate_selector.vocab_size:
+            self.shortlist_ids = None
+            return self.candidate_selector.vocab_size
+        from .shortlist import build_bilingual_shortlist, slice_lm_head_for_shortlist
+
+        ids_np = build_bilingual_shortlist(
+            tokenizer, self.candidate_selector.vocab_size, target_size=int(target_size)
+        )
+        self.shortlist_ids = mx.array(ids_np, dtype=mx.int32)
+        mx.eval(self.shortlist_ids)
+        if lm_head is not None:
+            self.lm_head = slice_lm_head_for_shortlist(lm_head, self.shortlist_ids)
+        return int(self.shortlist_ids.shape[0])
 
     def bind(
         self, target_model: Any, draft_head_bits: Optional[int] = None
@@ -504,24 +538,28 @@ class DFlash2DraftModel(nn.Module):
         self.head_dtype = target_model.model.embed_norm.weight.dtype
         target_head = target_model.lm_head
         target_bits = getattr(target_head, "bits", None)
-        if (
-            draft_head_bits is not None
-            and draft_head_bits > 0
-            and draft_head_bits != target_bits
-        ):
-            cache_key = (id(target_head), int(draft_head_bits))
-            qhead = self._draft_head_cache.get(cache_key)
-            if qhead is None:
+        sl_size = int(self.shortlist_ids.shape[0]) if self.shortlist_ids is not None else 0
+        eff_bits = int(draft_head_bits) if (draft_head_bits is not None and draft_head_bits > 0) else 0
+
+        cache_key = (id(target_head), eff_bits, sl_size)
+        cached = self._draft_head_cache.get(cache_key)
+        if cached is not None:
+            self.lm_head = cached
+        else:
+            head_mod = target_head
+            if eff_bits > 0 and eff_bits != target_bits:
                 from .loader import _requantize_linear
 
-                qhead = _requantize_linear(
-                    target_head, bits=int(draft_head_bits), group_size=64
-                )
-                mx.eval(qhead.parameters())
-                self._draft_head_cache[cache_key] = qhead
-            self.lm_head = qhead
-        else:
-            self.lm_head = target_head
+                head_mod = _requantize_linear(target_head, bits=eff_bits, group_size=64)
+                mx.eval(head_mod.parameters())
+            if self.shortlist_ids is not None:
+                from .shortlist import slice_lm_head_for_shortlist
+
+                head_mod = slice_lm_head_for_shortlist(head_mod, self.shortlist_ids)
+            if head_mod is not target_head:
+                self._draft_head_cache[cache_key] = head_mod
+            self.lm_head = head_mod
+
         unpadded = target_model.config.unpadded_vocab_size or target_model.config.vocab_size
         self.valid_vocab_size = min(self.candidate_selector.vocab_size, int(unpadded))
         return self
@@ -594,6 +632,7 @@ class DFlash2DraftModel(nn.Module):
             softcap_mode=self.config.selector_softcap_mode,
             valid_vocab_size=self.valid_vocab_size,
             return_greedy_probs=return_greedy_probs,
+            shortlist_ids=self.shortlist_ids,
         )
 
 

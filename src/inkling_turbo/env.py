@@ -186,6 +186,16 @@ class Settings:
     prefix_cache_max_gib: float = 2.0
     global_kv_mode: str = "k8v4"
     global_kv_sparse_budget: int = 4096
+    swa_kv_dtype: str = "bf16"
+    serving_mode: str = "solo_turbo"  # "solo_turbo" | "multi_user"
+    max_batch_size: int = 0  # 0 = auto from hardware_profile
+    kv_pool_gib: float = 0.0  # 0 = auto from hardware_profile
+    coalesce_window_ms: int = 40  # 0..3000 ms
+    prefill_token_budget: int = 0  # 0 = auto
+    disk_kv_cache: bool = False
+    disk_kv_max_gib: float = 8.0
+    draft_shortlist_size: int = 0  # 0 = full 200K, 49152 = 48K lossless bilingual shortlist
+    draft_max_ctx: int = 32768  # 0 = unlimited
 
     @classmethod
     def load(cls, env_file: Optional[Path | str] = None) -> "Settings":
@@ -276,6 +286,16 @@ class Settings:
             prefix_cache_max_gib=_get_float("INKLING_PREFIX_CACHE_MAX_GIB", 2.0, dotenv),
             global_kv_mode=_get_str("INKLING_GLOBAL_KV_MODE", "k8v4", dotenv),
             global_kv_sparse_budget=_get_int("INKLING_GLOBAL_KV_SPARSE_BUDGET", 4096, dotenv),
+            swa_kv_dtype=_get_str("INKLING_SWA_KV_DTYPE", "bf16", dotenv),
+            serving_mode=_get_str("INKLING_SERVING_MODE", "solo_turbo", dotenv),
+            max_batch_size=_get_int("INKLING_MAX_BATCH_SIZE", 0, dotenv),
+            kv_pool_gib=_get_float("INKLING_KV_POOL_GIB", 0.0, dotenv),
+            coalesce_window_ms=_get_int("INKLING_COALESCE_WINDOW_MS", 40, dotenv),
+            prefill_token_budget=_get_int("INKLING_PREFILL_TOKEN_BUDGET", 0, dotenv),
+            disk_kv_cache=_get_bool("INKLING_DISK_KV_CACHE", False, dotenv),
+            disk_kv_max_gib=_get_float("INKLING_DISK_KV_MAX_GIB", 8.0, dotenv),
+            draft_shortlist_size=_get_int("INKLING_DRAFT_SHORTLIST_SIZE", 0, dotenv),
+            draft_max_ctx=_get_int("INKLING_DRAFT_MAX_CTX", 32768, dotenv),
         )
 
     def to_runtime_config(self) -> RuntimeConfig:
@@ -296,6 +316,7 @@ class Settings:
             varloop_max_passes=self.varloop_max_passes,
             global_kv_mode=self.global_kv_mode,
             global_kv_sparse_budget=self.global_kv_sparse_budget,
+            swa_kv_dtype=self.swa_kv_dtype,
         )
 
     def summary_dict(self) -> dict[str, Any]:
@@ -339,6 +360,16 @@ class Settings:
             "vision_max_side": self.vision_max_side,
             "prefix_cache": self.prefix_cache,
             "prefix_cache_max_gib": self.prefix_cache_max_gib,
+            "serving_mode": self.serving_mode,
+            "max_batch_size": self.max_batch_size,
+            "kv_pool_gib": self.kv_pool_gib,
+            "coalesce_window_ms": self.coalesce_window_ms,
+            "prefill_token_budget": self.prefill_token_budget,
+            "disk_kv_cache": self.disk_kv_cache,
+            "disk_kv_max_gib": self.disk_kv_max_gib,
+            "swa_kv_dtype": self.swa_kv_dtype,
+            "draft_shortlist_size": self.draft_shortlist_size,
+            "draft_max_ctx": self.draft_max_ctx,
         }
 
 

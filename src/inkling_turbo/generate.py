@@ -17,6 +17,7 @@ import mlx.core as mx
 import numpy as np
 
 from .cache import Inkling2Cache
+from .detokenizer import IncrementalDetokenizer, render_chat_prompt_fast
 from .dialect import extract_message_images
 from .loader import LoadedBundle
 from .prefix_cache import PrefixCacheManager, find_system_prefix_boundary
@@ -71,22 +72,13 @@ def render_chat_prompt(
     add_generation_prompt: bool = True,
     tools: Optional[list[dict[str, Any]]] = None,
 ) -> str:
-    env = jinja2.Environment(autoescape=False)
-    env.filters["tojson"] = lambda v, **kw: json.dumps(
-        v, ensure_ascii=False, **kw
-    )
-    env.globals["raise_exception"] = _raise_template_error
-    cleaned_template = _GEN_TAG_RE.sub("", chat_template)
-    tmpl = env.from_string(cleaned_template)
-    rendered = tmpl.render(
-        messages=messages,
+    return render_chat_prompt_fast(
+        chat_template,
+        messages,
         reasoning_effort=reasoning_effort,
-        tools=tools or None,
+        add_generation_prompt=add_generation_prompt,
+        tools=tools,
     )
-    if add_generation_prompt:
-        is_none = str(reasoning_effort).strip().lower() in ("none", "0", "0.0", "off", "false")
-        rendered += MODEL_ROLE_PREFIX if (is_none and not tools) else "<|message_model|>"
-    return rendered
 
 
 def sample_next_token(
@@ -320,18 +312,22 @@ def stream_generate(
     allow_local_image_paths: bool = False,
     prefix_cache: Optional[PrefixCacheManager] = None,
     on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
+    precomputed_prompt: Optional[tuple[list[int], Optional[mx.array]]] = None,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (token_id, text_piece, final_result_or_none) with async-pipelined MLX decode."""
     mx.clear_cache()
     mx.reset_peak_memory()
-    prompt_ids, image_embeds = prepare_multimodal_prompt(
-        bundle,
-        messages,
-        reasoning_effort=reasoning_effort,
-        tools=tools,
-        vision_max_side=vision_max_side,
-        allow_local_image_paths=allow_local_image_paths,
-    )
+    if precomputed_prompt is not None:
+        prompt_ids, image_embeds = precomputed_prompt
+    else:
+        prompt_ids, image_embeds = prepare_multimodal_prompt(
+            bundle,
+            messages,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            vision_max_side=vision_max_side,
+            allow_local_image_paths=allow_local_image_paths,
+        )
     if max_context is not None:
         if len(prompt_ids) >= max_context:
             raise ValueError(
@@ -430,7 +426,9 @@ def stream_generate(
 
     prefill_time = t_first - t_start
     generated_ids: list[int] = []
-    emitted_len = 0
+    detok = IncrementalDetokenizer(
+        bundle.tokenizer, skip_special_tokens=skip_special_tokens
+    )
     decode_start = t_first
 
     curr_tok = first_tok
@@ -451,19 +449,16 @@ def stream_generate(
             break
 
         generated_ids.append(tok_id)
-        decoded_so_far = bundle.tokenizer.decode(
-            generated_ids, skip_special_tokens=skip_special_tokens
-        )
-        if "\ufffd" in decoded_so_far[emitted_len:]:
-            piece = ""
-        else:
-            piece = decoded_so_far[emitted_len:]
-            emitted_len = len(decoded_so_far)
+        piece = detok.add_token(tok_id)
         yield tok_id, piece, None
 
         if next_tok is None:
             break
         curr_tok = next_tok
+
+    tail_piece = detok.flush()
+    if tail_piece:
+        yield generated_ids[-1] if generated_ids else -1, tail_piece, None
 
     mx.synchronize()
     t_end = time.perf_counter()

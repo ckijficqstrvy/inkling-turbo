@@ -25,6 +25,18 @@ struct ServerConfig: Codable, Equatable {
     var visionMaxSide: Int
     var prefixCache: Bool
     var prefixCacheMaxGib: Double
+    var servingMode: String
+    var maxBatchSize: Int
+    var kvPoolGib: Double
+    var coalesceWindowMs: Int
+    var prefillTokenBudget: Int
+    var swaKvDtype: String
+    var diskKvCache: Bool
+    var diskKvMaxGib: Double
+    var draftShortlistSize: Int
+    var draftMaxCtx: Int
+    var perUserMaxConcurrent: Int
+    var perUserRpm: Int
     var enginePort: Int
     var keepAwake: Bool
 
@@ -42,6 +54,18 @@ struct ServerConfig: Codable, Equatable {
         case visionMaxSide = "vision_max_side"
         case prefixCache = "prefix_cache"
         case prefixCacheMaxGib = "prefix_cache_max_gib"
+        case servingMode = "serving_mode"
+        case maxBatchSize = "max_batch_size"
+        case kvPoolGib = "kv_pool_gib"
+        case coalesceWindowMs = "coalesce_window_ms"
+        case prefillTokenBudget = "prefill_token_budget"
+        case swaKvDtype = "swa_kv_dtype"
+        case diskKvCache = "disk_kv_cache"
+        case diskKvMaxGib = "disk_kv_max_gib"
+        case draftShortlistSize = "draft_shortlist_size"
+        case draftMaxCtx = "draft_max_ctx"
+        case perUserMaxConcurrent = "per_user_max_concurrent"
+        case perUserRpm = "per_user_rpm"
         case draftModel = "draft_model"
         case maxContext = "max_context"
         case chunkSize = "chunk_size"
@@ -96,6 +120,18 @@ struct ServerConfig: Codable, Equatable {
         visionMaxSide = try c.decodeIfPresent(Int.self, forKey: .visionMaxSide) ?? 1280
         prefixCache = try c.decodeIfPresent(Bool.self, forKey: .prefixCache) ?? true
         prefixCacheMaxGib = try c.decodeIfPresent(Double.self, forKey: .prefixCacheMaxGib) ?? 2.0
+        servingMode = try c.decodeIfPresent(String.self, forKey: .servingMode) ?? "solo_turbo"
+        maxBatchSize = try c.decodeIfPresent(Int.self, forKey: .maxBatchSize) ?? 0
+        kvPoolGib = try c.decodeIfPresent(Double.self, forKey: .kvPoolGib) ?? 0.0
+        coalesceWindowMs = try c.decodeIfPresent(Int.self, forKey: .coalesceWindowMs) ?? 40
+        prefillTokenBudget = try c.decodeIfPresent(Int.self, forKey: .prefillTokenBudget) ?? 0
+        swaKvDtype = try c.decodeIfPresent(String.self, forKey: .swaKvDtype) ?? "bf16"
+        diskKvCache = try c.decodeIfPresent(Bool.self, forKey: .diskKvCache) ?? false
+        diskKvMaxGib = try c.decodeIfPresent(Double.self, forKey: .diskKvMaxGib) ?? 8.0
+        draftShortlistSize = try c.decodeIfPresent(Int.self, forKey: .draftShortlistSize) ?? 0
+        draftMaxCtx = try c.decodeIfPresent(Int.self, forKey: .draftMaxCtx) ?? 32768
+        perUserMaxConcurrent = try c.decodeIfPresent(Int.self, forKey: .perUserMaxConcurrent) ?? 0
+        perUserRpm = try c.decodeIfPresent(Int.self, forKey: .perUserRpm) ?? 0
         enginePort = try c.decode(Int.self, forKey: .enginePort)
         keepAwake = try c.decode(Bool.self, forKey: .keepAwake)
         gatewayEnabled = try c.decode(Bool.self, forKey: .gatewayEnabled)
@@ -110,8 +146,12 @@ struct ServerConfig: Codable, Equatable {
 
     var estimatedMemoryGiB: Double {
         let baseGiB: Double = denseBits <= 4 ? 11.08 : 15.8
-        let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : 0.42) : 0.0
         let visionGiB: Double = vision ? 0.35 : 0.0
+        if servingMode == "multi_user" {
+            let poolGiB: Double = kvPoolGib > 0 ? kvPoolGib : 3.8
+            return baseGiB + visionGiB + poolGiB
+        }
+        let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : (draftShortlistSize > 0 ? 0.25 : 0.42)) : 0.0
         // 8 Global KV visits x 8 kv_heads: FP16 = 512 B/tok/head (~8.0 GiB @256K), k8v4 = 196 B/tok/head (~3.06 GiB @256K) + 0.125 GiB page bounds
         let bytesPerTokHead: Double = globalKv == "k8v4" ? 196.0 : 512.0
         let sparseMetaGiB: Double = (globalKv == "k8v4" && globalKvSparseBudget > 0) ? (Double(maxContext) / 262144.0 * 0.125) : 0.0
@@ -122,7 +162,7 @@ struct ServerConfig: Codable, Equatable {
 
 struct EngineActiveRequest: Codable {
     let id: String
-    let startedAt: Double
+    let startedAt: Double?
     let generatedTokens: Int
     let reasoningEffort: String?
 
@@ -131,6 +171,32 @@ struct EngineActiveRequest: Codable {
         case startedAt = "started_at"
         case generatedTokens = "generated_tokens"
         case reasoningEffort = "reasoning_effort"
+    }
+}
+
+struct EngineSchedulerTelemetry: Codable {
+    let servingMode: String?
+    let maxBatchSize: Int?
+    let activeBatch: Int?
+    let prefilling: Int?
+    let queueDepth: Int?
+    let kvPoolUtilization: Double?
+    let singleFlightSavesTotal: Int?
+    let preemptionsTotal: Int?
+    let cancelledTotal: Int?
+    let coalescedBatchesTotal: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case prefilling
+        case servingMode = "serving_mode"
+        case maxBatchSize = "max_batch_size"
+        case activeBatch = "active_batch"
+        case queueDepth = "queue_depth"
+        case kvPoolUtilization = "kv_pool_utilization"
+        case singleFlightSavesTotal = "single_flight_saves_total"
+        case preemptionsTotal = "preemptions_total"
+        case cancelledTotal = "cancelled_total"
+        case coalescedBatchesTotal = "coalesced_batches_total"
     }
 }
 
@@ -174,9 +240,12 @@ struct EngineHealth: Codable {
     let status: String
     let service: String?
     let loaded: Bool
+    let servingMode: String?
+    let maxBatchSize: Int?
     let busy: Bool
     let currentPhase: String
     let activeRequest: EngineActiveRequest?
+    let scheduler: EngineSchedulerTelemetry?
     let uptimeS: Double
     let weightsGib: Double
     let draftGib: Double
@@ -192,7 +261,9 @@ struct EngineHealth: Codable {
     let stats: EngineStats
 
     enum CodingKeys: String, CodingKey {
-        case status, service, loaded, busy, stats
+        case status, service, loaded, busy, stats, scheduler
+        case servingMode = "serving_mode"
+        case maxBatchSize = "max_batch_size"
         case currentPhase = "current_phase"
         case activeRequest = "active_request"
         case uptimeS = "uptime_s"

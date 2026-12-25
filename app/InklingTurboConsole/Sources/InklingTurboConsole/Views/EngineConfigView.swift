@@ -14,6 +14,7 @@ struct EngineConfigView: View {
                 headerSection
 
                 if let binding = cfgBinding {
+                    servingModeMasterSwitch(cfg: binding)
                     presetBar(cfg: binding)
                     mountSection(cfg: binding)
                     quantAndDraftSection(cfg: binding)
@@ -61,6 +62,128 @@ struct EngineConfigView: View {
                     .clipShape(Capsule())
             }
         }
+    }
+
+    private func servingModeMasterSwitch(cfg: Binding<ServerConfig>) -> some View {
+        let isMulti = cfg.wrappedValue.servingMode == "multi_user"
+        let ramGb = store.status?.hardware.ramTotalGb ?? 24.0
+        let autoBatchHint = ramGb <= 32 ? "Auto (4 併發 · 24G 安全)" : (ramGb <= 104 ? "Auto (16 併發)" : (ramGb <= 160 ? "Auto (16 併發)" : "Auto (24 併發 · 15×256K)"))
+        return GroupBox("主模式開關（單人極速 vs 多人高併發共用）") {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 12) {
+                    modeCard(
+                        icon: "bolt.fill",
+                        title: "單人極速使用（Solo Turbo）",
+                        subtitle: "獨佔 GPU · DFlash 2 投機解碼 + 48K 雙語短表 + M=16 無損驗證 · 最高單流速度",
+                        isSelected: !isMulti,
+                        tint: .blue
+                    ) {
+                        var c = cfg.wrappedValue
+                        c.servingMode = "solo_turbo"
+                        cfg.wrappedValue = c
+                    }
+
+                    modeCard(
+                        icon: "person.3.fill",
+                        title: "多人共用（Multi-User 高併發）",
+                        subtitle: "連續批次 + 64-tok Paged k8v4 + 0-Copy Radix 前綴共享 + Single-Flight 去重 + 抗隊頭阻塞",
+                        isSelected: isMulti,
+                        tint: .green
+                    ) {
+                        var c = cfg.wrappedValue
+                        c.servingMode = "multi_user"
+                        c.globalKv = "k8v4"
+                        c.prefixCache = true
+                        cfg.wrappedValue = c
+                    }
+                }
+
+                if isMulti {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("同時批次上限 (Slots)")
+                                .frame(width: 150, alignment: .leading)
+                            Picker("", selection: cfg.maxBatchSize) {
+                                Text(autoBatchHint).tag(0)
+                                Text("4").tag(4)
+                                Text("8").tag(8)
+                                Text("16").tag(16)
+                                Text("24").tag(24)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 420)
+                        }
+
+                        HStack {
+                            Text("多人聚合視窗 (Coalesce)")
+                                .frame(width: 150, alignment: .leading)
+                            Picker("", selection: cfg.coalesceWindowMs) {
+                                Text("即時 0ms").tag(0)
+                                Text("40ms (推薦)").tag(40)
+                                Text("200ms").tag(200)
+                                Text("1 秒").tag(1000)
+                                Text("3 秒").tag(3000)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(maxWidth: 420)
+                        }
+
+                        HStack(spacing: 24) {
+                            HStack {
+                                Text("SWA 滑窗 KV 格式")
+                                    .frame(width: 150, alignment: .leading)
+                                Picker("", selection: cfg.swaKvDtype) {
+                                    Text("BF16 (原精準)").tag("bf16")
+                                    Text("INT8 (省 50% 顯存)").tag("int8")
+                                }
+                                .pickerStyle(.segmented)
+                                .frame(width: 260)
+                            }
+
+                            Toggle("啟用 SSD L2 前綴冷快取（\(String(format: "%.0f", cfg.wrappedValue.diskKvMaxGib)) GiB）", isOn: cfg.diskKvCache)
+                        }
+
+                        Text("多人模式會自動依本機記憶體（\(String(format: "%.0f", ramGb)) GB）配置安全 Paged KV 池、Single-Flight 前綴去重、公平排隊與客戶端斷線秒停。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(.top, 4)
+        }
+    }
+
+    private func modeCard(
+        icon: String,
+        title: String,
+        subtitle: String,
+        isSelected: Bool,
+        tint: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: icon)
+                    .font(.title2)
+                    .foregroundStyle(isSelected ? tint : .secondary)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.callout.bold())
+                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(isSelected ? tint.opacity(0.14) : Color.primary.opacity(0.04))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .stroke(isSelected ? tint : Color.secondary.opacity(0.25), lineWidth: isSelected ? 1.8 : 1)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
     }
 
     private func presetBar(cfg: Binding<ServerConfig>) -> some View {
@@ -421,6 +544,30 @@ struct EngineConfigView: View {
                         }
                         .pickerStyle(.segmented)
                         .frame(width: 290)
+                    }
+
+                    HStack(spacing: 24) {
+                        HStack {
+                            Text("無損雙語短表")
+                                .frame(width: 145, alignment: .leading)
+                            Picker("", selection: cfg.draftShortlistSize) {
+                                Text("完整 200K").tag(0)
+                                Text("48K 雙語極速").tag(49152)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 230)
+                        }
+
+                        HStack {
+                            Text("長文自動退讓")
+                            Picker("", selection: cfg.draftMaxCtx) {
+                                Text("32K (推薦)").tag(32768)
+                                Text("64K").tag(65536)
+                                Text("不限").tag(0)
+                            }
+                            .pickerStyle(.segmented)
+                            .frame(width: 210)
+                        }
                     }
 
                     HStack(spacing: 20) {

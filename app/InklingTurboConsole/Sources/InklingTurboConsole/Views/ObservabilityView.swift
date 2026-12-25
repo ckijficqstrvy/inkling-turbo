@@ -101,6 +101,20 @@ struct ObservabilityView: View {
                 sub: String(format: "最近接受率 %.1f%% · 1-tok退回 %d", (st?.lastAcceptRate ?? 0.0) * 100.0, st?.fallback1TokTokens ?? 0),
                 tint: .indigo
             )
+            if let sc = h?.scheduler {
+                let isMulti = (sc.servingMode ?? "solo_turbo") == "multi_user"
+                let utilPct = (sc.kvPoolUtilization ?? 0.0) * 100.0
+                kpiCard(
+                    title: isMulti ? "多人併發排程器（Multi-User）" : "推論排程模式（Solo Turbo）",
+                    value: isMulti
+                        ? "Batch \(sc.activeBatch ?? 0)/\(sc.maxBatchSize ?? 1) · Q \(sc.queueDepth ?? 0)"
+                        : "單人極速 (B=1)",
+                    sub: isMulti
+                        ? String(format: "KV池 %.0f%% · 去重省 %d · 取消 %d · 搶佔 %d", utilPct, sc.singleFlightSavesTotal ?? 0, sc.cancelledTotal ?? 0, sc.preemptionsTotal ?? 0)
+                        : String(format: "排隊 %d · 取消 %d", sc.queueDepth ?? 0, sc.cancelledTotal ?? 0),
+                    tint: isMulti ? .mint : .blue
+                )
+            }
             prefixCacheCard(eng: eng, pc: h?.prefixCache)
         }
     }

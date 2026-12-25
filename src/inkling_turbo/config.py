@@ -202,4 +202,5 @@ class RuntimeConfig:
     capture_target_layers: tuple[int, ...] = ()
     global_kv_mode: str = "fp16"
     global_kv_sparse_budget: int = 0
+    swa_kv_dtype: str = "bf16"
     profile: bool = False

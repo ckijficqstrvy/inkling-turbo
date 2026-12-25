@@ -60,6 +60,23 @@ from .kernels.moe import (
     route_decode,
     softcapped_swiglu_fused,
 )
+from .kernels.paged_kv import (
+    batched_attn_prep_1tok,
+    batched_dynamic_conv_pool_1tok,
+    batched_paged_k8v4_decode_gated,
+    batched_ring_decode_attention_1pass_gated,
+    batched_ring_write_1tok,
+    batched_short_conv_pool_1tok,
+    batched_swa_sconv_attn_prep_pool_1tok,
+    conv_state_pool_write_slot_inplace,
+    paged_k8v4_dequantize,
+    paged_k8v4_quantize_and_write,
+    paged_k8v4_update_bounds,
+    paged_prefill_attention_k8v4_gated,
+    ring_extract_ordered,
+    ring_write_chunk_inplace,
+)
+from .paged_cache import PagedBatchContext
 
 
 def _rup(a: int, m: int) -> int:
@@ -819,7 +836,7 @@ class Attention(nn.Module):
                 )
             return self.o_proj(out)
 
-        if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length <= 8 and self.head_dim == 128:
+        if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length <= 16 and self.head_dim == 128:
             k_q, k_s, v_q, v_s = kv.update_k8v4(k, v)
             if (
                 kv.sparse_budget > 0
@@ -990,6 +1007,354 @@ class Attention(nn.Module):
         out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
         gate = mx.sigmoid(y[..., o1:o2].astype(mx.float32))
         out = (out.astype(mx.float32) * gate).astype(x.dtype)
+        return self.o_proj(out)
+
+    def _call_paged(
+        self,
+        x: mx.array,
+        key_input: Optional[mx.array],
+        value_input: Optional[mx.array],
+        ctx: PagedBatchContext,
+        visit: int,
+    ) -> mx.array:
+        """Zero-copy batched decode (B>=1, L=1) and paged chunked prefill (B=1, L>=1)."""
+        if not self.fused:
+            self.fuse()
+        b, length, _ = x.shape
+        cfg = self.config
+        pool = ctx.pool
+        nq, ng, nr, ns, nk, nv = self._sizes
+        o1 = nq
+        o2 = o1 + ng
+        o3 = o2 + nr
+        os = o3 + ns
+        o4 = os + nk
+        same = (key_input is None or key_input is x) and (
+            value_input is None or value_input is x
+        )
+        if same:
+            y = self.qkvrg_proj(x)
+            key_in = val_in = x
+        else:
+            y = self._rows(x, 0, os)
+            key_in, val_in = key_input, value_input
+
+        log_scaling = (
+            (cfg.log_scaling_alpha, cfg.log_scaling_n_floor)
+            if not self.is_sliding and cfg.log_scaling_n_floor is not None
+            else None
+        )
+        k_conv_pool = pool.conv_pools[visit][0]
+        v_conv_pool = pool.conv_pools[visit][1]
+
+        if ctx.mode == "decode":
+            assert length == 1
+            assert ctx.slot_ids is not None
+            if self.is_sliding:
+                swa_id = pool.visit_to_swa[visit]
+                k_raw = None if same else self._rows(key_in, os, o4)
+                v_raw = None if same else self._rows(val_in, o4, o4 + nv)
+                q, k, v, r, _ = batched_swa_sconv_attn_prep_pool_1tok(
+                    y,
+                    k_raw,
+                    v_raw,
+                    k_conv_pool,
+                    self.k_sconv.conv.weight,
+                    v_conv_pool,
+                    self.v_sconv.conv.weight,
+                    self.q_scale,
+                    self.rel_scale,
+                    ctx.slot_ids,
+                    o2,
+                    self.n_heads,
+                    self.n_kv,
+                    cfg.d_rel,
+                    cfg.qk_l2_clip_threshold,
+                    cfg.rel_l2_clip_threshold,
+                    cfg.rms_norm_eps,
+                    o_k=os,
+                    o_v=o4,
+                )
+                ks_p = pool.swa_k_s[swa_id] if pool.swa_k_s is not None else None
+                vs_p = pool.swa_v_s[swa_id] if pool.swa_v_s is not None else None
+                assert ctx.ring_write_pos is not None and ctx.ring_slot_meta is not None
+                dep_w = batched_ring_write_1tok(
+                    pool.swa_k[swa_id],
+                    pool.swa_v[swa_id],
+                    k,
+                    v,
+                    ctx.slot_ids,
+                    ctx.ring_write_pos,
+                    k_s_pool=ks_p,
+                    v_s_pool=vs_p,
+                )
+                out = batched_ring_decode_attention_1pass_gated(
+                    q,
+                    pool.swa_k[swa_id],
+                    pool.swa_v[swa_id],
+                    r,
+                    self._rel_table(x.dtype),
+                    y,
+                    ctx.ring_slot_meta,
+                    pool.window,
+                    o1,
+                    o3,
+                    dep_w,
+                    k_s_pool=ks_p,
+                    v_s_pool=vs_p,
+                )
+                return self.o_proj(out)
+
+            # Global visit batched paged k8v4 decode
+            glob_id = pool.visit_to_global[visit]
+            k_raw = y[..., os:o4] if same else self._rows(key_in, os, o4)
+            v_raw = y[..., o4 : o4 + nv] if same else self._rows(val_in, o4, o4 + nv)
+            dyn_k = self.k_sconv.weight_proj(key_in).astype(mx.float32)
+            dyn_v = self.v_sconv.weight_proj(val_in).astype(mx.float32)
+            k_c = batched_dynamic_conv_pool_1tok(
+                k_raw, k_conv_pool, self.k_sconv.static_weight, dyn_k, self.k_sconv.num_heads, ctx.slot_ids
+            )
+            v_c = batched_dynamic_conv_pool_1tok(
+                v_raw, v_conv_pool, self.v_sconv.static_weight, dyn_v, self.v_sconv.num_heads, ctx.slot_ids
+            )
+            assert (
+                ctx.seq_offsets is not None
+                and ctx.write_pages is not None
+                and ctx.write_slots is not None
+                and ctx.block_table is not None
+                and ctx.seq_lens_after is not None
+            )
+            q, k, v, r = batched_attn_prep_1tok(
+                y,
+                k_c,
+                v_c,
+                self.q_scale,
+                self.rel_scale,
+                o2,
+                self.n_heads,
+                self.n_kv,
+                cfg.d_rel,
+                cfg.qk_l2_clip_threshold,
+                cfg.rel_l2_clip_threshold,
+                cfg.rms_norm_eps,
+                offsets=ctx.seq_offsets,
+                log_scaling=log_scaling,
+            )
+            dep_g = paged_k8v4_quantize_and_write(
+                k,
+                v,
+                pool.global_k_q[glob_id],
+                pool.global_k_s[glob_id],
+                pool.global_v_q[glob_id],
+                pool.global_v_s[glob_id],
+                pool.global_p_min[glob_id],
+                pool.global_p_max[glob_id],
+                ctx.write_pages,
+                ctx.write_slots,
+                update_bounds=True,
+            )
+            out = batched_paged_k8v4_decode_gated(
+                q,
+                pool.global_k_q[glob_id],
+                pool.global_k_s[glob_id],
+                pool.global_v_q[glob_id],
+                pool.global_v_s[glob_id],
+                pool.global_p_min[glob_id],
+                pool.global_p_max[glob_id],
+                ctx.block_table,
+                ctx.seq_lens_after,
+                ctx.max_seq_len,
+                pool.sparse_budget,
+                r,
+                self._rel_table(x.dtype),
+                y,
+                o1,
+                o3,
+                dep_g,
+            )
+            return self.o_proj(out)
+
+        # ---- Prefill mode (B = 1, L >= 1) ----
+        assert b == 1
+        slot_id = ctx.prefill_slot_id
+        start_pos = ctx.prefill_start_pos
+        total_len = start_pos + length
+
+        k_raw = y[..., os:o4] if same else self._rows(key_in, os, o4)
+        v_raw = y[..., o4 : o4 + nv] if same else self._rows(val_in, o4, o4 + nv)
+        k_st = k_conv_pool[slot_id : slot_id + 1]
+        v_st = v_conv_pool[slot_id : slot_id + 1]
+        if self.is_sliding:
+            k_c, k_ns = short_conv(k_raw, k_st, self.k_sconv.conv.weight)
+            v_c, v_ns = short_conv(v_raw, v_st, self.v_sconv.conv.weight)
+        else:
+            dyn_k = self.k_sconv.weight_proj(key_in).astype(mx.float32)
+            dyn_v = self.v_sconv.weight_proj(val_in).astype(mx.float32)
+            k_c, k_ns = dynamic_conv(k_raw, k_st, self.k_sconv.static_weight, dyn_k, self.k_sconv.num_heads)
+            v_c, v_ns = dynamic_conv(v_raw, v_st, self.v_sconv.static_weight, dyn_v, self.v_sconv.num_heads)
+        ctx.pending_deps.append(conv_state_pool_write_slot_inplace(k_conv_pool, slot_id, k_ns))
+        ctx.pending_deps.append(conv_state_pool_write_slot_inplace(v_conv_pool, slot_id, v_ns))
+
+        q, k, v, r = attn_prep(
+            y,
+            k_c,
+            v_c,
+            self.q_scale,
+            self.rel_scale,
+            o2,
+            self.n_heads,
+            self.n_kv,
+            cfg.d_rel,
+            cfg.qk_l2_clip_threshold,
+            cfg.rel_l2_clip_threshold,
+            cfg.rms_norm_eps,
+            offset=start_pos,
+            log_scaling=log_scaling,
+        )
+
+        if not self.is_sliding:
+            glob_id = pool.visit_to_global[visit]
+            assert (
+                ctx.write_pages is not None
+                and ctx.write_slots is not None
+                and ctx.touched_phys_pages is not None
+                and ctx.touched_valid_lens is not None
+                and ctx.block_table is not None
+            )
+            dep_w = paged_k8v4_quantize_and_write(
+                k,
+                v,
+                pool.global_k_q[glob_id],
+                pool.global_k_s[glob_id],
+                pool.global_v_q[glob_id],
+                pool.global_v_s[glob_id],
+                pool.global_p_min[glob_id],
+                pool.global_p_max[glob_id],
+                ctx.write_pages,
+                ctx.write_slots,
+                update_bounds=False,
+            )
+            dep_b = paged_k8v4_update_bounds(
+                pool.global_k_q[glob_id],
+                pool.global_k_s[glob_id],
+                pool.global_p_min[glob_id],
+                pool.global_p_max[glob_id],
+                ctx.touched_phys_pages,
+                ctx.touched_valid_lens,
+                dep_w,
+            )
+            ctx.pending_deps.append(dep_b)
+            nax_prev_limit = 32768 if pool.num_pages < 2048 else 65536
+            if length >= 16 and start_pos <= nax_prev_limit and self.head_dim == 128 and nax_available():
+                if start_pos == 0:
+                    k_fp, v_fp = k, v
+                else:
+                    pk, pv = paged_k8v4_dequantize(
+                        pool.global_k_q[glob_id],
+                        pool.global_k_s[glob_id],
+                        pool.global_v_q[glob_id],
+                        pool.global_v_s[glob_id],
+                        ctx.block_table,
+                        start_pos,
+                        x.dtype,
+                        dep_tok=dep_w,
+                    )
+                    k_fp = mx.concatenate([pk, k], axis=2)
+                    v_fp = mx.concatenate([pv, v], axis=2)
+                sinks_2d = y[..., o3:os].transpose(0, 2, 1)
+                rel_logits = (r @ self.rel_proj.astype(x.dtype)).transpose(0, 2, 1, 3)
+                out = band_attention_nax(
+                    q, k_fp, v_fp, rel_logits, sinks_2d, self.rel_extent, self.sliding
+                )
+                gate = mx.sigmoid(y[..., o1:o2].astype(mx.float32))
+                out = (
+                    out.transpose(0, 2, 1, 3).reshape(1, length, -1).astype(mx.float32) * gate
+                ).astype(x.dtype)
+                return self.o_proj(out)
+            out = paged_prefill_attention_k8v4_gated(
+                q,
+                pool.global_k_q[glob_id],
+                pool.global_k_s[glob_id],
+                pool.global_v_q[glob_id],
+                pool.global_v_s[glob_id],
+                ctx.block_table,
+                total_len,
+                r,
+                self._rel_table(x.dtype),
+                y,
+                o1,
+                o3,
+                dep_w,
+            )
+            return self.o_proj(out)
+
+        # SWA chunked prefill
+        swa_id = pool.visit_to_swa[visit]
+        ks_p = pool.swa_k_s[swa_id] if pool.swa_k_s is not None else None
+        vs_p = pool.swa_v_s[swa_id] if pool.swa_v_s is not None else None
+        if start_pos > 0:
+            n_hist = min(start_pos, pool.window)
+            oldest_hist = (start_pos % pool.window) if start_pos >= pool.window else 0
+            ek, ev = ring_extract_ordered(
+                pool.swa_k[swa_id],
+                pool.swa_v[swa_id],
+                slot_id,
+                n_hist,
+                oldest_hist,
+                pool.window,
+                x.dtype,
+                k_s_pool=ks_p,
+                v_s_pool=vs_p,
+            )
+            keep_ctx = min(n_hist, pool.window - 1)
+            k_att = mx.concatenate([ek[..., -keep_ctx:, :], k], axis=2)
+            v_att = mx.concatenate([ev[..., -keep_ctx:, :], v], axis=2)
+        else:
+            k_att, v_att = k, v
+
+        sinks_2d = y[..., o3:os].transpose(0, 2, 1)
+        rel_proj = self.rel_proj.astype(x.dtype)
+        if length >= 16 and self.head_dim == 128 and nax_available():
+            rel_logits = (r @ rel_proj).transpose(0, 2, 1, 3)
+            out = band_attention_nax(
+                q, k_att, v_att, rel_logits, sinks_2d, self.rel_extent, self.sliding
+            )
+            gate = mx.sigmoid(y[..., o1:o2].astype(mx.float32))
+            out = (
+                out.transpose(0, 2, 1, 3).reshape(1, length, -1).astype(mx.float32) * gate
+            ).astype(x.dtype)
+        else:
+            size = k_att.shape[2]
+            mask = banded_additive_mask(
+                r, rel_proj, size - length, size, self.sliding, self.rel_extent, shape_ref=k_att
+            )
+            mask = mx.concatenate([mask, sinks_2d[..., None].astype(mask.dtype)], axis=-1)
+            zeros = mx.zeros((1, self.n_kv, 1, self.head_dim), k_att.dtype)
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                mx.concatenate([k_att, zeros], axis=2),
+                mx.concatenate([v_att, zeros], axis=2),
+                scale=self.head_dim**-0.5,
+                mask=mask,
+            )
+            out = out.transpose(0, 2, 1, 3).reshape(1, length, -1)
+            gate = mx.sigmoid(y[..., o1:o2].astype(mx.float32))
+            out = (out.astype(mx.float32) * gate).astype(x.dtype)
+
+        # `guard=out` enforces read-before-write DAG ordering on `pool.swa_k/v[swa_id]`
+        dep_r = ring_write_chunk_inplace(
+            pool.swa_k[swa_id],
+            pool.swa_v[swa_id],
+            k,
+            v,
+            slot_id,
+            start_pos % pool.window,
+            pool.window,
+            k_s_pool=ks_p,
+            v_s_pool=vs_p,
+            guard=out,
+        )
+        ctx.pending_deps.append(dep_r)
         return self.o_proj(out)
 
 
@@ -1687,6 +2052,122 @@ class DecoderLayer(nn.Module):
             conv.advance(length)
         return out
 
+    def _call_paged(
+        self,
+        x: mx.array,
+        blocks: list[mx.array],
+        ctx: PagedBatchContext,
+        visit: int,
+        messages: Optional[mx.array],
+        norm_cache: Optional[NormCache],
+        moe_top_k: Optional[int] = None,
+        moe_top_p: Optional[float] = None,
+        moe_min_k: int = 2,
+    ) -> mx.array:
+        if not self.fused:
+            self.fuse()
+        b, length, h = x.shape
+        dtype = x.dtype
+        pool = ctx.pool
+
+        q_in, k_in, v_in = self._attention_inputs_fused(x, blocks, messages, norm_cache)
+        attn = self.self_attn._call_paged(q_in, k_in, v_in, ctx, visit)
+
+        attn_conv_pool = pool.conv_pools[visit][2]
+        mlp_conv_pool = pool.conv_pools[visit][3]
+        base_res = None if self.is_block_boundary else x
+
+        if ctx.mode == "decode":
+            assert ctx.slot_ids is not None
+            residual = batched_short_conv_pool_1tok(
+                attn,
+                attn_conv_pool,
+                self.attn_sconv.conv.weight,
+                ctx.slot_ids,
+                residual=base_res,
+                out_dtype=mx.float32,
+            )
+            if self.is_block_boundary:
+                blocks.append(x)
+        else:
+            slot_id = ctx.prefill_slot_id
+            a_st = attn_conv_pool[slot_id : slot_id + 1]
+            residual, a_ns = short_conv(
+                attn, a_st, self.attn_sconv.conv.weight, residual=base_res, out_dtype=mx.float32
+            )
+            ctx.pending_deps.append(conv_state_pool_write_slot_inplace(attn_conv_pool, slot_id, a_ns))
+            if self.is_block_boundary:
+                blocks.append(x)
+
+        if moe_top_k == 0:
+            return residual.astype(dtype)
+
+        if messages is None:
+            if norm_cache is not None:
+                hidden = depth_mix(
+                    norm_cache,
+                    blocks,
+                    self.mlp_input.query,
+                    last=residual,
+                    norm_weight=self.post_attention_layernorm.weight,
+                    out_dtype=dtype,
+                )["normed"][..., 0, :]
+            else:
+                _, normed = attention_residual(
+                    [*blocks, residual],
+                    self.mlp_input.query,
+                    norm_weight=self.post_attention_layernorm.weight,
+                    write_mixed=False,
+                    out_dtype=dtype,
+                )
+                hidden = normed[..., 0, :]
+        else:
+            if norm_cache is not None:
+                mixed = depth_mix(
+                    norm_cache,
+                    blocks,
+                    self.mlp_input.query,
+                    last=residual,
+                    write_mixed=True,
+                )["mixed"]
+            else:
+                mixed, _ = attention_residual(
+                    [*blocks, residual],
+                    self.mlp_input.query,
+                    write_mixed=True,
+                )
+            down, fg = self._gate_mlp
+            hidden = message_gates(
+                mixed.reshape(b * length, 1, h),
+                messages.reshape(b * length, 4, h),
+                3,
+                1,
+                down,
+                fg,
+                self.post_attention_layernorm.weight,
+            )[0].reshape(b, length, h)
+
+        mlp_out = self.mlp(
+            hidden, use_fused=True, top_k=moe_top_k, top_p=moe_top_p, min_k=moe_min_k
+        )
+        if ctx.mode == "decode":
+            assert ctx.slot_ids is not None
+            return batched_short_conv_pool_1tok(
+                mlp_out,
+                mlp_conv_pool,
+                self.mlp_sconv.conv.weight,
+                ctx.slot_ids,
+                residual=residual,
+                out_dtype=dtype,
+            )
+        slot_id = ctx.prefill_slot_id
+        m_st = mlp_conv_pool[slot_id : slot_id + 1]
+        out, m_ns = short_conv(
+            mlp_out, m_st, self.mlp_sconv.conv.weight, residual=residual, out_dtype=dtype
+        )
+        ctx.pending_deps.append(conv_state_pool_write_slot_inplace(mlp_conv_pool, slot_id, m_ns))
+        return out
+
 
 class TextModel(nn.Module):
     def __init__(self, config: TextConfig) -> None:
@@ -1971,6 +2452,117 @@ class TextModel(nn.Module):
             return normalized, [captures[i] for i in capture_layer_ids]
         return normalized, None
 
+    def forward_paged(
+        self,
+        ctx: PagedBatchContext,
+        input_ids: Optional[mx.array] = None,
+        inputs_embeds: Optional[mx.array] = None,
+        capture_layer_ids: Optional[tuple[int, ...]] = None,
+        runtime: Optional[RuntimeConfig] = None,
+    ) -> tuple[mx.array, Optional[list[mx.array]]]:
+        """Zero-copy batched decode / paged chunked prefill sharing 100% of weights."""
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("Specify exactly one of input_ids or inputs_embeds")
+        if not self._fused:
+            self.fuse()
+
+        requested = set(capture_layer_ids or ())
+        captures: dict[int, mx.array] = {}
+
+        if inputs_embeds is not None:
+            x = inputs_embeds
+            batch_size, seq_len = int(inputs_embeds.shape[0]), int(inputs_embeds.shape[1])
+        else:
+            assert input_ids is not None
+            x = self.embed(input_ids)
+            batch_size, seq_len = int(input_ids.shape[0]), int(input_ids.shape[1])
+
+        tokens = batch_size * seq_len
+        norm_cache = NormCache() if tokens <= 8 else None
+
+        blocks: list[mx.array] = []
+        bank: Optional[mx.array] = None
+        all_messages: Optional[mx.array] = None
+        prelude: Optional[mx.array] = None
+        prelude_blocks: list[mx.array] = []
+        visit_plan = self._get_visit_plan(runtime)
+
+        for visit, index in enumerate(self.layer_indices):
+            if self.loop is not None and index == self.loop.core_start:
+                if visit == index:
+                    prelude, prelude_blocks = x, blocks.copy()
+                else:
+                    prev_states = [*blocks[len(prelude_blocks) + 1 :], x]
+                    if tokens <= 64:
+                        queries = self.message_queries.reshape(-1, self.config.hidden_size)
+                        all_messages, _ = attention_residual(
+                            prev_states, queries, write_mixed=True
+                        )
+                        bank = None
+                    else:
+                        states = mx.stack(prev_states, axis=-2)
+                        bank = mx.fast.rms_norm(states.astype(mx.float32), None, 1e-6)
+                        all_messages = None
+                    x, blocks = prelude, prelude_blocks.copy()
+
+            messages = None
+            if self.loop is not None and index < self.loop.core_end:
+                if all_messages is not None:
+                    j = index - self.loop.core_start
+                    messages = all_messages[..., 4 * j : 4 * j + 4, :]
+                elif bank is not None:
+                    query = self.message_queries[index - self.loop.core_start]
+                    scores = (query @ bank.swapaxes(-1, -2)) * (x.shape[-1] ** -0.5)
+                    messages = mx.softmax(scores, axis=-1) @ bank
+
+            if visit in requested:
+                captures[visit] = x.astype(mx.bfloat16)
+
+            k_def, _, layer_top_p, layer_min_k = visit_plan[visit]
+            x = self.layers[index]._call_paged(
+                x,
+                blocks,
+                ctx,
+                visit,
+                messages,
+                norm_cache,
+                moe_top_k=k_def,
+                moe_top_p=layer_top_p,
+                moe_min_k=layer_min_k,
+            )
+            if seq_len > 32 and (visit + 1) % 2 == 0:
+                if ctx.pending_deps:
+                    mx.eval(x, *ctx.pending_deps)
+                    ctx.pending_deps.clear()
+                else:
+                    mx.eval(x)
+
+        if norm_cache is not None:
+            normalized = depth_mix(
+                norm_cache,
+                blocks,
+                self.final_input.query,
+                last=x,
+                norm_weight=self.norm.weight,
+                out_dtype=x.dtype,
+            )["normed"][..., 0, :]
+        else:
+            _, normed = attention_residual(
+                [*blocks, x],
+                self.final_input.query,
+                norm_weight=self.norm.weight,
+                write_mixed=False,
+                out_dtype=x.dtype,
+            )
+            normalized = normed[..., 0, :]
+
+        if len(self.layer_indices) in requested:
+            captures[len(self.layer_indices)] = normalized.astype(mx.bfloat16)
+
+        if capture_layer_ids is not None:
+            return normalized, [captures[i] for i in capture_layer_ids]
+        return normalized, None
+
 
 @mx.compile
 def _softcap_logits(logits: mx.array, cap: float) -> mx.array:
@@ -2027,6 +2619,32 @@ class Inkling2LoopForCausalLM(nn.Module):
         if last_only:
             normed = normed[:, -1:]
         logits = self._logits_from_norm(normed)
+        if captured is not None:
+            return logits, captured
+        return logits
+
+    def forward_paged(
+        self,
+        ctx: PagedBatchContext,
+        input_ids: Optional[mx.array] = None,
+        inputs_embeds: Optional[mx.array] = None,
+        last_only: bool = True,
+        capture_layer_ids: Optional[tuple[int, ...]] = None,
+    ) -> mx.array | tuple[mx.array, list[mx.array]]:
+        """Continuous-batching paged forward (decode B>=1, L=1 or chunked prefill B=1, L>=1)."""
+        normed, captured = self.model.forward_paged(
+            ctx,
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            capture_layer_ids=capture_layer_ids,
+            runtime=self.runtime,
+        )
+        if last_only:
+            normed = normed[:, -1:]
+        logits = self._logits_from_norm(normed)
+        if ctx.pending_deps:
+            mx.eval(logits, *ctx.pending_deps)
+            ctx.pending_deps.clear()
         if captured is not None:
             return logits, captured
         return logits

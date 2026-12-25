@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterator, Optional
 import mlx.core as mx
 
 from .cache import Inkling2Cache
+from .detokenizer import IncrementalDetokenizer
 from .dflash2 import DFlash2DraftModel, trim_draft_cache
 from .generate import (
     END_MESSAGE_ID,
@@ -418,18 +419,23 @@ def stream_speculative_generate(
     allow_local_image_paths: bool = False,
     prefix_cache: Optional[PrefixCacheManager] = None,
     on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
+    precomputed_prompt: Optional[tuple[list[int], Optional[mx.array]]] = None,
+    draft_max_ctx: int = 0,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (last_tok_id, text_piece, final_result_or_none) using DFlash 2 drafting."""
     mx.clear_cache()
     mx.reset_peak_memory()
-    prompt_ids, image_embeds = prepare_multimodal_prompt(
-        bundle,
-        messages,
-        reasoning_effort=reasoning_effort,
-        tools=tools,
-        vision_max_side=vision_max_side,
-        allow_local_image_paths=allow_local_image_paths,
-    )
+    if precomputed_prompt is not None:
+        prompt_ids, image_embeds = precomputed_prompt
+    else:
+        prompt_ids, image_embeds = prepare_multimodal_prompt(
+            bundle,
+            messages,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            vision_max_side=vision_max_side,
+            allow_local_image_paths=allow_local_image_paths,
+        )
     prompt_len = len(prompt_ids)
     if max_context is not None:
         if prompt_len >= max_context:
@@ -557,32 +563,23 @@ def stream_speculative_generate(
     first_tok = int(first_tok_arr.item())
 
     generated_ids: list[int] = []
-    emitted_len = 0
+    detok = IncrementalDetokenizer(
+        bundle.tokenizer, skip_special_tokens=skip_special_tokens
+    )
     stats = SpeculativeStats(block_size=eff_block_size)
-
-    def _decode_piece() -> str:
-        nonlocal emitted_len
-        decoded = bundle.tokenizer.decode(
-            generated_ids, skip_special_tokens=skip_special_tokens
-        )
-        if "\ufffd" in decoded[emitted_len:]:
-            return ""
-        piece = decoded[emitted_len:]
-        emitted_len = len(decoded)
-        return piece
 
     if first_tok not in STOP_TOKEN_IDS and not (
         stop_on_end_message and first_tok == END_MESSAGE_ID
     ):
         generated_ids.append(first_tok)
-        yield first_tok, _decode_piece(), None
+        yield first_tok, detok.add_token(first_tok), None
 
         ewma_tau = float(eff_block_size)
         ewma_step_ms = _M5_DRAFT_MS + _M5_VERIFY_MS[min(eff_block_size, len(_M5_VERIFY_MS)) - 1]
         dflash_emitted_total = 0
         dflash_ms_total = 0.0
         slow_streak = 0
-        fallback_to_1tok = False
+        fallback_to_1tok = bool(draft_max_ctx > 0 and prompt_len > draft_max_ctx)
 
         use_plookup = enable_prompt_lookup and temperature <= 0.0
         allow_2gram = prompt_len >= 1024
@@ -627,7 +624,7 @@ def stream_speculative_generate(
         if use_plookup:
             _sync_ngram()
 
-        while len(generated_ids) < max_tokens:
+        while not fallback_to_1tok and len(generated_ids) < max_tokens:
             if cancel_event is not None and cancel_event.is_set():
                 break
             n_gen = len(generated_ids)
@@ -638,18 +635,20 @@ def stream_speculative_generate(
             lookup_cand: Optional[list[int]] = None
             if use_plookup:
                 n_seq = len(plookup_seq)
-                if n_seq >= 7:
+                # M=1..16 lossless verify ceiling: allow Prompt Lookup up to 15 tokens (L=16) on k8v4!
+                pl_max_cand = min(15, max_tokens - n_gen) if bundle.model.runtime.global_kv_mode == "k8v4" else (bs - 1)
+                if n_seq >= 7 and pl_max_cand >= 1:
                     pos = ngram4_idx.get(
                         (plookup_seq[-4], plookup_seq[-3], plookup_seq[-2], plookup_seq[-1])
                     )
                     if pos is not None and pos + 7 <= n_seq:
-                        lookup_cand = plookup_seq[pos + 4 : min(n_seq, pos + 4 + bs - 1)]
-                if lookup_cand is None and n_seq >= 6:
+                        lookup_cand = plookup_seq[pos + 4 : min(n_seq, pos + 4 + pl_max_cand)]
+                if lookup_cand is None and n_seq >= 6 and pl_max_cand >= 1:
                     pos = ngram3_idx.get(
                         (plookup_seq[-3], plookup_seq[-2], plookup_seq[-1])
                     )
                     if pos is not None and pos + 6 <= n_seq:
-                        lookup_cand = plookup_seq[pos + 3 : min(n_seq, pos + 3 + bs - 1)]
+                        lookup_cand = plookup_seq[pos + 3 : min(n_seq, pos + 3 + min(pl_max_cand, bs - 1))]
                 if lookup_cand is None and allow_2gram and n_seq >= 5:
                     pos = ngram2_idx.get((plookup_seq[-2], plookup_seq[-1]))
                     if pos is not None and pos + 5 <= n_seq:
@@ -808,12 +807,12 @@ def stream_speculative_generate(
                 kept = new_tokens[:eos_idx]
                 if kept:
                     generated_ids.extend(kept)
-                    yield kept[-1], _decode_piece(), None
+                    yield kept[-1], detok.add_tokens(kept), None
                 target_cache.commit_verify(accepted + 1, eff_bs)
                 break
 
             generated_ids.extend(new_tokens)
-            yield new_tokens[-1], _decode_piece(), None
+            yield new_tokens[-1], detok.add_tokens(new_tokens), None
             if use_plookup:
                 plookup_seq.extend(new_tokens)
                 _sync_ngram()
@@ -831,19 +830,21 @@ def stream_speculative_generate(
             else:
                 hidden = kept_hidden
 
-            if adaptive_draft and not used_plookup and stats.dflash_steps >= 8:
+            if adaptive_draft and not used_plookup:
                 if adaptive_verify != "off":
                     # Sustained throughput-aware fallback: require 4 consecutive slow steps
                     # AND genuinely poor cumulative throughput so brief thought->answer
                     # transitions never trigger a permanent one-way 1-tok lockout.
                     if (
-                        slow_streak >= 4
+                        stats.dflash_steps >= 8
+                        and slow_streak >= 4
                         and (dflash_emitted_total / max(dflash_ms_total, 1e-6)) < (1.0 / 26.5)
                     ):
                         fallback_to_1tok = True
                         break
                 elif (
-                    ewma_tau < min_tau_threshold
+                    stats.dflash_steps >= 3
+                    and ewma_tau < min_tau_threshold
                     and (dflash_emitted_total / stats.dflash_steps) < (min_tau_threshold + 0.6)
                 ):
                     fallback_to_1tok = True
@@ -880,7 +881,7 @@ def stream_speculative_generate(
 
                 generated_ids.append(tok_id)
                 stats.fallback_1tok_tokens += 1
-                yield tok_id, _decode_piece(), None
+                yield tok_id, detok.add_token(tok_id), None
 
                 if len(generated_ids) % 64 == 0:
                     mx.clear_cache()
@@ -888,6 +889,10 @@ def stream_speculative_generate(
                 if next_tok is None:
                     break
                 curr_tok = next_tok
+
+        tail_piece = detok.flush()
+        if tail_piece:
+            yield generated_ids[-1] if generated_ids else -1, tail_piece, None
 
     mx.synchronize()
     t_end = time.perf_counter()

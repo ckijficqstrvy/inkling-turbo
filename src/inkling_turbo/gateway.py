@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from .agent import AgentService, harden_secret_file_posix
+from .async_gateway import AsyncGatewayServer
 from .dialect import (
     SUPPORTED_REASONING_LEVELS,
     THINKING_LEVELS,
@@ -37,9 +38,10 @@ from .dialect import (
     normalize_config_effort,
 )
 from .env import REPO_ROOT, Settings, get_settings
+from .tenant import MultiTenantGuard
 
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
-MAX_CONCURRENT_REQUESTS = 32
+MAX_CONCURRENT_REQUESTS = 512
 AUTH_FAIL_WINDOW_S = 30.0
 AUTH_FAIL_MAX = 12
 MODEL_PRIMARY = "inkling-2-mini-turbo"
@@ -74,6 +76,16 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "vision_max_side": cfg.vision_max_side,
         "prefix_cache": cfg.prefix_cache,
         "prefix_cache_max_gib": cfg.prefix_cache_max_gib,
+        "serving_mode": cfg.serving_mode,
+        "max_batch_size": cfg.max_batch_size,
+        "kv_pool_gib": cfg.kv_pool_gib,
+        "coalesce_window_ms": cfg.coalesce_window_ms,
+        "prefill_token_budget": cfg.prefill_token_budget,
+        "disk_kv_cache": cfg.disk_kv_cache,
+        "disk_kv_max_gib": cfg.disk_kv_max_gib,
+        "swa_kv_dtype": cfg.swa_kv_dtype,
+        "draft_shortlist_size": cfg.draft_shortlist_size,
+        "draft_max_ctx": cfg.draft_max_ctx,
         "engine_port": 8081,
         "keep_awake": True,
         # External Agent / Magpie gateway parameters
@@ -81,6 +93,9 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "bind_host": "127.0.0.1",
         "gateway_port": 11435,
         "api_key": "",
+        "api_keys": [],
+        "per_user_max_concurrent": 0,
+        "per_user_rpm": 0,
         "auto_wake": True,
         "idle_unload_min": 0,
         "default_reasoning_effort": "none",
@@ -134,13 +149,29 @@ def normalize_server_config(raw: dict[str, Any], settings: Optional[Settings] = 
     merged["vision"] = bool(merged.get("vision", False))
     merged["vision_max_side"] = max(448, min(2048, int(merged.get("vision_max_side") or 1280)))
     merged["prefix_cache"] = bool(merged.get("prefix_cache", True))
-    merged["prefix_cache_max_gib"] = max(0.5, min(8.0, float(merged.get("prefix_cache_max_gib") or 2.0)))
+    merged["prefix_cache_max_gib"] = max(0.5, min(256.0, float(merged.get("prefix_cache_max_gib") or 2.0)))
+    mode_raw = str(merged.get("serving_mode") or "solo_turbo").strip().lower()
+    merged["serving_mode"] = "multi_user" if mode_raw == "multi_user" else "solo_turbo"
+    merged["max_batch_size"] = max(0, min(64, int(merged.get("max_batch_size") or 0)))
+    merged["kv_pool_gib"] = max(0.0, min(240.0, float(merged.get("kv_pool_gib") or 0.0)))
+    merged["coalesce_window_ms"] = max(0, min(3000, int(merged.get("coalesce_window_ms") if merged.get("coalesce_window_ms") is not None else 40)))
+    merged["prefill_token_budget"] = max(0, min(16384, int(merged.get("prefill_token_budget") or 0)))
+    merged["disk_kv_cache"] = bool(merged.get("disk_kv_cache", False))
+    merged["disk_kv_max_gib"] = max(1.0, min(512.0, float(merged.get("disk_kv_max_gib") or 8.0)))
+    swa_dt = str(merged.get("swa_kv_dtype") or "bf16").strip().lower()
+    merged["swa_kv_dtype"] = "int8" if swa_dt == "int8" else "bf16"
+    merged["draft_shortlist_size"] = max(0, min(200058, int(merged.get("draft_shortlist_size") or 0)))
+    merged["draft_max_ctx"] = max(0, min(262144, int(merged.get("draft_max_ctx") if merged.get("draft_max_ctx") is not None else 32768)))
     merged["engine_port"] = int(merged.get("engine_port") or 8081)
     merged["keep_awake"] = bool(merged.get("keep_awake", True))
     merged["gateway_enabled"] = bool(merged.get("gateway_enabled", True))
     merged["bind_host"] = _normalize_bind_host(merged.get("bind_host"))
     merged["gateway_port"] = int(merged.get("gateway_port") or 11435)
     merged["api_key"] = str(merged.get("api_key") or "").strip()
+    raw_keys = merged.get("api_keys")
+    merged["api_keys"] = raw_keys if isinstance(raw_keys, list) else []
+    merged["per_user_max_concurrent"] = max(0, min(64, int(merged.get("per_user_max_concurrent") or 0)))
+    merged["per_user_rpm"] = max(0, min(10000, int(merged.get("per_user_rpm") or 0)))
     merged["auto_wake"] = bool(merged.get("auto_wake", True))
     merged["idle_unload_min"] = max(0, int(merged.get("idle_unload_min") or 0))
     merged["default_reasoning_effort"] = normalize_config_effort(merged.get("default_reasoning_effort"))
@@ -669,6 +700,25 @@ class EngineManager:
                 "--prefix-cache" if cfg.get("prefix_cache", True) else "--no-prefix-cache",
                 "--prefix-cache-max-gib",
                 str(float(cfg.get("prefix_cache_max_gib") or 2.0)),
+                "--serving-mode",
+                str(cfg.get("serving_mode") or "solo_turbo"),
+                "--max-batch-size",
+                str(int(cfg.get("max_batch_size") or 0)),
+                "--kv-pool-gib",
+                str(float(cfg.get("kv_pool_gib") or 0.0)),
+                "--coalesce-window-ms",
+                str(int(cfg.get("coalesce_window_ms") if cfg.get("coalesce_window_ms") is not None else 40)),
+                "--prefill-token-budget",
+                str(int(cfg.get("prefill_token_budget") or 0)),
+                "--disk-kv-cache" if cfg.get("disk_kv_cache", False) else "--no-disk-kv-cache",
+                "--disk-kv-max-gib",
+                str(float(cfg.get("disk_kv_max_gib") or 8.0)),
+                "--swa-kv-dtype",
+                str(cfg.get("swa_kv_dtype") or "bf16"),
+                "--draft-shortlist-size",
+                str(int(cfg.get("draft_shortlist_size") or 0)),
+                "--draft-max-ctx",
+                str(int(cfg.get("draft_max_ctx") if cfg.get("draft_max_ctx") is not None else 32768)),
             ]
             if cfg.get("moe_core_k"):
                 cmd.extend(["--moe-core-k", str(int(cfg["moe_core_k"]))])
@@ -834,7 +884,9 @@ class GatewayManager:
         self._stats_lock = threading.Lock()
         self._auth_lock = threading.Lock()
         self._auth_failures: dict[str, list[float]] = {}
+        self.tenant_guard = MultiTenantGuard()
 
+        self._async_srv: Optional[AsyncGatewayServer] = None
         self._httpd: Optional[_FastThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._idle_thread: Optional[threading.Thread] = None
@@ -849,6 +901,8 @@ class GatewayManager:
 
     @property
     def running(self) -> bool:
+        if self._async_srv is not None:
+            return self._async_srv.is_running
         return self._httpd is not None and self._thread is not None and self._thread.is_alive()
 
     def check_auth_rate_limit(self, client_ip: str) -> bool:
@@ -887,22 +941,22 @@ class GatewayManager:
             if not (1024 <= port <= 65535):
                 return {"ok": False, "error": f"無效的閘道連接埠：{port}"}
 
-            manager = self
-
-            class Handler(_GatewayHTTPHandler):
-                mgr = manager
-
             try:
-                httpd = _FastThreadingHTTPServer((host, port), Handler)
+                srv = AsyncGatewayServer(
+                    host=host,
+                    port=port,
+                    mgr=self,
+                    convert_anthropic_fn=_convert_anthropic_messages,
+                    max_connections=MAX_CONCURRENT_REQUESTS,
+                )
+                srv.start()
             except OSError as exc:
                 return {"ok": False, "error": f"無法綁定 {host}:{port}（可能已被佔用）：{exc}"}
 
-            self._httpd = httpd
+            self._async_srv = srv
             self._stop_event.clear()
             self._started_at = time.time()
             self._last_activity = time.time()
-            self._thread = threading.Thread(target=httpd.serve_forever, name="InklingGatewayHTTP", daemon=True)
-            self._thread.start()
 
             if self._idle_thread is None or not self._idle_thread.is_alive():
                 self._idle_thread = threading.Thread(target=self._idle_loop, name="InklingGatewayIdle", daemon=True)
@@ -915,6 +969,12 @@ class GatewayManager:
             self._stop_event.set()
             if persist_disabled:
                 self.save_config({"gateway_enabled": False})
+            if self._async_srv is not None:
+                try:
+                    self._async_srv.stop()
+                except Exception:
+                    pass
+                self._async_srv = None
             if self._httpd is not None:
                 try:
                     self._httpd.shutdown()

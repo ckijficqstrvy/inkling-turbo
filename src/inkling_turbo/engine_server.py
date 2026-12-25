@@ -1,16 +1,18 @@
-"""Isolated MLX / Metal 4 inference worker with loopback HTTP control & Prometheus metrics."""
+"""Isolated MLX / Metal 4 inference worker with ContinuousBatchingScheduler & Prometheus metrics."""
 
 from __future__ import annotations
 
 import json
+import queue
 import resource
+import select
 import socket
 import sys
 import threading
 import time
 import uuid
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Optional
 
 import mlx.core as mx
@@ -18,15 +20,13 @@ import mlx.core as mx
 from .config import RuntimeConfig
 from .dflash2 import DFlash2DraftModel, load_dflash2_draft
 from .dialect import InklingChannelParser, sanitize_messages_for_template
-from .generate import (
-    GenerationResult,
-    count_expanded_prompt_tokens,
-    render_chat_prompt,
-    stream_generate,
-)
+from .generate import GenerationResult, count_expanded_prompt_tokens
 from .loader import LoadedBundle, load_bundle
-from .prefix_cache import PrefixCacheManager
-from .speculative import stream_speculative_generate
+from .scheduler import (
+    ContinuousBatchingScheduler,
+    ScheduledRequest,
+    prepare_prompt_cpu,
+)
 
 
 def _rss_gib() -> float:
@@ -34,11 +34,11 @@ def _rss_gib() -> float:
     return rss / (1024**3) if sys.platform == "darwin" else rss / (1024**2)
 
 
-CACHE_CLEAR_WAIT_S = 2.0
+CACHE_CLEAR_WAIT_S = 2.5
 
 
 class EngineWorkerState:
-    """Thread-safe MLX runtime holder, single-GPU lock, and observability telemetry."""
+    """Thread-safe MLX runtime holder backed by ContinuousBatchingScheduler."""
 
     def __init__(
         self,
@@ -60,9 +60,21 @@ class EngineWorkerState:
         vision_max_side: int = 1280,
         prefix_cache_enabled: bool = True,
         prefix_cache_max_gib: float = 2.0,
+        serving_mode: str = "solo_turbo",
+        max_batch_size: int = 0,
+        kv_pool_gib: float = 0.0,
+        coalesce_window_ms: int = 40,
+        prefill_token_budget: int = 0,
+        disk_kv_cache: bool = False,
+        disk_kv_max_gib: float = 8.0,
+        draft_shortlist_size: int = 0,
+        draft_max_ctx: int = 32768,
     ) -> None:
         self.model_id = model_id
         self.runtime = runtime
+        self.serving_mode = (
+            "multi_user" if str(serving_mode).strip().lower() == "multi_user" else "solo_turbo"
+        )
         self.draft_mode = draft_mode
         self.draft_model_id = draft_model_id
         self.draft_bits = draft_bits
@@ -78,19 +90,18 @@ class EngineWorkerState:
         self.vision_max_side = int(vision_max_side)
         self.prefix_cache_enabled = bool(prefix_cache_enabled)
         self.prefix_cache_max_gib = float(prefix_cache_max_gib)
-        self.prefix_cache: Optional[PrefixCacheManager] = (
-            PrefixCacheManager(max_gib=self.prefix_cache_max_gib)
-            if self.prefix_cache_enabled
-            else None
-        )
+        self.max_batch_size_cfg = int(max_batch_size)
+        self.kv_pool_gib_cfg = float(kv_pool_gib)
+        self.coalesce_window_ms = int(coalesce_window_ms)
+        self.prefill_token_budget_cfg = int(prefill_token_budget)
+        self.disk_kv_cache = bool(disk_kv_cache)
+        self.disk_kv_max_gib = float(disk_kv_max_gib)
+        self.draft_shortlist_size = int(draft_shortlist_size)
+        self.draft_max_ctx = int(draft_max_ctx)
         self.started_at = time.time()
 
-        self.gpu_lock = threading.Lock()
         self.stats_lock = threading.Lock()
         self.loaded = False
-        self.busy = False
-        self.current_phase = "loading"
-        self.active_request: Optional[dict[str, Any]] = None
 
         self.weights_gib = 0.0
         self.draft_gib = 0.0
@@ -122,19 +133,65 @@ class EngineWorkerState:
         self.vision_gib = self.bundle.vision_gb
         self.load_time_s = self.bundle.load_time_s
         self.draft: Optional[DFlash2DraftModel] = None
-        if draft_mode == "dflash2":
+        if draft_mode == "dflash2" and self.serving_mode == "solo_turbo":
             self.draft, d_load, d_gib = load_dflash2_draft(draft_model_id, draft_bits=draft_bits)
+            if self.draft_shortlist_size > 0 and hasattr(self.draft, "apply_shortlist"):
+                self.draft.apply_shortlist(
+                    self.bundle.tokenizer,
+                    target_size=self.draft_shortlist_size,
+                    lm_head=self.bundle.model.lm_head,
+                )
             self.draft_load_time_s = d_load
             self.draft_gib = d_gib
+        elif draft_mode == "dflash2" and self.serving_mode == "multi_user":
+            print(
+                "[engine] multi_user mode active: skipping DFlash 2 draft load to dedicate memory to Hybrid Paged KV Pool",
+                flush=True,
+            )
 
+        self.scheduler = ContinuousBatchingScheduler(
+            self.bundle,
+            runtime=self.runtime,
+            serving_mode=self.serving_mode,
+            draft=self.draft,
+            draft_head_bits=self.draft_head_bits,
+            block_size=self.block_size,
+            adaptive_draft=self.adaptive_draft,
+            min_tau_threshold=self.min_tau_threshold,
+            adaptive_verify=self.adaptive_verify,
+            verify_min_p=self.verify_min_p,
+            verify_conf_power=self.verify_conf_power,
+            draft_max_ctx=self.draft_max_ctx,
+            max_context=self.max_context,
+            vision_max_side=self.vision_max_side,
+            prefix_cache_enabled=self.prefix_cache_enabled,
+            prefix_cache_max_gib=self.prefix_cache_max_gib,
+            max_batch_size=self.max_batch_size_cfg,
+            kv_pool_gib=self.kv_pool_gib_cfg,
+            coalesce_window_ms=self.coalesce_window_ms,
+            prefill_token_budget=self.prefill_token_budget_cfg,
+            swa_kv_dtype=self.runtime.swa_kv_dtype,
+            disk_kv_cache=self.disk_kv_cache,
+            disk_kv_max_gib=self.disk_kv_max_gib,
+            disk_offload_dir=Path("/tmp/inkling-turbo-kv-offload") if self.disk_kv_cache else None,
+        )
         self.loaded = True
-        self.current_phase = "idle"
 
     def active_config_dict(self) -> dict[str, Any]:
         return {
             "model": self.model_id,
-            "draft": self.draft_mode,
+            "serving_mode": self.serving_mode,
+            "max_batch_size": self.scheduler.max_batch_size,
+            "kv_pool_gib": self.scheduler.budget.kv_pool_gib,
+            "coalesce_window_ms": self.scheduler.coalesce_window_ms,
+            "prefill_token_budget": self.scheduler.prefill_token_budget,
+            "swa_kv_dtype": self.scheduler.swa_kv_dtype,
+            "disk_kv_cache": self.disk_kv_cache,
+            "disk_kv_max_gib": self.disk_kv_max_gib,
+            "draft": self.draft_mode if self.serving_mode == "solo_turbo" else "off",
             "draft_model": self.draft_model_id,
+            "draft_shortlist_size": self.draft_shortlist_size,
+            "draft_max_ctx": self.draft_max_ctx,
             "max_context": self.max_context,
             "chunk_size": self.runtime.chunk_size,
             "dense_bits": self.runtime.dense_bits,
@@ -155,6 +212,43 @@ class EngineWorkerState:
             "prefix_cache_max_gib": self.prefix_cache_max_gib,
         }
 
+    def _prefix_cache_dict(self, sched_t: dict[str, Any]) -> dict[str, Any]:
+        if self.scheduler.prefix_cache is not None:
+            return self.scheduler.prefix_cache.stats_dict()
+        kp = sched_t.get("kv_pool")
+        if isinstance(kp, dict):
+            return {
+                "enabled": True,
+                "mode": "radix_paged",
+                "entries": int(kp.get("radix_cached_pages", 0)),
+                "hits": int(kp.get("prefix_hits", 0)),
+                "terminal_hits": int(kp.get("terminal_hits", 0)),
+                "disk_hits": int(kp.get("disk_hits", 0)),
+                "misses": int(kp.get("prefix_misses", 0)),
+                "exact_hits": int(kp.get("terminal_hits", 0)),
+                "saved_tokens": int(kp.get("prefix_saved_tokens", 0)),
+                "stores": int(kp.get("radix_cached_pages", 0)),
+                "evictions": int(kp.get("evicted_pages", 0)),
+                "memory_bytes": int(float(kp.get("checkpoint_mib", 0.0)) * (1024**2)),
+                "memory_gib": round(float(kp.get("checkpoint_mib", 0.0)) / 1024.0, 3),
+                "max_gib": round(self.scheduler.budget.prefix_cache_max_gib, 2),
+                "min_cache_tokens": 64,
+            }
+        return {
+            "enabled": False,
+            "entries": 0,
+            "hits": 0,
+            "misses": 0,
+            "exact_hits": 0,
+            "saved_tokens": 0,
+            "stores": 0,
+            "evictions": 0,
+            "memory_bytes": 0,
+            "memory_gib": 0.0,
+            "max_gib": round(self.prefix_cache_max_gib, 2),
+            "min_cache_tokens": 512,
+        }
+
     def health_dict(self) -> dict[str, Any]:
         try:
             active_metal = mx.get_active_memory() / (1024**3)
@@ -163,6 +257,9 @@ class EngineWorkerState:
         except Exception:
             active_metal = peak_metal = cache_metal = 0.0
 
+        sched_t = self.scheduler.telemetry()
+        busy = bool(sched_t["active_batch"] > 0 or sched_t["queue_depth"] > 0)
+
         with self.stats_lock:
             done_n = max(1, self.total_requests)
             spec_n = max(1, self.spec_requests)
@@ -170,9 +267,12 @@ class EngineWorkerState:
                 "status": "ok",
                 "service": "inkling-turbo",
                 "loaded": self.loaded,
-                "busy": self.busy,
-                "current_phase": self.current_phase,
-                "active_request": dict(self.active_request) if self.active_request else None,
+                "serving_mode": self.serving_mode,
+                "max_batch_size": self.scheduler.max_batch_size,
+                "busy": busy,
+                "current_phase": sched_t["current_phase"],
+                "active_request": sched_t["active_request"],
+                "scheduler": sched_t,
                 "uptime_s": round(max(0.0, time.time() - self.started_at), 1),
                 "weights_gib": round(self.weights_gib, 3),
                 "draft_gib": round(self.draft_gib, 3),
@@ -180,24 +280,7 @@ class EngineWorkerState:
                 "vision_enabled": bool(self.bundle.vision is not None),
                 "images": bool(self.bundle.vision is not None),
                 "vision_max_side": self.vision_max_side,
-                "prefix_cache": (
-                    self.prefix_cache.stats_dict()
-                    if self.prefix_cache is not None
-                    else {
-                        "enabled": False,
-                        "entries": 0,
-                        "hits": 0,
-                        "misses": 0,
-                        "exact_hits": 0,
-                        "saved_tokens": 0,
-                        "stores": 0,
-                        "evictions": 0,
-                        "memory_bytes": 0,
-                        "memory_gib": 0.0,
-                        "max_gib": round(self.prefix_cache_max_gib, 2),
-                        "min_cache_tokens": 512,
-                    }
-                ),
+                "prefix_cache": self._prefix_cache_dict(sched_t),
                 "load_time_s": round(self.load_time_s, 3),
                 "active_metal_gib": round(active_metal, 3),
                 "peak_metal_gib": round(peak_metal, 3),
@@ -227,16 +310,39 @@ class EngineWorkerState:
     def prometheus_text(self) -> str:
         h = self.health_dict()
         s = h["stats"]
+        sc = h["scheduler"]
+        mode_val = 1 if self.serving_mode == "multi_user" else 0
         lines = [
             "# HELP inkling_engine_loaded Whether the model weights are loaded (1=yes)",
             "# TYPE inkling_engine_loaded gauge",
             f"inkling_engine_loaded {1 if h['loaded'] else 0}",
+            "# HELP inkling_serving_mode Current serving mode (0=solo_turbo, 1=multi_user)",
+            "# TYPE inkling_serving_mode gauge",
+            f"inkling_serving_mode {mode_val}",
             "# HELP inkling_vision_enabled Whether the vision tower is loaded (1=yes)",
             "# TYPE inkling_vision_enabled gauge",
             f"inkling_vision_enabled {1 if h['vision_enabled'] else 0}",
             "# HELP inkling_engine_busy Whether an inference request is running",
             "# TYPE inkling_engine_busy gauge",
             f"inkling_engine_busy {1 if h['busy'] else 0}",
+            "# HELP inkling_engine_active_batch Active concurrent sequences on GPU",
+            "# TYPE inkling_engine_active_batch gauge",
+            f"inkling_engine_active_batch {sc['active_batch']}",
+            "# HELP inkling_engine_queue_depth Waiting requests in scheduler queue",
+            "# TYPE inkling_engine_queue_depth gauge",
+            f"inkling_engine_queue_depth {sc['queue_depth']}",
+            "# HELP inkling_engine_kv_pool_utilization Fraction of Global KV pool pages pinned",
+            "# TYPE inkling_engine_kv_pool_utilization gauge",
+            f"inkling_engine_kv_pool_utilization {sc['kv_pool_utilization']}",
+            "# HELP inkling_engine_single_flight_saves_total Duplicate prefills avoided via Single-Flight",
+            "# TYPE inkling_engine_single_flight_saves_total counter",
+            f"inkling_engine_single_flight_saves_total {sc['single_flight_saves_total']}",
+            "# HELP inkling_engine_preemptions_total Graceful OOM preemptions executed",
+            "# TYPE inkling_engine_preemptions_total counter",
+            f"inkling_engine_preemptions_total {sc['preemptions_total']}",
+            "# HELP inkling_engine_cancelled_total Cancelled requests evicted cleanly",
+            "# TYPE inkling_engine_cancelled_total counter",
+            f"inkling_engine_cancelled_total {sc['cancelled_total']}",
             "# HELP inkling_metal_active_bytes Active Metal GPU memory in bytes",
             "# TYPE inkling_metal_active_bytes gauge",
             f"inkling_metal_active_bytes {int(h['active_metal_gib'] * (1024**3))}",
@@ -288,6 +394,9 @@ class EngineWorkerState:
             vision_max_side=self.vision_max_side,
         )
 
+    def shutdown(self) -> None:
+        self.scheduler.shutdown()
+
 
 def _trim_stop_sequence(
     pending: str, stops: list[str], *, final: bool = False
@@ -316,6 +425,7 @@ def _trim_stop_sequence(
 class _EngineHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
+    request_queue_size = 128
 
 
 class _EngineHandler(BaseHTTPRequestHandler):
@@ -366,20 +476,42 @@ class _EngineHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
             return
 
+        if path == "/internal/cancel":
+            try:
+                payload = self._read_json_body()
+                req_id = str(payload.get("request_id") or "").strip()
+                cancelled = self.state.scheduler.cancel(req_id) if req_id else False
+                self._send_json(200, {"ok": True, "request_id": req_id, "cancelled": cancelled})
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
         if path == "/internal/generate":
             self._handle_generate()
             return
 
         if path == "/internal/cache/clear":
-            # Answer quickly while a generation holds the GPU instead of letting the client time out.
-            if not self.state.gpu_lock.acquire(timeout=CACHE_CLEAR_WAIT_S):
-                self._send_json(409, {"ok": False, "error": "引擎正在生成，請等這次回覆結束後再清除快取"})
+            sched = getattr(self.state, "scheduler", None)
+            if sched is not None:
+                ok, cleared = sched.clear_cache(timeout_s=CACHE_CLEAR_WAIT_S)
+            else:
+                lock = getattr(self.state, "gpu_lock", None)
+                pc = getattr(self.state, "prefix_cache", None)
+                if lock is not None and not lock.acquire(timeout=CACHE_CLEAR_WAIT_S):
+                    ok, cleared = False, 0
+                else:
+                    try:
+                        cleared = pc.clear() if pc is not None else 0
+                        ok = True
+                    finally:
+                        if lock is not None:
+                            lock.release()
+            if not ok:
+                self._send_json(
+                    409,
+                    {"ok": False, "error": "引擎正在生成，請等這次回覆結束後再清除快取"},
+                )
                 return
-            try:
-                cleared = self.state.prefix_cache.clear() if self.state.prefix_cache is not None else 0
-                mx.clear_cache()
-            finally:
-                self.state.gpu_lock.release()
             self._send_json(200, {"ok": True, "cleared": cleared})
             return
 
@@ -387,14 +519,14 @@ class _EngineHandler(BaseHTTPRequestHandler):
 
     def _handle_generate(self) -> None:
         try:
-            req = self._read_json_body()
+            req_body = self._read_json_body()
         except Exception as exc:
             self._send_json(400, {"error": f"Invalid JSON: {exc}"})
             return
 
-        stream = bool(req.get("stream", False))
+        stream = bool(req_body.get("stream", False))
         try:
-            messages = sanitize_messages_for_template(req.get("messages") or [])
+            messages = sanitize_messages_for_template(req_body.get("messages") or [])
         except ValueError as exc:
             self._send_json(400, {"error": str(exc), "code": "invalid_image_url"})
             return
@@ -403,12 +535,14 @@ class _EngineHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "messages must be non-empty"})
             return
 
-        reasoning_effort = req.get("reasoning_effort", "none")
-        max_tokens = int(req.get("max_tokens") or 1024)
-        temperature = float(req.get("temperature") if req.get("temperature") is not None else 0.0)
-        top_p = float(req.get("top_p") if req.get("top_p") is not None else 0.95)
-        tools = req.get("tools") or None
-        raw_stop = req.get("stop")
+        reasoning_effort = req_body.get("reasoning_effort", "none")
+        max_tokens = int(req_body.get("max_tokens") or 1024)
+        temperature = float(req_body.get("temperature") if req_body.get("temperature") is not None else 0.0)
+        top_p = float(req_body.get("top_p") if req_body.get("top_p") is not None else 0.95)
+        tools = req_body.get("tools") or None
+        tenant_id = str(req_body.get("tenant_id") or "default").strip() or "default"
+        priority = int(req_body.get("priority") or 0)
+        raw_stop = req_body.get("stop")
         if isinstance(raw_stop, str):
             stops = [raw_stop] if raw_stop else []
         elif isinstance(raw_stop, list):
@@ -417,11 +551,50 @@ class _EngineHandler(BaseHTTPRequestHandler):
             stops = []
 
         is_none = str(reasoning_effort).strip().lower() in ("none", "0", "0.0", "off", "false")
-        parser = InklingChannelParser(initial_state="text" if (is_none and not tools) else "header")
-        req_id = req.get("request_id") or f"req_{uuid.uuid4().hex[:8]}"
-        cancel_ev = threading.Event()
-        max_ctx = int(self.state.max_context)
+        req_id = str(req_body.get("request_id") or f"req_{uuid.uuid4().hex[:8]}")
 
+        # CPU-side prompt rendering, tokenization, block hashing, and vision image preprocessing
+        # run completely OUTSIDE the single GPU scheduler thread!
+        try:
+            prepared = prepare_prompt_cpu(
+                self.state.bundle,
+                messages,
+                reasoning_effort=reasoning_effort,
+                tools=tools,
+                vision_max_side=self.state.vision_max_side,
+            )
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        except Exception as exc:
+            self._send_json(500, {"error": f"Prompt preprocessing failed: {exc}"})
+            return
+
+        sched_req = ScheduledRequest(
+            req_id=req_id,
+            tenant_id=tenant_id,
+            messages=messages,
+            prepared=prepared,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+            tools=tools,
+            stop_on_end_message=(is_none and not tools),
+            skip_special_tokens=False,
+            priority=priority,
+        )
+
+        try:
+            self.state.scheduler.submit(sched_req)
+        except ValueError as exc:
+            self._send_json(400, {"error": str(exc)})
+            return
+        except RuntimeError as exc:
+            self._send_json(503, {"error": str(exc)})
+            return
+
+        parser = InklingChannelParser(initial_state="text" if (is_none and not tools) else "header")
         if stream:
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
@@ -438,7 +611,7 @@ class _EngineHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
                 return True
             except (BrokenPipeError, ConnectionResetError, OSError):
-                cancel_ev.set()
+                self.state.scheduler.cancel(req_id)
                 return False
 
         reason_acc: list[str] = []
@@ -447,90 +620,42 @@ class _EngineHandler(BaseHTTPRequestHandler):
         pending_text = ""
         finish_reason = "stop"
         final_res: Optional[GenerationResult] = None
+        gen_toks = 0
+        t_req0 = time.perf_counter()
 
-        with self.state.gpu_lock:
-            t_req0 = time.perf_counter()
-            with self.state.stats_lock:
-                self.state.busy = True
-                self.state.current_phase = "prefill"
-                self.state.active_request = {
-                    "id": req_id,
-                    "started_at": time.time(),
-                    "generated_tokens": 0,
-                    "reasoning_effort": str(reasoning_effort),
-                }
+        def _peer_closed() -> bool:
             try:
-                st = self.state
+                r, _, _ = select.select([self.connection], [], [], 0.0)
+                if r:
+                    peek = self.connection.recv(1, socket.MSG_PEEK)
+                    if not peek:
+                        return True
+            except (OSError, ValueError):
+                return True
+            return False
 
-                def _on_progress(done_n: int, total_n: int) -> bool:
-                    with self.state.stats_lock:
-                        if self.state.active_request is not None:
-                            self.state.active_request["prefill_progress"] = f"{done_n}/{total_n}"
-                    if stream:
-                        return _write_ndjson({"type": "progress", "prefilled": done_n, "total": total_n})
-                    return True
-
-                if st.draft is not None:
-                    gen_iter = stream_speculative_generate(
-                        st.bundle,
-                        st.draft,
-                        messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        reasoning_effort=reasoning_effort,
-                        block_size=st.block_size,
-                        chunk_size=st.runtime.chunk_size,
-                        stop_on_end_message=(is_none and not tools),
-                        adaptive_draft=st.adaptive_draft,
-                        min_tau_threshold=st.min_tau_threshold,
-                        adaptive_verify=st.adaptive_verify,
-                        verify_min_p=st.verify_min_p,
-                        verify_conf_power=st.verify_conf_power,
-                        draft_head_bits=st.draft_head_bits,
-                        tools=tools,
-                        skip_special_tokens=False,
-                        max_context=max_ctx,
-                        cancel_event=cancel_ev,
-                        vision_max_side=st.vision_max_side,
-                        prefix_cache=st.prefix_cache,
-                        on_prefill_progress=_on_progress,
-                    )
-                else:
-                    gen_iter = stream_generate(
-                        st.bundle,
-                        messages,
-                        max_tokens=max_tokens,
-                        temperature=temperature,
-                        top_p=top_p,
-                        reasoning_effort=reasoning_effort,
-                        chunk_size=st.runtime.chunk_size,
-                        stop_on_end_message=(is_none and not tools),
-                        tools=tools,
-                        skip_special_tokens=False,
-                        max_context=max_ctx,
-                        cancel_event=cancel_ev,
-                        vision_max_side=st.vision_max_side,
-                        prefix_cache=st.prefix_cache,
-                        on_prefill_progress=_on_progress,
-                    )
-
-                gen_toks = 0
-                decode_t0: Optional[float] = None
-                for tok_id, raw_piece, res in gen_iter:
-                    if res is not None:
-                        final_res = res
+        try:
+            while True:
+                try:
+                    ev_kind, ev_payload = sched_req.out_queue.get(timeout=0.25)
+                except queue.Empty:
+                    if sched_req.cancel_event.is_set() or sched_req.finished:
                         break
+                    if _peer_closed():
+                        self.state.scheduler.cancel(req_id)
+                        break
+                    continue
 
-                    if decode_t0 is None:
-                        decode_t0 = time.perf_counter()
-                        with self.state.stats_lock:
-                            self.state.current_phase = "decode"
-                    gen_toks += 1
-                    with self.state.stats_lock:
-                        if self.state.active_request is not None:
-                            self.state.active_request["generated_tokens"] = gen_toks
+                if ev_kind == "progress":
+                    done_n, total_n = ev_payload
+                    if stream and not _write_ndjson({"type": "progress", "prefilled": done_n, "total": total_n}):
+                        break
+                    continue
 
+                if ev_kind == "token":
+                    tok_id, raw_piece = ev_payload
+                    if tok_id >= 0:
+                        gen_toks += 1
                     for ev_type, ev_val in parser.feed(raw_piece):
                         if ev_type == "reasoning":
                             if stream and not _write_ndjson({"type": "reasoning", "text": ev_val}):
@@ -545,58 +670,73 @@ class _EngineHandler(BaseHTTPRequestHandler):
                                 text_acc.append(emit_now)
                             if hit_stop:
                                 finish_reason = "stop"
-                                cancel_ev.set()
+                                self.state.scheduler.cancel(req_id)
                                 break
                         elif ev_type == "tool_call":
                             tool_acc.append(ev_val)
                             if stream and not _write_ndjson({"type": "tool_call", "tool_call": ev_val}):
                                 break
-
-                    if cancel_ev.is_set():
+                    if sched_req.cancel_event.is_set():
                         break
+                    continue
 
-                if not cancel_ev.is_set():
-                    for ev_type, ev_val in parser.finish():
-                        if ev_type == "reasoning":
-                            if stream:
-                                _write_ndjson({"type": "reasoning", "text": ev_val})
-                            reason_acc.append(ev_val)
-                        elif ev_type == "content":
-                            pending_text += ev_val
-                        elif ev_type == "tool_call":
-                            tool_acc.append(ev_val)
-                            if stream:
-                                _write_ndjson({"type": "tool_call", "tool_call": ev_val})
-                    if pending_text:
-                        tail_out, _, _ = _trim_stop_sequence(pending_text, stops, final=True)
-                        if tail_out:
-                            if stream:
-                                _write_ndjson({"type": "content", "text": tail_out})
-                            text_acc.append(tail_out)
+                if ev_kind == "done":
+                    final_res = ev_payload
+                    break
 
-                if tool_acc:
-                    finish_reason = "tool_calls"
-                elif final_res is not None and final_res.completion_tokens >= max_tokens:
-                    finish_reason = "length"
+                if ev_kind == "cancelled":
+                    break
 
-                done_payload: dict[str, Any] = {
-                    "type": "done",
-                    "finish_reason": finish_reason,
-                    "reasoning": "".join(reason_acc),
-                    "content": "".join(text_acc),
-                    "tool_calls": tool_acc,
-                    "prompt_tokens": final_res.prompt_tokens if final_res else 0,
-                    "cached_prompt_tokens": final_res.cached_prompt_tokens if final_res else 0,
-                    "completion_tokens": final_res.completion_tokens if final_res else gen_toks,
-                    "prefill_time_s": round(final_res.prefill_time_s, 4) if final_res else 0.0,
-                    "decode_time_s": round(final_res.decode_time_s, 4) if final_res else round(max(time.perf_counter() - t_req0, 1e-6), 4),
-                    "ttft_ms": round(final_res.ttft_s * 1000.0, 2) if final_res else 0.0,
-                    "prefill_tps": round(final_res.prefill_tps, 2) if final_res else 0.0,
-                    "decode_tps": round(final_res.decode_tps, 2) if final_res else 0.0,
-                    "peak_metal_gib": round(final_res.peak_metal_gib, 3) if final_res else 0.0,
-                    "spec_stats": final_res.spec_stats if final_res else None,
-                }
+                if ev_kind == "error":
+                    raise ev_payload
 
+            if not sched_req.cancel_event.is_set():
+                for ev_type, ev_val in parser.finish():
+                    if ev_type == "reasoning":
+                        if stream:
+                            _write_ndjson({"type": "reasoning", "text": ev_val})
+                        reason_acc.append(ev_val)
+                    elif ev_type == "content":
+                        pending_text += ev_val
+                    elif ev_type == "tool_call":
+                        tool_acc.append(ev_val)
+                        if stream:
+                            _write_ndjson({"type": "tool_call", "tool_call": ev_val})
+                if pending_text:
+                    tail_out, _, _ = _trim_stop_sequence(pending_text, stops, final=True)
+                    if tail_out:
+                        if stream:
+                            _write_ndjson({"type": "content", "text": tail_out})
+                        text_acc.append(tail_out)
+
+            if tool_acc:
+                finish_reason = "tool_calls"
+            elif final_res is not None and final_res.completion_tokens >= max_tokens:
+                finish_reason = "length"
+
+            done_payload: dict[str, Any] = {
+                "type": "done",
+                "finish_reason": finish_reason,
+                "reasoning": "".join(reason_acc),
+                "content": "".join(text_acc),
+                "tool_calls": tool_acc,
+                "prompt_tokens": final_res.prompt_tokens if final_res else len(prepared.prompt_ids),
+                "cached_prompt_tokens": final_res.cached_prompt_tokens if final_res else 0,
+                "completion_tokens": final_res.completion_tokens if final_res else gen_toks,
+                "prefill_time_s": round(final_res.prefill_time_s, 4) if final_res else 0.0,
+                "decode_time_s": (
+                    round(final_res.decode_time_s, 4)
+                    if final_res
+                    else round(max(time.perf_counter() - t_req0, 1e-6), 4)
+                ),
+                "ttft_ms": round(final_res.ttft_s * 1000.0, 2) if final_res else 0.0,
+                "prefill_tps": round(final_res.prefill_tps, 2) if final_res else 0.0,
+                "decode_tps": round(final_res.decode_tps, 2) if final_res else 0.0,
+                "peak_metal_gib": round(final_res.peak_metal_gib, 3) if final_res else 0.0,
+                "spec_stats": final_res.spec_stats if final_res else None,
+            }
+
+            if final_res is not None:
                 with self.state.stats_lock:
                     self.state.total_requests += 1
                     self.state.total_prompt_tokens += done_payload["prompt_tokens"]
@@ -607,7 +747,7 @@ class _EngineHandler(BaseHTTPRequestHandler):
                     self.state.sum_decode_tps += done_payload["decode_tps"]
                     self.state.sum_prefill_tps += done_payload["prefill_tps"]
                     self.state.sum_ttft_ms += done_payload["ttft_ms"]
-                    if final_res and final_res.spec_stats:
+                    if final_res.spec_stats:
                         sp = final_res.spec_stats
                         self.state.spec_requests += 1
                         self.state.last_mean_accept_len = float(sp.get("mean_accept_len", 0.0))
@@ -616,45 +756,43 @@ class _EngineHandler(BaseHTTPRequestHandler):
                         self.state.fallback_1tok_tokens += int(sp.get("fallback_1tok_tokens", 0))
                         self.state.total_spec_tokens += done_payload["completion_tokens"]
 
-                if stream:
-                    _write_ndjson(done_payload)
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except OSError:
-                        pass
-                else:
-                    self._send_json(200, done_payload)
+            if stream:
+                _write_ndjson(done_payload)
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            else:
+                self._send_json(200, done_payload)
 
-            except ValueError as exc:
-                with self.state.stats_lock:
-                    self.state.error_count += 1
-                if stream:
-                    _write_ndjson({"type": "error", "error": str(exc)})
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except OSError:
-                        pass
-                else:
-                    self._send_json(400, {"error": str(exc)})
-            except Exception as exc:
-                with self.state.stats_lock:
-                    self.state.error_count += 1
-                if stream:
-                    _write_ndjson({"type": "error", "error": str(exc)})
-                    try:
-                        self.wfile.write(b"0\r\n\r\n")
-                        self.wfile.flush()
-                    except OSError:
-                        pass
-                else:
-                    self._send_json(500, {"error": str(exc)})
-            finally:
-                with self.state.stats_lock:
-                    self.state.busy = False
-                    self.state.current_phase = "idle"
-                    self.state.active_request = None
+        except ValueError as exc:
+            with self.state.stats_lock:
+                self.state.error_count += 1
+            if stream:
+                _write_ndjson({"type": "error", "error": str(exc)})
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            else:
+                self._send_json(400, {"error": str(exc)})
+        except Exception as exc:
+            with self.state.stats_lock:
+                self.state.error_count += 1
+            if stream:
+                _write_ndjson({"type": "error", "error": str(exc)})
+                try:
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+            else:
+                self._send_json(500, {"error": str(exc)})
+        finally:
+            if not sched_req.finished:
+                self.state.scheduler.cancel(req_id)
 
 
 def run_engine_server(
@@ -678,12 +816,21 @@ def run_engine_server(
     vision_max_side: int = 1280,
     prefix_cache_enabled: bool = True,
     prefix_cache_max_gib: float = 2.0,
+    serving_mode: str = "solo_turbo",
+    max_batch_size: int = 0,
+    kv_pool_gib: float = 0.0,
+    coalesce_window_ms: int = 40,
+    prefill_token_budget: int = 0,
+    disk_kv_cache: bool = False,
+    disk_kv_max_gib: float = 8.0,
+    draft_shortlist_size: int = 0,
+    draft_max_ctx: int = 32768,
 ) -> None:
-    # Cap MLX Metal buffer pool cache to 1 GiB so 24 GB Macs never hoard 20+ GiB of freed KV slabs into swap
-    mx.set_cache_limit(1024 * 1024 * 1024)
+    mode_norm = "multi_user" if str(serving_mode).strip().lower() == "multi_user" else "solo_turbo"
     print(
-        f"[engine] Loading model={model_id} draft={draft_mode} ctx={max_context} "
+        f"[engine] Loading model={model_id} mode={mode_norm} draft={draft_mode} ctx={max_context} "
         f"chunk={runtime.chunk_size} d{runtime.dense_bits}h{runtime.head_bits} "
+        f"swa={runtime.swa_kv_dtype} coalesce={coalesce_window_ms}ms "
         f"vision={'on' if vision_enabled else 'off'}({vision_max_side}) "
         f"prefix_cache={'on' if prefix_cache_enabled else 'off'}({prefix_cache_max_gib:.1f}G) on {host}:{port}",
         flush=True,
@@ -706,9 +853,21 @@ def run_engine_server(
         vision_max_side=vision_max_side,
         prefix_cache_enabled=prefix_cache_enabled,
         prefix_cache_max_gib=prefix_cache_max_gib,
+        serving_mode=mode_norm,
+        max_batch_size=max_batch_size,
+        kv_pool_gib=kv_pool_gib,
+        coalesce_window_ms=coalesce_window_ms,
+        prefill_token_budget=prefill_token_budget,
+        disk_kv_cache=disk_kv_cache,
+        disk_kv_max_gib=disk_kv_max_gib,
+        draft_shortlist_size=draft_shortlist_size,
+        draft_max_ctx=draft_max_ctx,
     )
+    b = state.scheduler.budget
     print(
         f"[engine] Ready in {state.load_time_s + state.draft_load_time_s:.2f}s | "
+        f"mode={state.serving_mode} max_batch={state.scheduler.max_batch_size} "
+        f"kv_pool={b.kv_pool_gib:.2f}G mlx_cache_cap={b.mlx_cache_limit_bytes/(1024**3):.1f}G | "
         f"weights={state.weights_gib:.2f} GiB draft={state.draft_gib:.2f} GiB vision={state.vision_gib:.2f} GiB",
         flush=True,
     )
@@ -728,4 +887,5 @@ def run_engine_server(
     except KeyboardInterrupt:
         pass
     finally:
+        state.shutdown()
         httpd.server_close()

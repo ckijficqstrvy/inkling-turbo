@@ -193,6 +193,24 @@ def _add_runtime_args(p: argparse.ArgumentParser, settings: Settings) -> None:
         default=settings.prefix_cache_max_gib,
         help="Max Prefix KV cache RAM budget in GiB (env: INKLING_PREFIX_CACHE_MAX_GIB)",
     )
+    p.add_argument(
+        "--swa-kv-dtype",
+        choices=("bf16", "int8"),
+        default=settings.swa_kv_dtype,
+        help="SWA ring KV cache dtype in multi-user pool: bf16 or int8 (env: INKLING_SWA_KV_DTYPE)",
+    )
+    p.add_argument(
+        "--draft-shortlist-size",
+        type=int,
+        default=settings.draft_shortlist_size,
+        help="Lossless bilingual draft vocab shortlist size (0=full 200K, e.g. 49152 for 48K)",
+    )
+    p.add_argument(
+        "--draft-max-ctx",
+        type=int,
+        default=settings.draft_max_ctx,
+        help="Max context length before DFlash 2 auto-steps aside (0=unlimited, default 32768)",
+    )
 
 
 def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser:
@@ -233,6 +251,22 @@ def build_parser(settings: Optional[Settings] = None) -> argparse.ArgumentParser
     p_eng.add_argument("--port", type=int, default=8081)
     p_eng.add_argument("--model", default=cfg.model_repo)
     p_eng.add_argument("--max-context", type=int, default=32768)
+    p_eng.add_argument(
+        "--serving-mode",
+        choices=("solo_turbo", "multi_user"),
+        default=cfg.serving_mode,
+        help="Master switch: solo_turbo (single-user peak speed) or multi_user (continuous batching)",
+    )
+    p_eng.add_argument("--max-batch-size", type=int, default=cfg.max_batch_size)
+    p_eng.add_argument("--kv-pool-gib", type=float, default=cfg.kv_pool_gib)
+    p_eng.add_argument("--coalesce-window-ms", type=int, default=cfg.coalesce_window_ms)
+    p_eng.add_argument("--prefill-token-budget", type=int, default=cfg.prefill_token_budget)
+    p_eng.add_argument(
+        "--disk-kv-cache",
+        action=argparse.BooleanOptionalAction,
+        default=cfg.disk_kv_cache,
+    )
+    p_eng.add_argument("--disk-kv-max-gib", type=float, default=cfg.disk_kv_max_gib)
     _add_runtime_args(p_eng, cfg)
 
     p_daemon = sub.add_parser("daemon", help="Run zero-MLX control, observability & Agent gateway daemon")
@@ -303,6 +337,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         global_kv_sparse_budget=getattr(
             args, "global_kv_sparse_budget", settings.global_kv_sparse_budget
         ),
+        swa_kv_dtype=getattr(args, "swa_kv_dtype", settings.swa_kv_dtype),
         moe_top_k=getattr(args, "moe_top_k", settings.moe_top_k),
         moe_core_top_k=getattr(args, "moe_core_k", settings.moe_core_top_k),
         moe_pass3_top_k=getattr(args, "moe_pass3_k", settings.moe_pass3_top_k),
@@ -352,6 +387,15 @@ def main(argv: Optional[list[str]] = None) -> None:
             prefix_cache_max_gib=float(
                 getattr(args, "prefix_cache_max_gib", settings.prefix_cache_max_gib)
             ),
+            serving_mode=str(getattr(args, "serving_mode", settings.serving_mode)),
+            max_batch_size=int(getattr(args, "max_batch_size", settings.max_batch_size)),
+            kv_pool_gib=float(getattr(args, "kv_pool_gib", settings.kv_pool_gib)),
+            coalesce_window_ms=int(getattr(args, "coalesce_window_ms", settings.coalesce_window_ms)),
+            prefill_token_budget=int(getattr(args, "prefill_token_budget", settings.prefill_token_budget)),
+            disk_kv_cache=bool(getattr(args, "disk_kv_cache", settings.disk_kv_cache)),
+            disk_kv_max_gib=float(getattr(args, "disk_kv_max_gib", settings.disk_kv_max_gib)),
+            draft_shortlist_size=int(getattr(args, "draft_shortlist_size", settings.draft_shortlist_size)),
+            draft_max_ctx=int(getattr(args, "draft_max_ctx", settings.draft_max_ctx)),
         )
         return
 

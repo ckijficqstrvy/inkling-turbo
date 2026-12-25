@@ -164,6 +164,25 @@ struct GatewayView: View {
                     Toggle("強制覆蓋外部客戶端指定深度", isOn: cfg.forceReasoningEffort)
                 }
 
+                HStack(spacing: 20) {
+                    HStack {
+                        Text("單一用戶併發上限")
+                            .frame(width: 165, alignment: .leading)
+                        TextField("0=不限", value: cfg.perUserMaxConcurrent, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 72)
+                        Text("條（0=不限）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("每分鐘請求上限 (RPM)")
+                        TextField("0=不限", value: cfg.perUserRpm, format: .number)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 72)
+                    }
+                }
+
                 HStack {
                     Button {
                         store.applyGatewayConfig()
