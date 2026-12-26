@@ -1,0 +1,436 @@
+{
+  "timestamp": "2026-12-26T11:59:59+0800",
+  "model": "FermionResearch/Neutrino-2 + Neutrino-2-Draft (v4)",
+  "peak_rss_gib": 5.26,
+  "scenarios_8": {
+    "thinking_avg_tps": 52.87,
+    "non_thinking_avg_tps": 48.18,
+    "overall_avg_tps": 50.52,
+    "rows": [
+      {
+        "id": "nothink_zhtw_tech",
+        "group": "non_thinking",
+        "decode_tok_s": 40.31,
+        "ttft_ms": 361.4,
+        "output_tokens": 156
+      },
+      {
+        "id": "nothink_zhtw_samp",
+        "group": "non_thinking",
+        "decode_tok_s": 34.91,
+        "ttft_ms": 427.1,
+        "output_tokens": 256
+      },
+      {
+        "id": "nothink_code_py",
+        "group": "non_thinking",
+        "decode_tok_s": 68.26,
+        "ttft_ms": 357.8,
+        "output_tokens": 202
+      },
+      {
+        "id": "nothink_json_zhtw",
+        "group": "non_thinking",
+        "decode_tok_s": 49.23,
+        "ttft_ms": 459.6,
+        "output_tokens": 63
+      },
+      {
+        "id": "think_low_zhtw_tech",
+        "group": "thinking",
+        "decode_tok_s": 45.88,
+        "ttft_ms": 365.2,
+        "output_tokens": 384,
+        "has_reasoning": true
+      },
+      {
+        "id": "think_med_math_zhtw",
+        "group": "thinking",
+        "decode_tok_s": 68.89,
+        "ttft_ms": 435.4,
+        "output_tokens": 512,
+        "has_reasoning": true
+      },
+      {
+        "id": "think_low_code_py",
+        "group": "thinking",
+        "decode_tok_s": 56.41,
+        "ttft_ms": 440.3,
+        "output_tokens": 384,
+        "has_reasoning": true
+      },
+      {
+        "id": "think_low_zhtw_samp",
+        "group": "thinking",
+        "decode_tok_s": 40.28,
+        "ttft_ms": 388.5,
+        "output_tokens": 384,
+        "has_reasoning": true
+      }
+    ]
+  },
+  "acc10": {
+    "passed": 10,
+    "total": 10,
+    "items": [
+      {
+        "id": 1,
+        "cat": "math_word",
+        "passed": true
+      },
+      {
+        "id": 2,
+        "cat": "math_prob",
+        "passed": true
+      },
+      {
+        "id": 3,
+        "cat": "math_algebra",
+        "passed": true
+      },
+      {
+        "id": 4,
+        "cat": "python_lru",
+        "passed": true
+      },
+      {
+        "id": 5,
+        "cat": "python_intervals",
+        "passed": true
+      },
+      {
+        "id": 6,
+        "cat": "python_bsearch",
+        "passed": true
+      },
+      {
+        "id": 7,
+        "cat": "python_dp",
+        "passed": true
+      },
+      {
+        "id": 8,
+        "cat": "zh_json",
+        "passed": true
+      },
+      {
+        "id": 9,
+        "cat": "zh_4k_needle",
+        "passed": true
+      },
+      {
+        "id": 10,
+        "cat": "zh_strict_bullets",
+        "passed": true,
+        "simp_cnt": 0
+      }
+    ]
+  },
+  "acc30": {
+    "passed": 28,
+    "total": 30,
+    "mean_decode_tps": 54.74,
+    "by_domain": {
+      "math": {
+        "passed": 6,
+        "total": 6
+      },
+      "coding": {
+        "passed": 5,
+        "total": 6
+      },
+      "logic": {
+        "passed": 6,
+        "total": 6
+      },
+      "json": {
+        "passed": 3,
+        "total": 4
+      },
+      "long_context": {
+        "passed": 4,
+        "total": 4
+      },
+      "zhtw_instruction": {
+        "passed": 4,
+        "total": 4
+      }
+    },
+    "fails": [
+      "C05_topo_sort",
+      "J02_calc_json"
+    ],
+    "items": [
+      {
+        "id": "M01_word_system",
+        "domain": "math",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 52.37,
+        "ttft_ms": 435.2,
+        "output_tokens": 143
+      },
+      {
+        "id": "M02_prob_no_replace",
+        "domain": "math",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 57.69,
+        "ttft_ms": 339.4,
+        "output_tokens": 91
+      },
+      {
+        "id": "M03_crt_mod",
+        "domain": "math",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 62.62,
+        "ttft_ms": 373.4,
+        "output_tokens": 448
+      },
+      {
+        "id": "M04_comb_nonadj",
+        "domain": "math",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 47.5,
+        "ttft_ms": 358.8,
+        "output_tokens": 216
+      },
+      {
+        "id": "M05_expected_hh",
+        "domain": "math",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 68.83,
+        "ttft_ms": 380.2,
+        "output_tokens": 362
+      },
+      {
+        "id": "M06_calc_extrema",
+        "domain": "math",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 59.48,
+        "ttft_ms": 415.2,
+        "output_tokens": 201
+      },
+      {
+        "id": "C01_lru_cache",
+        "domain": "coding",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 77.81,
+        "ttft_ms": 389.6,
+        "output_tokens": 220
+      },
+      {
+        "id": "C02_merge_intervals",
+        "domain": "coding",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 75.27,
+        "ttft_ms": 343.6,
+        "output_tokens": 135
+      },
+      {
+        "id": "C03_search_rotated",
+        "domain": "coding",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 84.15,
+        "ttft_ms": 373.6,
+        "output_tokens": 179
+      },
+      {
+        "id": "C04_lis_length",
+        "domain": "coding",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 100.56,
+        "ttft_ms": 328.1,
+        "output_tokens": 122
+      },
+      {
+        "id": "C05_topo_sort",
+        "domain": "coding",
+        "difficulty": "hard",
+        "passed": false,
+        "decode_tps": 76.39,
+        "ttft_ms": 430.3,
+        "output_tokens": 216
+      },
+      {
+        "id": "C06_edit_distance",
+        "domain": "coding",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 89.21,
+        "ttft_ms": 368.4,
+        "output_tokens": 171
+      },
+      {
+        "id": "L01_bat_ball",
+        "domain": "logic",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 61.16,
+        "ttft_ms": 378.3,
+        "output_tokens": 93
+      },
+      {
+        "id": "L02_contrapositive",
+        "domain": "logic",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 37.05,
+        "ttft_ms": 370.7,
+        "output_tokens": 107
+      },
+      {
+        "id": "L03_knights_knaves",
+        "domain": "logic",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 42.63,
+        "ttft_ms": 420.6,
+        "output_tokens": 131
+      },
+      {
+        "id": "L04_ranking_puzzle",
+        "domain": "logic",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 40.97,
+        "ttft_ms": 476.4,
+        "output_tokens": 512
+      },
+      {
+        "id": "L05_12coins_weighing",
+        "domain": "logic",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 41.37,
+        "ttft_ms": 460.9,
+        "output_tokens": 211
+      },
+      {
+        "id": "L06_bayes_medical",
+        "domain": "logic",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 58.23,
+        "ttft_ms": 491.7,
+        "output_tokens": 219
+      },
+      {
+        "id": "J01_simple_json",
+        "domain": "json",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 65.87,
+        "ttft_ms": 363.0,
+        "output_tokens": 36
+      },
+      {
+        "id": "J02_calc_json",
+        "domain": "json",
+        "difficulty": "medium",
+        "passed": false,
+        "decode_tps": 57.24,
+        "ttft_ms": 420.2,
+        "output_tokens": 33
+      },
+      {
+        "id": "J03_nested_log_json",
+        "domain": "json",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 55.43,
+        "ttft_ms": 423.5,
+        "output_tokens": 62
+      },
+      {
+        "id": "J04_disambig_json",
+        "domain": "json",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 51.54,
+        "ttft_ms": 550.4,
+        "output_tokens": 34
+      },
+      {
+        "id": "R01_4k_single_needle",
+        "domain": "long_context",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 27.27,
+        "ttft_ms": 9740.7,
+        "output_tokens": 10
+      },
+      {
+        "id": "R02_8k_dual_sum",
+        "domain": "long_context",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 39.77,
+        "ttft_ms": 19926.9,
+        "output_tokens": 30
+      },
+      {
+        "id": "R03_8k_override_needle",
+        "domain": "long_context",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 19.97,
+        "ttft_ms": 19688.8,
+        "output_tokens": 3
+      },
+      {
+        "id": "R04_9k6_multihop",
+        "domain": "long_context",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 24.97,
+        "ttft_ms": 23740.7,
+        "output_tokens": 6
+      },
+      {
+        "id": "Z01_3bullets_zhtw",
+        "domain": "zhtw_instruction",
+        "difficulty": "easy",
+        "passed": true,
+        "decode_tps": 38.73,
+        "ttft_ms": 380.8,
+        "output_tokens": 141
+      },
+      {
+        "id": "Z02_markdown_table",
+        "domain": "zhtw_instruction",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 47.2,
+        "ttft_ms": 459.5,
+        "output_tokens": 137
+      },
+      {
+        "id": "Z03_no_english_2sent",
+        "domain": "zhtw_instruction",
+        "difficulty": "medium",
+        "passed": true,
+        "decode_tps": 38.31,
+        "ttft_ms": 375.7,
+        "output_tokens": 80
+      },
+      {
+        "id": "Z04_roofline_diag_zhtw",
+        "domain": "zhtw_instruction",
+        "difficulty": "hard",
+        "passed": true,
+        "decode_tps": 42.52,
+        "ttft_ms": 453.6,
+        "output_tokens": 135
+      }
+    ]
+  }
+}
