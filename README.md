@@ -1,6 +1,16 @@
 # Inkling-Turbo
 
-針對 **Apple M5（基礎版 24 GB 統一記憶體 · macOS 27.3 · Metal 4 MPP / MLX 0.32.5）**，從第一性原理打造的 **Inkling-2-Mini（`inkling2_loop`：26.4B-A3.4B MoE + Looped Transformer）** 專用極速推論引擎。
+針對 **Apple Silicon（自 M5 24 GB 實測起跳，可無縫擴展至 M5 Max 128 GB / M5 Ultra 256 GB）· macOS 27.3 · Metal 4 MPP / MLX 0.32.5**，從第一性原理打造的 **Inkling-2-Mini（`inkling2_loop`：26.4B-A3.4B MoE + Looped Transformer）** 專用極速推論引擎、台灣繁體中文投機解碼管線、混合 2/3-bit 量化方案與 **256K 高併發多人服務系統**。
+
+> [!TIP]
+> **最新里程碑總覽（2026-12-26，`origin/main`）**：
+> - **完整技術論文**：[`docs/PAPER_INKLING_TURBO_2026.md`](docs/PAPER_INKLING_TURBO_2026.md)
+> - **完整專案進度與里程碑總帳**：[`docs/PROGRESS_LEDGER.md`](docs/PROGRESS_LEDGER.md)
+> - **核心實測成就（Apple M5 24 GB）**：
+>   - **Route 3A `mix18`（18 層 GPTQ+AWQ 2-bit + 6 核心敏感層 3-bit，權重 `8.94 GiB`）＋零尾數 `uint16_t` `VPT=8` 2-bit Metal 核 ＋ Stage 2 Draft v4（4-bit QAT + 64K 混合雙語短表）**：30 題進階評測 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）@ `59.99 tok/s`**（`k6_core4`），正式預設 `k6_core5` 達 **`10/10`＋`27/30` @ `53.17 tok/s`**。
+>   - **三方同機對照（vs `FermionResearch/Neutrino-2`）**：30 題精度 **`28/30` 平手**、全任務平均解碼快 **`+9.6%`**（繁中／JSON／寫碼快 **`+14%～+35%`**）、長文 Prefill 快近 **2 倍**（`662–707` vs `356–429 tok/s`），且具備 **256K 上下文、多人連續批次閘道與 100% Apache-2.0 無限制授權**。
+>   - **高併發 256K 多人服務引擎**：Hybrid Paged KV Pool（SWA 1024 + FWHT-128 `k8v4` + Quest 4K 稀疏注意力，`3.35 GiB / 位 256K`）＋ 64-tok Radix Prefix Tree 0-Copy 共享 ＋ `AsyncGateway`，實測 M5 24 GB 扛下 **20 人併發（40/40 請求 100% 通過、Peak `12.84 GiB` 零 OOM）**、一般人錯開甜蜜點 **6–8 人**（推演 M5 Max 128 GB **12–15 人**、M5 Ultra 256 GB **20–30 人 @ 44–92 tok/s**）。
+>   - **自動化驗證**：`pytest tests/` **`131 passed, 2 skipped, 0 failed`**。
 
 ---
 
@@ -10,10 +20,13 @@
 - [二、第一性原理：Apple M5 Roofline 物理牆推導](#二第一性原理apple-m5-roofline-物理牆推導)
 - [三、模型架構與整體推論管線](#三模型架構與整體推論管線)
 - [四、Phase 0 → Phase 5 演進方法與核心做法](#四phase-0--phase-5-演進方法與核心做法)
-- [五、實機完整測試數據（Apple M5 24 GB）](#五實機完整測試數據apple-m5-24-gb)
+- [五、實機完整測試數據（Phase 0–5 基線）](#五實機完整測試數據apple-m5-24-gb)
 - [六、實測證偽／放棄方案與物理牆結論](#六實測證偽放棄方案與物理牆結論)
 - [七、快速開始與 CLI 使用指南](#七快速開始與-cli-使用指南)
-- [八、專案結構與自動化測試](#八專案結構與自動化測試)
+- [八、原生 Swift macOS 控制台與多協定 Agent / Magpie 閘道](#八原生-swift-macos-控制台與多協定-agent--magpie-閘道)
+- [九、Phase 6–10 → Stage 1/2 → Route 3A：256K 高併發、Draft v4 與混合 2/3-bit 突破](#九phase-610--stage-12--route-3a256k-高併發draft-v4-與混合-23-bit-突破)
+- [十、多人併發甜蜜點實測、三方對照與未來硬體配比](#十多人併發甜蜜點實測三方對照與未來硬體配比)
+- [十一、專案結構、文件索引與自動化測試](#十一專案結構文件索引與自動化測試)
 
 ---
 
@@ -323,92 +336,139 @@ open "Inkling Turbo 控制台.app"
 
 ---
 
-## 九、DFlash 2 v2 無偏全詞表繁體中文蒸餾（Colab A100 實戰與 Apple M5 實測）
+## 九、Phase 6–10 → Stage 1/2 → Route 3A：256K 高併發、Draft v4 與混合 2/3-bit 突破
 
-針對繁體中文長句與程式碼領域的 DFlash 2 草稿微調，套件庫已包含資料前處理腳本與可直接遷移至 Google Colab（**G4 96 GB / A100 80 GB / A100 40 GB**）執行的 PyTorch / CUDA 三階段無偏蒸餾程式：
+在完成 Phase 0–5 單機底座與 DFlash 2 v2 蒸餾（Colab 無偏全詞表蒸餾，繁中 `t=1.0` `45.37 tok/s`、數學 `84.72 tok/s`、`10/10 PASS`）後，系統進一步演進為完整的企業級 256K 多人服務平台與混合 2/3-bit 推論引擎：
 
-### 1. 三階段蒸餾管線與 v1 → v2 關鍵演進
-1. **語料清理與去污**（[`scripts/prepare_dflash2_dataset.py`](scripts/prepare_dflash2_dataset.py)）：
-   產出隔離測試集的乾淨語料（`25,000` 筆訓練 prompt：`zh_tw 17,500` + `code 4,500` + `math 2,500` + `json 500`；`454` 筆驗證 prompt，不重疊校驗 `disjoint_check: true`）。
-2. **Stage 1 (`--stage generate`)**：以 vLLM 高吞吐採樣官方 `thinkingmachines/Inkling-2-Mini` 線上軌跡（`--gen-chunk-size 500 --max-gen-tokens 256`）。
-3. **Stage 2 (`--stage extract`)**：純 PyTorch `Inkling2TeacherPT`（支援 `NVFP4` / `MXFP8` 動態反量化與 `--offload-experts`，A100 40 GB 調至 `--extract-batch-size 12` 可將 PCIe 專家傳輸提速 **2.74×**）萃取 `[5, 23, 41, 48]` 隱藏特徵、**全詞表 `teacher_lse`（`logsumexp`）與 Softcapped Top-64 logits** 存成 per-layer INT8 safetensors 分片。
-4. **Stage 3 (`--stage train`) — v1 過銳化診斷與 v2 無偏全詞表蒸餾修復**：
-   - **v1 發現**：僅保留 Top-16 logits 重新歸一化並疊加 `0.3 * ce_loss`（one-hot 交叉熵）且凍結雙字詞轉移碼本時，雖能拉升 Greedy 接受長度（`2.299 → 2.355`），卻會造成機率分佈過銳化，導致 `t=1.0` 期望接受長度反向下降（`2.190 → 2.045`）。
-   - **v2 修復**：改為以 `teacher_lse` 還原 Top-64 真實全詞表機率並對剩餘尾部質量建立**無偏尾端分桶 Forward KL**（`--ce-weight 0.0`），同時解凍 `CandidateSelector` 雙字詞轉移碼本（`--train-codebooks --cb-lr 5e-5`）並拉高繁中採樣比至 `--zh-ratio 0.75`，匯出與 MLX 完全對齊的 81 張量 BF16 `model.safetensors`。
+### 1. Phase 6–10：256K 長上下文與高併發多人服務引擎（`d5ff7a8` → `58d0cec`）
+- **Hybrid Paged KV Pool（[`src/inkling_turbo/paged_cache.py`](src/inkling_turbo/paged_cache.py)）**：
+  - 8 層 Global 訪問採用 **64-token 分頁式 FWHT-128 `k8v4` 量化＋Quest 分頁邊界稀疏注意力（`sparse_budget=4096`）**，實測每頁精確佔用 `0.796875 MiB`（`12.75 KiB/tok`），**每位 256K 用戶僅需 `3.1875 GiB` Global KV ＋ `0.16 GiB` SWA/Conv = `3.35 GiB`**，且實測 5.8K → 22.9K 解碼速度維持 **`O(1)` 不掉速（`23.6 → 24.0 tok/s`）**。
+  - **64-token Radix Prefix Tree（0-Copy）**：跨多使用者／多輪對話共用系統提示與專案文件頁（引用計數＋安全 LRU 驅逐＋`BoundarySnapshot`/`TerminalSnapshot` 精準還原 SWA 與 48×4 ShortConv 狀態），支援選擇性非同步 SSD L2 Offload。
+- **Continuous Batching + Chunked Prefill + NAX 分頁注意力（[`src/inkling_turbo/scheduler.py`](src/inkling_turbo/scheduler.py)）**：
+  - 單一 GPU 排程執行緒支援 **`solo_turbo`（單人極速＋Draft v4）** 與 **`multi_user`（多人連續批次＋Paged KV）** 主開關切換（整合至原生 SwiftUI 控制台 App）。
+  - 實作 `paged_k8v4_dequantize` 接入 Metal 4 NAX `band_attention_nax`（48 邏輯層 `0.0` 位元等價），將 4-Agent `mixed_hol` 短請求 TTFT 壓低 **46.6×**（`29,061 → 623 ms`），雙層斷線偵測（`AsyncGateway` + `MSG_PEEK`）確保取消請求 `0` 殭屍槽位。
+  - 內建硬體自動偵測（[`src/inkling_turbo/hardware_profile.py`](src/inkling_turbo/hardware_profile.py)），自動依 24 GB → 64 GB → 96 GB → 128 GB → 256 GB 統一記憶體動態配置 KV 池、批次上限與前綴快取預算。
 
-### 2. Colab 驗證集演進（精確 Speculative Decoding 期望接受長度）
+### 2. Stage 1 & Stage 2：64K 混合實證雙語短表 ＋ Draft v4（4-bit QAT）（`18ef9bf`、`milestone-20261226-draft-v4`）
+- **Stage 1 零損加速（[`src/inkling_turbo/shortlist.py`](src/inkling_turbo/shortlist.py)）**：建構 **65,536 混合實證雙語草稿短表**（驗證端嚴格保持完整 200,058 詞表，0.00% 精度損耗）與 `M=1..16` 泛化驗證核。
+- **Stage 2 Draft v4（[`colab/dflash2_zhtw_finetune.py`](colab/dflash2_zhtw_finetune.py)）**：於 Colab L4（1,600 steps，納入 100 筆本機 M5 實跑 on-policy 軌跡）修復 Target-Matched 特徵抽取、FP32 Master Weights + 4-bit `gs=64` STE QAT、Student-Top8 ∪ Teacher-Top16 + Scheduled Sampling、密集 4-Anchor 取樣與 EMA 抗遺忘正則；在同機 8 場景溫控 A/B 較 v3 全面提速 **`+6.63%`**（30 題均速 `56.76 → 62.59 tok/s`，`+10.27%`）。
 
-| 訓練階段 | 繁中 Greedy $\tau$ | 繁中 `t=1.0` $\mathbb{E}[\tau]$ | 繁中 Pos-1 命中率 | Code/Math/JSON Greedy $\tau$ | Code/Math/JSON `t=1.0` $\mathbb{E}[\tau]$ |
-|---|---:|---:|---:|---:|---:|
-| 原始 `incoai/Inkling-2-Mini-DFlash2` | `1.854` | `1.755` | `43.1%` | `4.642` | `4.238` |
-| v2 Step 500 | `2.312` | `2.032` | `67.6%` | `4.988` | `4.448` |
-| v2 Step 1250 | `2.412` | `2.131` | `72.9%` | `5.201` | `4.514` |
-| **v2 Step 2000（BEST）** | **`2.428`** (**+31.0%**) | **`2.147`** (**+22.3%**) | **`73.8%`** (**+30.7%**) | **`5.191`** (**+11.8%**) | **`4.527`** (**+6.8%**) |
-
-### 3. Apple M5（24 GB）端到端實機驗收（`d4h4 + k5_core3 + DFlash 2 v2`）
-完整報表見 [`benchmarks/results/colab_dflash2_zhtw_v2_bench.md`](benchmarks/results/colab_dflash2_zhtw_v2_bench.md) 與 [`benchmarks/results/colab_dflash2_zhtw_v2_eval.json`](benchmarks/results/colab_dflash2_zhtw_v2_eval.json)：
-
-* **繁中日常（`zh_tw`, `t=1.0`）**：**`45.37 tok/s`**（較原版 DFlash 2 `39.89–41.40 tok/s` 再提升 `+4.0–5.5 tok/s`、較 Strata `+38%`）
-* **數學（`math`, `t=0.0`）**：**`84.72 tok/s`**（`tau=5.25`，較原版 `74.03–74.52 tok/s` 提升 `+13.7%`）
-* **JSON（`json`, `t=0.0`）**：**`92.36 tok/s`**（`tau=7.18`）｜**寫碼（`code`, `t=0.2`）**：**`58.51 tok/s`**（`tau=4.92`）
-* **記憶體與準確率**：Peak Metal **`11.93 GiB`**（9.6K 長文 `13.61 GiB`）、10 項自動化回歸評測 **`10 / 10 PASS`**（含台灣繁中零簡體字 `simp_hits=[]`）。
+### 3. Route 3A：48 層循環感知雙語 GPTQ+AWQ 混合 2/3-bit（`mix18`）＋ 零尾數 `VPT=8` 2-bit Metal 核（`09e3f6c`、`milestone-20261226-route3a`）
+- **雙語循環感知 GPTQ+AWQ 量化（[`colab/quantize_route3a_gptq.py`](colab/quantize_route3a_gptq.py)、[`scripts/assemble_route3a_mlx.py`](scripts/assemble_route3a_mlx.py)）**：
+  - 於 256 筆去污染雙語資料收集全 24 層精準 `w13` Hessian（核心層自動疊加 3 輪循環訪問）與 3,072 顆專家獨立 `down_proj` Hessian，透過 9 階 BF16-scale 最佳裁切＋批次 Cholesky GPTQ，將 2-bit 驗證 KL 誤差較 RTN 砍半（`0.3936 → 0.2028`）。
+  - 發現循環核心尾段 6 層（`layers [10, 13, 14, 15, 16, 17]`）跨輪誤差放大最顯著，組裝出 **`mix18`（18 層 2-bit + 6 核心層 3-bit，總權重 `8.94 GiB`，比舊 3-bit 省下 `2.14 GiB`）**。
+- **零尾數 `uint16_t` `VPT=8` 2-bit Metal 專核（[`src/inkling_turbo/kernels/moe_verify.py`](src/inkling_turbo/kernels/moe_verify.py)）**：
+  - 消除舊版 `VPT=16` 在 `K=2304/1152` 尾段的 50–75% SIMD 空轉，將 `gate_up` 提速 **1.37×**、`down_proj` 提速 **1.66×**（單次 48 層驗證省 `33 ms`），並統一 `M=1` 與 `M=8` 路徑達成位元一致。
 
 ---
 
-## 十、專案結構與自動化測試
+## 十、多人併發甜蜜點實測、三方對照與未來硬體配比
+
+### 1. 三方同機同題橫向對照（Apple M5 24 GB，詳見 [`docs/COMPARISON_3WAY_20261226.md`](docs/COMPARISON_3WAY_20261226.md)）
+
+| 實測指標（Apple M5 24 GB） | 舊 `3-bit` + `k5_core3` + Draft v4 | **Route 3A `mix18` + `k6_core4`（極速高分）** | **Route 3A `mix18` + `k6_core5`（正式預設）** | 獨立對照 `Neutrino-2` + `Draft v4` |
+|---|---:|---:|---:|---:|
+| 主模型權重體積 | `11.08 GiB` | **`8.94 GiB`** | **`8.94 GiB`** | `4.84 GB`（RSS `5.26 GiB`） |
+| 10 題標準回歸 | `10 / 10` | `9 / 10` | **`10 / 10`** | `10 / 10` |
+| **30 題進階鑑別精度** | `24 / 30` (80.0%) | **`28 / 30` (93.3% 平手最高)** | `27 / 30` (90.0%) | `28 / 30` (93.3%) |
+| ├ 繁中嚴格指令 (`Z01–Z04`) | `2 / 4`（滲簡體） | **`4 / 4`（0 簡體）** | **`4 / 4`（0 簡體）** | `4 / 4` |
+| **30 題平均解碼速度** | `62.59 tok/s` | **`59.99 tok/s`（`+9.6%` vs N2）** | `53.17 tok/s` | `54.74 tok/s` |
+| **Non-Thinking 4 場景平均** | `58.00 tok/s` | **`56.19 tok/s`（`+16.6%` vs N2）** | `55.32 tok/s` (`+14.8%`) | `48.18 tok/s` |
+| **長文 Prefill（2K–23K）** | `~700–1,000 tok/s` | **`662–707+ tok/s`（~2× 快！）** | **`662–707+ tok/s`（~2× 快！）** | `356–429 tok/s` |
+| 最大上下文 / 多人引擎 / 授權 | **256K / 15+ 人 / Apache-2.0** | **256K / 15+ 人 / Apache-2.0** | **256K / 15+ 人 / Apache-2.0** | 131K / 單機 / Fermion 1.1 |
+
+> **為何不進一步投入 Route 3B（Trellis/QTIP）**：以上對照已實證非 NAX 查表核在長上下文 Prefill 會慢近 2 倍，且在 128–256 GB 多人架構下省下的 ~3 GB RAM 微不足道；維持原生 MLX `mix18` 是最平衡的量產底座。
+
+### 2. 多人併發甜蜜點實測與未來硬體配比（詳見 [`docs/MULTI_USER_SIZING_20261226.md`](docs/MULTI_USER_SIZING_20261226.md)）
+
+於 Apple M5 24 GB 實測 `B=1..8` 突發與 `N=4..20` 交錯負載（`100%` 通過、Peak `≤ 13.34 GiB`），並結合單 GPU 閉環模擬校準未來機型（目標：一般辦公錯開提問、95% 首字等待 `TTFT p95 ≤ 2.0s`、每人輸出 `≥ 40 tok/s @ 256K`）：
+
+| 硬體規格 | 建議 `max_batch` | **一般辦公錯開（全 256K）甜蜜點** | **一般辦公錯開（中短文）甜蜜點** | **15 人錯開全 256K 實測／推演體感** |
+|---|---:|---:|---:|---|
+| **現有 M5 24 GB**（實測 `153 GB/s`） | `4`（`k6_core4`） | **6 人**（宜 ≤32K，`13 tok/s`） | **6–8 人**（`15–19 tok/s`，TTFT `0.5s`） | 排隊過久（`TTFT 10–30s`），僅供驗證與 6–8 人使用 |
+| **M5 Max 128 GB**（`546–614 GB/s`） | `4` | **12–13 人**（`42–49 tok/s`） | **15–16 人**（`48–57 tok/s`） | `36–43 tok/s`，`p50=0.15s / p95=3.0–3.8s`（堪用上緣） |
+| **M5 Ultra 96 GB**（`819+ GB/s`） | `6` | **14–16 人**（RAM 封頂 17 人） | **15–17 人** | `62+ tok/s`，但 96 GB 幾乎塞滿、缺 Radix 快取空間 |
+| **M5 Ultra 256 GB**（`819–1,092 GB/s`） | `6` | **23–31 人**（`44–57 tok/s`） | **28–39 人**（`53–64 tok/s`） | **`62–92 tok/s`，`TTFT p95 ≤ 0.16s`，還剩 `125 GiB` 存快取！** |
+
+---
+
+## 十一、專案結構、文件索引與自動化測試
+
+### 1. 技術論文與里程碑文件索引
+
+| 文件 | 內容摘要 |
+|---|---|
+| [`docs/PAPER_INKLING_TURBO_2026.md`](docs/PAPER_INKLING_TURBO_2026.md) | **完整技術論文**：架構推導、Metal 4 算子、256K 分頁 KV、Draft v4、Route 3A、三方實測與閉環硬體配比 |
+| [`docs/PROGRESS_LEDGER.md`](docs/PROGRESS_LEDGER.md) | **專案進度與里程碑總帳**：全期進度表、Git 標籤、雲端成本帳本、決策紀錄與後續路線圖 |
+| [`docs/MILESTONE_20261226.md`](docs/MILESTONE_20261226.md) | 里程碑 1：高併發多人引擎＋Stage 2 Draft v4（4-bit QAT）＋64K 雙語短表 |
+| [`docs/MILESTONE_20261226_ROUTE3A.md`](docs/MILESTONE_20261226_ROUTE3A.md) | 里程碑 2：方案 3A `mix18` 混合 2/3-bit GPTQ+AWQ ＋ 零尾數 `VPT=8` 2-bit Metal 核 |
+| [`docs/COMPARISON_3WAY_20261226.md`](docs/COMPARISON_3WAY_20261226.md) | 三方同機橫向對照（舊 3-bit vs Route 3A `mix18` vs `FermionResearch/Neutrino-2`） |
+| [`docs/MULTI_USER_SIZING_20261226.md`](docs/MULTI_USER_SIZING_20261226.md) | 多人併發掃描（`B=1..8`、`N=4..20`）、一般使用者甜蜜點實測與 M5 Max/Ultra 採購指南 |
+
+### 2. 專案目錄結構
 
 ```text
 inkling-turbo/
 ├── .env.example                # 環境變數、目錄路徑與推論預設範本
-├── app/InklingTurboConsole/    # 原生 SwiftUI macOS 14+ 控制台 App（Package.swift + SwiftUI Views）
+├── app/InklingTurboConsole/    # 原生 SwiftUI macOS 14+ 控制台 App（含單人極速／多人共用主開關）
+├── docs/                       # 完整技術論文、專案進度總帳、里程碑、三方對照與硬體配比報告
 ├── src/inkling_turbo/
 │   ├── cli.py                  # CLI 入口 (info / chat / bench / eval / engine / daemon / serve)
 │   ├── config.py               # Inkling-2-Mini (inkling2_loop) 與 RuntimeConfig 規格
+│   ├── hardware_profile.py     # Apple Silicon 統一記憶體自動偵測與動態 KV/批次預算配置
+│   ├── paged_cache.py          # HybridPagedKVPool (FWHT-128 k8v4 + Quest 4K) + 64-tok Radix Prefix Tree + SSD Offload
+│   ├── scheduler.py            # 單 GPU 連續批次排程器（solo_turbo + multi_user + Chunked Prefill）
+│   ├── async_gateway.py        # 高併發非同步四協定閘道（OpenAI/Anthropic/Ollama/Magpie）與斷線零殭屍取消
+│   ├── tenant.py               # 多租戶公平配額與速率管理
+│   ├── shortlist.py            # 64K 混合實證雙語草稿短表產生與載入器
 │   ├── dialect.py              # Inkling channel/tool 解析器、7 級思考正規化與 SSRF 防護
 │   ├── engine_server.py        # 獨立 MLX/Metal 推論引擎行程與 /health /metrics 端點
-│   ├── gateway.py              # 零 MLX 四協定 Agent/Magpie 閘道、JIT 喚醒與控制守護程式
+│   ├── gateway.py              # 零 MLX 閘道控制面、JIT 喚醒與控制守護程式
 │   ├── env.py                  # 集中式 .env 解析與預設參數載入模組
-│   ├── loader.py               # 純文字選擇性載入與執行期 d4h4 混合量化
-│   ├── model.py                # 48-visit Looped Transformer、MoE 排序與融合調度
+│   ├── loader.py               # 選擇性載入、混合位寬載入與執行期 d4h4 混合量化
+│   ├── model.py                # 48-visit Looped Transformer、paged forward、MoE 排序與融合調度
 │   ├── cache.py                # SinkRingKVCache / SinkKVCache / ConvStateCache O(1) 回滾
+│   ├── prefix_cache.py         # 單人前綴 KV 快取管理
 │   ├── generate.py             # 1-token 自回歸引擎（含 Chunked Prefill）
-│   ├── dflash2.py              # DFlash 2 區塊擴散草稿模型（融合投影與 Metal 選擇器）
-│   ├── dflash2_inspect.py      # DFlash 2 safetensors 檢查工具
-│   ├── speculative.py          # Speculative 解碼、Compact Top-256 拒絕採樣、Prompt Lookup
+│   ├── dflash2.py              # DFlash 2 區塊擴散草稿模型（4-bit QAT、短表映射與 Metal 選擇器）
+│   ├── speculative.py          # Speculative 解碼、Compact Top-256 拒絕採樣、Prompt Lookup 與 Roofline 回退
 │   └── kernels/
 │       ├── attention.py        # swa_sconv_attn_prep_{1tok,block}, ring/full 1-pass & NAX Flash
+│       ├── paged_kv.py         # 原地 Metal 4 分頁 KV 寫入、FWHT-128 k8v4 反量化與 Quest 稀疏核
 │       ├── conv.py             # short_conv (4-tap), dynamic_conv
 │       ├── depth.py            # depth_mix, attention_residual, message_gates
 │       ├── moe.py              # route_decode, softcapped_swiglu_fused, combine_routes_sconv_*
 │       ├── moe_nax.py          # M5 NAX segmented sorted gather, row_map, Softcapped SwiGLU epilogue (Apache-2.0)
-│       ├── moe_verify.py       # Verify-block L2-cache expert-ordered affine QMV (Apache-2.0)
+│       ├── moe_verify.py       # Verify-block L2 聚合核 ＋ 零尾數 uint16_t VPT=8 2-bit Metal 專核 (Apache-2.0)
 │       └── draft.py            # vocab_top16_fused, candidate_select_path_fused
 ├── benchmarks/
 │   ├── speed_bench.py          # 5 場景測速腳本
-│   ├── accuracy_eval.py        # 10 項自動化評測（數學×3 / Python 單測×4 / JSON+4K大海撈針×2 / 繁中零簡體×1）
-│   ├── profile_decode.py       # 細顆粒微算子延遲拆解工具
-│   └── results/                # Phase 0 基線與最新 Phase 5 實測報告（JSON / Markdown）
+│   ├── accuracy_eval.py        # 10 項自動化評測
+│   ├── accuracy_eval_extended.py   # 30 題進階鑑別評測（Math/Coding/Logic/JSON/LongCtx/zh-TW）
+│   ├── bench_dflash2_v4_ab.py  # 8 場景溫控交錯 Draft A/B 評測
+│   ├── multi_agent_loadtest.py # 跨平台（macOS/Windows）多代理高併發壓測與隔離驗證
+│   ├── bench_concurrency_sweep.py  # 多人突發、Agent 交錯與 23K 長文 KV/Prefill 掃描
+│   ├── bench_sweet_spot.py     # B=1..6 逐槽拐點與一般使用者錯開甜蜜點量測（新機開箱必跑）
+│   └── results/                # 完整 JSON / Markdown 實測數據歸檔
 ├── colab/
-│   ├── dflash2_pt.py           # PyTorch / CUDA DFlash 2 Drafter 與 LoRA / BF16 匯出模組
+│   ├── dflash2_pt.py           # PyTorch / CUDA DFlash 2（含 4-bit STE QAT、FP32 master、BF16 匯出）
 │   ├── inkling2_teacher_pt.py  # 48-visit Inkling-2-Mini PyTorch Teacher（NVFP4 / MXFP8 反量化）
-│   ├── dflash2_zhtw_finetune.py    # generate → extract → train 三階段 Colab 斷點續訓腳本
-│   └── dflash2_zhtw_finetune.ipynb # Colab G4 (96 GB) / A100 / L4 開箱即用 Notebook
+│   ├── dflash2_zhtw_finetune.py    # Stage 2 Draft v4 三階段 Colab 斷點續訓腳本
+│   ├── quantize_route3a_gptq.py    # Route 3A 48 層循環感知雙語 GPTQ+AWQ 量化器
+│   └── dflash2_zhtw_finetune.ipynb # Colab L4 / A100 / G4 開箱即用 Notebook
 ├── scripts/
+│   ├── assemble_route3a_mlx.py     # 本機組裝 all2bit / mix18 混合位寬 MLX 權重
+│   ├── generate_local_onpolicy_m5.py # 本機 M5 deployed 模型 on-policy 軌跡採樣
 │   ├── build_macos_app.sh      # 編譯 Swift 控制台並封裝簽署 Inkling Turbo 控制台.app
-│   ├── distill_dflash2.py      # 本機 MLX DFlash 2 繁中 / 寫碼 LoRA 自蒸餾管線
-│   └── prepare_dflash2_dataset.py  # 繁中 / Code / Math / JSON 語料下載清理與去污管線
-└── tests/
-    ├── test_env_config.py      # .env 解析、優先序與 CLI 預設覆寫測試
-    ├── test_server_gateway.py  # Channel 解析、SSRF 防護、四協定 Magpie 閘道與遙測 API 測試
-    ├── test_colab_dflash2_prep.py  # 資料清理去污、Notebook 格式與 PyTorch/MLX 對齊測試
-    ├── test_phase5_omlx_kernels.py # Phase 5 moe_verify & moe_nax 位元等價測試
-    └── ...                     # 數值對齊、O(1) 回滾與 Metal kernel 回歸測試
+│   ├── distill_dflash2.py      # 本機 MLX DFlash 2 LoRA 自蒸餾管線
+│   └── prepare_dflash2_dataset.py  # 繁中 / Code / Math / JSON 語料清理與去污管線
+└── tests/                      # 21 組單元與整合測試（涵蓋位元等價、分頁 KV、高併發與閘道）
 ```
 
-### 執行完整測試套件
+### 3. 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 · MLX 0.32.5）：**`84 passed, 3 skipped in 138.62s`**（3 項 skipped 分別為選配的本地蒸餾檢查點測試，以及本機精簡 `.venv` 未安裝 PyTorch 時跳過的兩項 PyTorch 驗證測試 — 該兩項皆已於獨立驗證環境通過）：
+最近一次完整實機測試（Apple M5 24 GB · MLX 0.32.5 · Route 3A `mix18`）：**`131 passed, 2 skipped, 0 failed`**（2 項 skipped 為本機精簡 `.venv` 未安裝 PyTorch 時自動跳過的 PyTorch 對照測試）：
 
 ```bash
-.venv/bin/pytest tests/ -v
+.venv/bin/pytest tests/ -q
 ```
