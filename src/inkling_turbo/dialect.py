@@ -50,9 +50,9 @@ _THINKING_ALIASES: dict[str, str] = {
     "enabled": "high",
     "enable": "high",
     "true": "high",
-    "auto": "high",
+    "auto": "auto",
     "default": "high",
-    "adaptive": "high",
+    "adaptive": "auto",
     "xhigh": "xhigh",
     "very_high": "xhigh",
     "max": "max",
@@ -119,6 +119,8 @@ def normalize_thinking_level(
 
 def normalize_config_effort(value: Any) -> str:
     norm = normalize_thinking_level(value, "none")
+    if norm == "auto":
+        return "auto"
     if isinstance(norm, float):
         if norm <= 0.0:
             return "none"
@@ -234,7 +236,9 @@ def extract_request_thinking(
                 eff = _budget_to_effort(th["budget_tokens"])
                 if eff is not None:
                     return eff, budget
-            if str(th.get("type") or "").strip().lower() in ("enabled", "adaptive") or th.get("enabled") is True:
+            if str(th.get("type") or "").strip().lower() == "adaptive":
+                return "auto", budget
+            if str(th.get("type") or "").strip().lower() == "enabled" or th.get("enabled") is True:
                 return "high", budget
         elif th not in (None, ""):
             eff = normalize_thinking_level(th, None)

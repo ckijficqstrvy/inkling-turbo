@@ -29,6 +29,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..effort_router import EFFORT_ORDER, escalate_effort, route_reasoning_effort
 from .mcp import MCPPluginManager
 from .plugins import PluginManager, repair_and_validate_tool_call, run_redteam_suite
 from .safety import (
@@ -320,6 +321,7 @@ class AgentService:
         self._event_queues: dict[str, queue.Queue[dict[str, Any] | None]] = {}
         self._todos: list[dict[str, str]] = []
         self._undo_stack: list[dict[str, Any]] = []
+        self._session_auto_effort: dict[str, str] = {}
 
     # ------------------------------------------------------------------
     # Safety & Config helpers
@@ -420,6 +422,8 @@ class AgentService:
         p = self._session_path(session_id)
         if p.is_file():
             p.unlink(missing_ok=True)
+        with self._lock:
+            self._session_auto_effort.pop(session_id, None)
         return {"ok": True, "session_id": session_id}
 
     def fork_session(self, source_session_id: str, up_to_index: int | None = None) -> dict[str, Any]:
@@ -535,6 +539,7 @@ class AgentService:
                 max_tokens=120,
                 on_delta=lambda _s: None,
                 on_thinking=lambda _s: None,
+                exact_effort=True,
             )
             raw = (res.get("content") or "").strip()
             m = re.search(r"\{[\s\S]*\}", raw)
@@ -905,6 +910,7 @@ class AgentService:
                 max_tokens=1024,
                 on_delta=lambda _s: None,
                 on_thinking=lambda _s: None,
+                exact_effort=True,
             )
             return {"ok": True, "result": redact_secrets(sub_res.get("content") or "", extra)}
 
@@ -1142,6 +1148,7 @@ class AgentService:
                 max_tokens=400,
                 on_delta=lambda _s: None,
                 on_thinking=lambda _s: None,
+                exact_effort=True,
             )
             summary_text = (res.get("content") or "").strip()
         except Exception:
@@ -1207,9 +1214,51 @@ class AgentService:
             if mode == "agent":
                 self.skills.refresh()
 
-            # In Agent tool mode, avoid Inkling-2-Mini's effort=0 + tools thinking degeneration trap:
-            # map "default" -> "low" (0.2) for Agent mode, while plain chat keeps server default ("none").
-            effective_effort = "low" if (mode == "agent" and reasoning_effort == "default") else reasoning_effort
+            # Resolve effective reasoning effort:
+            # - "auto" (or "default" when server default is "auto") runs Route A difficulty routing
+            #   with monotonic session stickiness to preserve Prefix KV Cache.
+            # - Otherwise in Agent tool mode, map "default" -> "low" (avoid effort=0 + tools trap).
+            cfg_default_effort = str(self._get_config().get("default_reasoning_effort") or "none").strip().lower()
+            auto_mode = (reasoning_effort == "auto") or (
+                reasoning_effort == "default" and cfg_default_effort == "auto"
+            )
+            history = self.load_session_messages(session_id)
+            atts_list = list(attachments or [])
+            user_content = self._build_user_content(prompt, atts_list)
+            routed_reason = ""
+            routed_escalated = False
+            routed_from_effort = ""
+            if auto_mode:
+                with self._lock:
+                    prev_sticky = self._session_auto_effort.get(session_id)
+                # Hydrate sticky floor from persisted session JSONL after restart or fork_session.
+                if not prev_sticky:
+                    for hist_msg in reversed(history):
+                        if hist_msg.get("role") == "assistant":
+                            cand = str(hist_msg.get("routed_effort") or "").strip().lower()
+                            if cand in EFFORT_ORDER:
+                                prev_sticky = cand
+                                break
+                effective_effort, route_reason = route_reasoning_effort(
+                    [{"role": "user", "content": user_content}],
+                    has_tools=(mode == "agent"),
+                    mode=mode,
+                    sticky_effort=prev_sticky,
+                )
+                routed_reason = route_reason
+                with self._lock:
+                    self._session_auto_effort[session_id] = effective_effort
+                emit(
+                    {
+                        "type": "effort_routed",
+                        "effort": effective_effort,
+                        "reason": route_reason,
+                        "escalated": False,
+                    }
+                )
+                emit({"type": "status", "message": f"自動思考路由：{effective_effort}（{route_reason}）"})
+            else:
+                effective_effort = "low" if (mode == "agent" and reasoning_effort == "default") else reasoning_effort
 
             # Build conversation messages (keep static system prompt for Prefix KV Cache!)
             sys_prompt = AGENT_SYSTEM_PROMPT if mode == "agent" else PLAIN_SYSTEM_PROMPT
@@ -1220,12 +1269,9 @@ class AgentService:
                 if skill_block:
                     sys_prompt = f"{sys_prompt}\n\n{skill_block}"
 
-            history = self.load_session_messages(session_id)
             messages: list[dict[str, Any]] = [{"role": "system", "content": sys_prompt}]
             messages.extend(self._prepare_history_messages(history, emit))
 
-            atts_list = list(attachments or [])
-            user_content = self._build_user_content(prompt, atts_list)
             messages.append({"role": "user", "content": user_content})
             persisted_msg: dict[str, Any] = {"role": "user", "content": prompt, "ts": time.time()}
             if atts_list:
@@ -1244,6 +1290,7 @@ class AgentService:
                 tools = base_tools + (SKILL_TOOLS_SCHEMA if enable_skills else []) + (self.mcp.get_openai_tools() if enable_mcp else [])
 
             watchdog = _StallWatchdog(max_repeat=3)
+            tool_fail_streak = 0
             final_text = ""
             total_comp_tokens = 0
             last_ttft_ms = 0.0
@@ -1345,6 +1392,7 @@ class AgentService:
                         max_tokens=4096,
                         on_delta=lambda s: emit({"type": "delta", "text": s}),
                         on_thinking=lambda _s: None,
+                        exact_effort=True,
                     )
                     rec_text = (rec.get("content") or "").strip()
                     if rec_text:
@@ -1389,6 +1437,18 @@ class AgentService:
                         stall_msg = f"StallWatchdog：偵測到重複呼叫相同工具 {tname}，已中止迴圈。"
                         emit({"type": "tool_result", "tool": tname, "ok": False, "result": {"error": stall_msg}})
                         messages.append({"role": "tool", "tool_call_id": tc["id"], "name": tname, "content": json.dumps({"ok": False, "error": stall_msg}, ensure_ascii=False)})
+                        if auto_mode and effective_effort != "high":
+                            new_eff = escalate_effort(effective_effort, steps=1)
+                            if new_eff != effective_effort:
+                                if not routed_from_effort:
+                                    routed_from_effort = effective_effort
+                                effective_effort = new_eff
+                                routed_escalated = True
+                                routed_reason = "偵測工具重複卡關，自動升級思考"
+                                with self._lock:
+                                    self._session_auto_effort[session_id] = effective_effort
+                                emit({"type": "effort_routed", "effort": effective_effort, "from_effort": routed_from_effort, "reason": routed_reason, "escalated": True})
+                                emit({"type": "status", "message": f"工具重複卡關，思考升級至 {effective_effort}"})
                         continue
 
                     mcp_ann = self.mcp.get_tool_annotations(tname) if tname.startswith("mcp__") else None
@@ -1490,6 +1550,23 @@ class AgentService:
                     add_span("mcp" if tname.startswith("mcp__") else "tool", tname, tool_t0, time.monotonic(), "OK" if tool_out.get("ok") else "ERR")
 
                     emit({"type": "tool_result", "tool": tname, "ok": bool(tool_out.get("ok")), "result": tool_out})
+                    if tool_out.get("ok"):
+                        tool_fail_streak = 0
+                    else:
+                        tool_fail_streak += 1
+                        if auto_mode and tool_fail_streak >= 2 and effective_effort != "high":
+                            new_eff = escalate_effort(effective_effort, steps=1)
+                            if new_eff != effective_effort:
+                                if not routed_from_effort:
+                                    routed_from_effort = effective_effort
+                                effective_effort = new_eff
+                                routed_escalated = True
+                                routed_reason = "工具連續失敗自動升級思考"
+                                tool_fail_streak = 0
+                                with self._lock:
+                                    self._session_auto_effort[session_id] = effective_effort
+                                emit({"type": "effort_routed", "effort": effective_effort, "from_effort": routed_from_effort, "reason": routed_reason, "escalated": True})
+                                emit({"type": "status", "message": f"工具連續失敗，思考升級至 {effective_effort}"})
                     tool_cap = 250_000 if tname in ("load_skill", "read_skill_resource") else 24_000
                     messages.append(
                         {
@@ -1506,7 +1583,14 @@ class AgentService:
                 emit({"type": "delta", "text": notice})
                 final_text = notice
             if final_text:
-                self._append_session_message(session_id, {"role": "assistant", "content": final_text, "ts": time.time()})
+                asst_msg: dict[str, Any] = {"role": "assistant", "content": final_text, "ts": time.time()}
+                if auto_mode:
+                    asst_msg["routed_effort"] = effective_effort
+                    asst_msg["routed_reason"] = routed_reason
+                    asst_msg["routed_escalated"] = routed_escalated
+                    if routed_from_effort:
+                        asst_msg["routed_from_effort"] = routed_from_effort
+                self._append_session_message(session_id, asst_msg)
             emit(
                 {
                     "type": "done",
@@ -1622,16 +1706,31 @@ class AgentService:
                         max_tokens=16,
                         on_delta=lambda _s: None,
                         on_thinking=lambda _s: None,
+                        exact_effort=True,
+                    )
+                    content_txt = (out.get("content") or "").strip()
+                    thinking_len = len(out.get("thinking") or "")
+                    finish_reason = out.get("finish_reason") or "unknown"
+                    detail = (
+                        content_txt[:60]
+                        if content_txt
+                        else f"無輸出內容 (finish_reason={finish_reason}, thinking_chars={thinking_len})"
                     )
                     checks.append(
                         {
                             "name": "實機引擎串流連線測試",
-                            "passed": bool((out.get("content") or "").strip()),
-                            "detail": (out.get("content") or "").strip()[:60],
+                            "passed": bool(content_txt),
+                            "detail": detail,
                         }
                     )
                 except Exception as exc:
-                    checks.append({"name": "實機引擎串流連線測試", "passed": False, "detail": str(exc)[:120]})
+                    checks.append(
+                        {
+                            "name": "實機引擎串流連線測試",
+                            "passed": False,
+                            "detail": (str(exc) or type(exc).__name__)[:120],
+                        }
+                    )
             else:
                 checks.append({"name": "實機引擎串流連線測試", "passed": False, "detail": f"引擎未啟動：{eng_msg}"})
 

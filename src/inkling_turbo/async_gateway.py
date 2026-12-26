@@ -22,6 +22,7 @@ from typing import Any, Callable, Optional
 import h11
 
 from .dialect import SUPPORTED_REASONING_LEVELS, THINKING_LEVELS, extract_request_thinking
+from .effort_router import route_reasoning_effort
 from .tenant import MultiTenantGuard, TenantIdentity
 
 MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024
@@ -476,15 +477,29 @@ class AsyncGatewayServer:
         }
 
     def _resolve_effort(
-        self, req: dict[str, Any], headers: list[tuple[bytes, bytes]], *, has_tools: bool = False
+        self,
+        req: dict[str, Any],
+        headers: list[tuple[bytes, bytes]],
+        *,
+        has_tools: bool = False,
+        messages: list[dict[str, Any]] | None = None,
     ) -> str | float:
         cfg = self.mgr.get_config()
         exact_hdr = _header_get(headers, "X-Inkling-Exact-Effort") == "1"
         if cfg.get("force_reasoning_effort") and not exact_hdr:
-            return cfg["default_reasoning_effort"]
+            forced = cfg["default_reasoning_effort"]
+            if forced == "auto":
+                sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
+                eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+                return eff_routed
+            return forced
         hdr = _header_get(headers, "X-Thinking-Level") or None
         eff, _ = extract_request_thinking(req, header_effort=hdr)
         resolved = eff if eff is not None else cfg["default_reasoning_effort"]
+        if resolved == "auto":
+            sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
+            eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+            return eff_routed
         if has_tools and str(resolved).strip().lower() in ("none", "0", "0.0", "off"):
             return "low"
         return resolved
@@ -730,6 +745,19 @@ class AsyncGatewayServer:
                 # Always deliver /internal/cancel OUTSIDE watcher task so watcher.cancel() can NEVER abort it!
                 await _send_cancel_once()
             self.mgr._last_activity = time.time()
+            if (
+                http_code == 200
+                and not err_text
+                and not client_disconnected.is_set()
+                and isinstance(payload.get("messages"), list)
+            ):
+                self.mgr.sticky_effort.record_turn(
+                    payload["messages"],
+                    str(done_obj.get("content") or ""),
+                    has_tools=bool(payload.get("tools")),
+                    effort=str(payload.get("reasoning_effort") or ""),
+                    has_tool_calls=bool(done_obj.get("tool_calls")),
+                )
             sp = done_obj.get("spec_stats") or {}
             rec = {
                 "id": req_id,
@@ -948,7 +976,7 @@ class AsyncGatewayServer:
                 return await self._send_error(conn, writer, 503, err)
             msgs, tools = self._convert_anthropic(body_obj)
             payload_b = json.dumps(
-                {"messages": msgs, "tools": tools, "reasoning_effort": self._resolve_effort(body_obj, headers)}
+                {"messages": msgs, "tools": tools, "reasoning_effort": self._resolve_effort(body_obj, headers, has_tools=bool(tools), messages=msgs)}
             ).encode("utf-8")
             backend = _AsyncBackendStream("127.0.0.1", int(self.mgr.get_config()["engine_port"]))
             try:
@@ -1031,7 +1059,8 @@ class AsyncGatewayServer:
         stream = bool(req.get("stream", False))
         include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
         tools_req = req.get("tools")
-        effort = self._resolve_effort(req, headers, has_tools=bool(tools_req))
+        msgs_req = req.get("messages") or []
+        effort = self._resolve_effort(req, headers, has_tools=bool(tools_req), messages=msgs_req)
         max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 8192)
         payload = {
             "messages": req.get("messages") or [],
@@ -1162,7 +1191,7 @@ class AsyncGatewayServer:
             "max_tokens": int(req.get("max_tokens") or 4096),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(mapped, headers),
+            "reasoning_effort": self._resolve_effort(mapped, headers, messages=mapped["messages"]),
             "stop": req.get("stop"),
             "stream": stream,
         }
@@ -1244,7 +1273,7 @@ class AsyncGatewayServer:
             "max_tokens": int(req.get("max_output_tokens") or 8192),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req, headers, has_tools=bool(tools_req)),
+            "reasoning_effort": self._resolve_effort(req, headers, has_tools=bool(tools_req), messages=msgs),
             "tools": tools_req,
             "stream": stream,
         }
@@ -1323,7 +1352,7 @@ class AsyncGatewayServer:
             "max_tokens": int(req.get("max_tokens") or 8192),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req, headers, has_tools=bool(tools)),
+            "reasoning_effort": self._resolve_effort(req, headers, has_tools=bool(tools), messages=msgs),
             "tools": tools,
             "stop": req.get("stop_sequences"),
             "stream": stream,
@@ -1449,7 +1478,7 @@ class AsyncGatewayServer:
             "max_tokens": int(opts.get("num_predict") or 8192),
             "temperature": opts.get("temperature", 0.7),
             "top_p": opts.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req, headers, has_tools=bool(tools_req)),
+            "reasoning_effort": self._resolve_effort(req, headers, has_tools=bool(tools_req), messages=req.get("messages") or []),
             "tools": tools_req,
             "stop": opts.get("stop"),
             "stream": stream,
@@ -1522,7 +1551,7 @@ class AsyncGatewayServer:
             "max_tokens": int(opts.get("num_predict") or 8192),
             "temperature": opts.get("temperature", 0.7),
             "top_p": opts.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(mapped, headers),
+            "reasoning_effort": self._resolve_effort(mapped, headers, messages=mapped["messages"]),
             "stop": opts.get("stop"),
             "stream": stream,
         }

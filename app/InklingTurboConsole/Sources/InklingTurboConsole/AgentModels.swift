@@ -39,6 +39,18 @@ struct AgentStoredMessage: Codable {
     let role: String
     let content: String
     let ts: Double?
+    let routedEffort: String?
+    let routedReason: String?
+    let routedEscalated: Bool?
+    let routedFromEffort: String?
+
+    enum CodingKeys: String, CodingKey {
+        case role, content, ts
+        case routedEffort = "routed_effort"
+        case routedReason = "routed_reason"
+        case routedEscalated = "routed_escalated"
+        case routedFromEffort = "routed_from_effort"
+    }
 }
 
 struct AgentSessionMessagesResponse: Codable {
@@ -526,6 +538,10 @@ struct AgentTimelineEntry: Identifiable {
     var showRaw: Bool = false
     var metrics: AgentReplyMetrics? = nil
     var waterfall: [WaterfallSpan] = []
+    var routedEffort: String? = nil
+    var routedFromEffort: String? = nil
+    var routedReason: String? = nil
+    var routedEscalated: Bool = false
     var streamStartDate: Date? = nil
     var streamChunkCount: Int = 0
 }

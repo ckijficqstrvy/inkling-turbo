@@ -37,6 +37,7 @@ from .dialect import (
     extract_request_thinking,
     normalize_config_effort,
 )
+from .effort_router import StickyEffortCache, route_reasoning_effort
 from .env import REPO_ROOT, Settings, get_settings
 from .tenant import MultiTenantGuard
 
@@ -898,6 +899,7 @@ class GatewayManager:
         self.recent_requests: collections.deque[dict[str, Any]] = collections.deque(maxlen=100)
         self.telemetry_series: collections.deque[dict[str, Any]] = collections.deque(maxlen=60)
         self._resp_cache: dict[str, tuple[tuple[Any, ...], bytes]] = {}
+        self.sticky_effort = StickyEffortCache(max_entries=512)
 
     @property
     def running(self) -> bool:
@@ -1273,14 +1275,29 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "default_effort": cfg["default_reasoning_effort"],
         }
 
-    def _resolve_effort(self, req: dict[str, Any], *, has_tools: bool = False) -> str | float:
+    def _resolve_effort(
+        self,
+        req: dict[str, Any],
+        *,
+        has_tools: bool = False,
+        messages: list[dict[str, Any]] | None = None,
+    ) -> str | float:
         cfg = self.mgr.get_config()
         exact_hdr = str(self.headers.get("X-Inkling-Exact-Effort") or "").strip() == "1"
         if cfg.get("force_reasoning_effort") and not exact_hdr:
-            return cfg["default_reasoning_effort"]
+            forced = cfg["default_reasoning_effort"]
+            if forced == "auto":
+                sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
+                eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+                return eff_routed
+            return forced
         hdr = self.headers.get("X-Thinking-Level")
         eff, _ = extract_request_thinking(req, header_effort=hdr)
         resolved = eff if eff is not None else cfg["default_reasoning_effort"]
+        if resolved == "auto":
+            sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
+            eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+            return eff_routed
         # Guard against Inkling-2-Mini effort=none + tools degeneration for external Agent clients
         if has_tools and str(resolved).strip().lower() in ("none", "0", "0.0", "off"):
             return "low"
@@ -1399,6 +1416,14 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
                 self.mgr.pool.discard(conn)
 
             self.mgr._last_activity = time.time()
+            if http_code == 200 and not err_text and isinstance(payload.get("messages"), list):
+                self.mgr.sticky_effort.record_turn(
+                    payload["messages"],
+                    str(done_obj.get("content") or ""),
+                    has_tools=bool(payload.get("tools")),
+                    effort=str(payload.get("reasoning_effort") or ""),
+                    has_tool_calls=bool(done_obj.get("tool_calls")),
+                )
             sp = done_obj.get("spec_stats") or {}
             rec = {
                 "id": req_id,
@@ -1674,7 +1699,8 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         stream = bool(req.get("stream", False))
         include_usage = bool((req.get("stream_options") or {}).get("include_usage", False))
         tools_req = req.get("tools")
-        effort = self._resolve_effort(req, has_tools=bool(tools_req))
+        msgs_req = req.get("messages") or []
+        effort = self._resolve_effort(req, has_tools=bool(tools_req), messages=msgs_req)
         max_tokens = int(req.get("max_completion_tokens") or req.get("max_tokens") or 8192)
         payload = {
             "messages": req.get("messages") or [],
@@ -1791,7 +1817,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "max_tokens": int(req.get("max_tokens") or 4096),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(mapped),
+            "reasoning_effort": self._resolve_effort(mapped, messages=mapped["messages"]),
             "stop": req.get("stop"),
             "stream": stream,
         }
@@ -1851,7 +1877,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "max_tokens": int(req.get("max_output_tokens") or 8192),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools_req)),
+            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools_req), messages=msgs),
             "tools": tools_req,
             "stream": stream,
         }
@@ -1902,7 +1928,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         if not ok:
             return self._send_error_json(503, err)
         msgs, tools = _convert_anthropic_messages(req)
-        payload = json.dumps({"messages": msgs, "tools": tools, "reasoning_effort": self._resolve_effort(req)}).encode("utf-8")
+        payload = json.dumps({"messages": msgs, "tools": tools, "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools), messages=msgs)}).encode("utf-8")
         port = int(self.mgr.get_config()["engine_port"])
         conn: Optional[http.client.HTTPConnection] = None
         reusable = False
@@ -1928,7 +1954,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "max_tokens": int(req.get("max_tokens") or 8192),
             "temperature": req.get("temperature", 0.7),
             "top_p": req.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools)),
+            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools), messages=msgs),
             "tools": tools,
             "stop": req.get("stop_sequences"),
             "stream": stream,
@@ -2035,7 +2061,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "max_tokens": int(opts.get("num_predict") or 8192),
             "temperature": opts.get("temperature", 0.7),
             "top_p": opts.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools_req)),
+            "reasoning_effort": self._resolve_effort(req, has_tools=bool(tools_req), messages=req.get("messages") or []),
             "tools": tools_req,
             "stop": opts.get("stop"),
             "stream": stream,
@@ -2096,7 +2122,7 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             "max_tokens": int(opts.get("num_predict") or 8192),
             "temperature": opts.get("temperature", 0.7),
             "top_p": opts.get("top_p", 0.95),
-            "reasoning_effort": self._resolve_effort(mapped),
+            "reasoning_effort": self._resolve_effort(mapped, messages=mapped["messages"]),
             "stop": opts.get("stop"),
             "stream": stream,
         }

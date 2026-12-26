@@ -4,7 +4,7 @@ struct GatewayView: View {
     @ObservedObject var store: ConsoleStore
     @State private var revealKey = false
 
-    private let effortOptions = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+    private let effortOptions = ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
     var body: some View {
         ScrollView {
@@ -156,10 +156,10 @@ struct GatewayView: View {
                             .frame(width: 165, alignment: .leading)
                         Picker("", selection: cfg.defaultReasoningEffort) {
                             ForEach(effortOptions, id: \.self) { lv in
-                                Text(lv).tag(lv)
+                                Text(lv == "auto" ? "auto（自動路由）" : lv).tag(lv)
                             }
                         }
-                        .frame(width: 130)
+                        .frame(width: 155)
                     }
                     Toggle("強制覆蓋外部客戶端指定深度", isOn: cfg.forceReasoningEffort)
                 }

@@ -20,7 +20,7 @@ struct AgentTestView: View {
     @State private var scrollMonitor: Any? = nil
     @State private var copiedEntryId: UUID? = nil
 
-    private let reasoningLevels = ["default", "none", "low", "medium", "high"]
+    private let reasoningLevels = ["default", "auto", "none", "low", "medium", "high"]
 
     var body: some View {
         ZStack {
@@ -37,7 +37,7 @@ struct AgentTestView: View {
 
                     Picker("", selection: $agent.reasoningEffort) {
                         ForEach(reasoningLevels, id: \.self) { lvl in
-                            Text(lvl == "default" ? "預設思考" : "思考:\(lvl)").tag(lvl)
+                            Text(lvl == "default" ? "預設思考" : (lvl == "auto" ? "自動路由" : "思考:\(lvl)")).tag(lvl)
                         }
                     }
                     .labelsHidden()
@@ -806,6 +806,32 @@ struct AgentTestView: View {
                     waterfallView(entry.waterfall)
                 }
 
+                // Auto-routed thinking effort badge (shown directly below reply)
+                if let eff = entry.routedEffort, !eff.isEmpty {
+                    let routeText: String = {
+                        if entry.routedEscalated, let from = entry.routedFromEffort, !from.isEmpty, from != eff {
+                            return "自動思考：\(from) → \(eff)（已升級）"
+                        }
+                        return "自動思考：\(eff)"
+                    }()
+                    HStack(spacing: 5) {
+                        Image(systemName: entry.routedEscalated ? "arrow.up.circle.fill" : "brain")
+                        Text(routeText)
+                            .fontWeight(.medium)
+                        if let reason = entry.routedReason, !reason.isEmpty {
+                            Text("· \(reason)")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.caption2)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(effortBadgeColor(eff).opacity(0.12))
+                    .foregroundStyle(effortBadgeColor(eff))
+                    .clipShape(Capsule())
+                    .lineLimit(1)
+                }
+
                 // Speed Metrics + MD/RAW + Copy + Fork + Regenerate Footer
                 if !entry.text.isEmpty || entry.metrics != nil {
                     HStack(spacing: 10) {
@@ -1245,6 +1271,16 @@ struct AgentTestView: View {
         }
         .padding(18)
         .frame(width: 560, height: 420)
+    }
+
+    private func effortBadgeColor(_ effort: String) -> Color {
+        switch effort.lowercased() {
+        case "none", "minimal": return .green
+        case "low": return .blue
+        case "medium": return .orange
+        case "high", "xhigh", "max": return .purple
+        default: return .secondary
+        }
     }
 
     private func todoIcon(_ status: String) -> String {

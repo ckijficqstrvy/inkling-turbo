@@ -299,6 +299,80 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
         assert st == 200
         assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "low"
 
+        # Auto reasoning effort routes simple plain chat to none, math/proof to high, tools floor to low
+        st, txt = _http_call(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            {"model": "inkling-2-mini-turbo", "messages": [{"role": "user", "content": "你好"}], "reasoning_effort": "auto"},
+            headers=auth_h,
+        )
+        assert st == 200
+        assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "none"
+
+        st, txt = _http_call(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "inkling-2-mini-turbo",
+                "messages": [{"role": "user", "content": "請嚴格證明 12 顆球天平最少稱幾次？"}],
+                "reasoning_effort": "auto",
+            },
+            headers=auth_h,
+        )
+        assert st == 200
+        assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "high"
+
+        # Multi-turn follow-up on the exact same conversation stays sticky at high (preserves KV cache)
+        st, txt = _http_call(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "inkling-2-mini-turbo",
+                "messages": [
+                    {"role": "user", "content": "請嚴格證明 12 顆球天平最少稱幾次？"},
+                    {"role": "assistant", "content": "繁中回覆 OK"},
+                    {"role": "user", "content": "謝謝"},
+                ],
+                "reasoning_effort": "auto",
+            },
+            headers=auth_h,
+        )
+        assert st == 200
+        assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "high"
+
+        # Brand-new unrelated chat saying "謝謝" must NOT inherit sticky effort
+        st, txt = _http_call(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "inkling-2-mini-turbo",
+                "messages": [{"role": "user", "content": "謝謝"}],
+                "reasoning_effort": "auto",
+            },
+            headers=auth_h,
+        )
+        assert st == 200
+        assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "none"
+
+        st, txt = _http_call(
+            gw_port,
+            "POST",
+            "/v1/chat/completions",
+            {
+                "model": "inkling-2-mini-turbo",
+                "messages": [{"role": "user", "content": "你好"}],
+                "reasoning_effort": "auto",
+                "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            },
+            headers=auth_h,
+        )
+        assert st == 200
+        assert ctrl.gateway.recent_requests[0]["reasoning_effort"] == "low"
+
         st, txt = _http_call(
             gw_port,
             "POST",

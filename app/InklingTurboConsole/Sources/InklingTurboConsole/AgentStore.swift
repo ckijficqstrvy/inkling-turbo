@@ -137,7 +137,16 @@ final class AgentStore: ObservableObject {
             timeline = []
             return
         }
-        timeline = resp.messages.map { AgentTimelineEntry(role: $0.role, text: $0.content) }
+        timeline = resp.messages.map {
+            AgentTimelineEntry(
+                role: $0.role,
+                text: $0.content,
+                routedEffort: $0.routedEffort,
+                routedFromEffort: $0.routedFromEffort,
+                routedReason: $0.routedReason,
+                routedEscalated: $0.routedEscalated ?? false
+            )
+        }
         streamRevision &+= 1
     }
 
@@ -555,6 +564,21 @@ final class AgentStore: ObservableObject {
         case "status":
             if let msg = evt["message"] as? String, !msg.isEmpty {
                 currentStepText = msg
+            }
+        case "effort_routed":
+            if let eff = evt["effort"] as? String, !eff.isEmpty {
+                let escalated = (evt["escalated"] as? Bool) ?? false
+                if escalated {
+                    if let from = evt["from_effort"] as? String, !from.isEmpty {
+                        timeline[assistantIdx].routedFromEffort = from
+                    } else if timeline[assistantIdx].routedFromEffort == nil {
+                        timeline[assistantIdx].routedFromEffort = timeline[assistantIdx].routedEffort
+                    }
+                }
+                timeline[assistantIdx].routedEffort = eff
+                timeline[assistantIdx].routedReason = evt["reason"] as? String
+                timeline[assistantIdx].routedEscalated = escalated
+                streamRevision &+= 1
             }
         case "step_start":
             let step = evt["step"] as? Int ?? 1

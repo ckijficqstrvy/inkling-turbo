@@ -530,3 +530,76 @@ def test_daemon_agent_e2e_sse_and_approval_gate(tmp_path: Path) -> None:
         mock_engine.server_close()
         ctrl.agent.mcp.close_all()
         ctrl.pool.close_all()
+
+
+def test_internal_none_effort_sends_exact_header_and_selftest_empty_detail(tmp_path: Path) -> None:
+    seen: list[tuple[str | None, Any]] = []
+    mode = {"empty_thinking": False}
+
+    class MockHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen.append((self.headers.get("X-Inkling-Exact-Effort"), body.get("reasoning_effort")))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.end_headers()
+            if mode["empty_thinking"]:
+                chunk = {"choices": [{"delta": {"reasoning_content": "思考耗盡"}, "finish_reason": "length"}]}
+            else:
+                chunk = {"choices": [{"delta": {"content": "OK"}, "finish_reason": "stop"}]}
+            self.wfile.write(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n".encode("utf-8"))
+            self.wfile.write(b"data: [DONE]\n\n")
+            self.wfile.flush()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), MockHandler)
+    port = srv.server_address[1]
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+
+    (tmp_path / "skills" / "security-audit-checklist").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "skills" / "security-audit-checklist" / "SKILL.md").write_text(
+        "---\nname: security-audit-checklist\ndescription: Security checks\n---\n# Check\n",
+        encoding="utf-8",
+    )
+    ctrl = ControlDaemonState(root_dir=tmp_path, control_port=0)
+    ctrl.save_config(
+        {
+            "gateway_port": port,
+            "bind_host": "127.0.0.1",
+            "gateway_enabled": False,
+            "default_reasoning_effort": "low",
+            "force_reasoning_effort": True,
+        }
+    )
+    ctrl.agent._ensure_engine_ready = lambda timeout_s=120.0: (True, "ready")
+
+    try:
+        # 1. Self-test live LLM check passes exact header + reasoning_effort=none
+        rep = ctrl.agent.run_self_test(include_live_llm=True)
+        live = next(c for c in rep["checks"] if c["name"] == "實機引擎串流連線測試")
+        assert live["passed"] is True and live["detail"] == "OK"
+
+        # 2. Other internal none-effort helpers also send X-Inkling-Exact-Effort: 1
+        ctrl.agent._run_layer2_isolated_audit("goal", "run_command", {"command": "ls"})
+        ctrl.agent._execute_tool_impl("delegate_subagent", {"task": "hi"}, lambda _e: None)
+        long_hist = [{"role": "user", "content": f"msg {i}"} for i in range(24)]
+        ctrl.agent._prepare_history_messages(long_hist, lambda _e: None)
+        assert len(seen) == 4
+        assert all(hdr == "1" and eff == "none" for hdr, eff in seen)
+
+        # 3. Empty content with thinking tokens surfaces diagnostic detail instead of blank text
+        mode["empty_thinking"] = True
+        rep2 = ctrl.agent.run_self_test(include_live_llm=True)
+        live2 = next(c for c in rep2["checks"] if c["name"] == "實機引擎串流連線測試")
+        assert live2["passed"] is False
+        assert "finish_reason=length" in live2["detail"]
+        assert "thinking_chars=4" in live2["detail"]
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        ctrl.agent.mcp.close_all()
+        ctrl.pool.close_all()
