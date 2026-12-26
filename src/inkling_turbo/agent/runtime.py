@@ -483,29 +483,36 @@ class AgentService:
         ok_eng, eng_msg = self._ensure_engine_ready(30.0)
         if not ok_eng:
             return {"ok": False, "error": f"引擎尚未就緒：{eng_msg}"}
+        # Clear any leftover stop/steer flags from an earlier aborted chat turn
+        self._stop_flag.clear()
+        self._steer_interrupt_flag.clear()
         results: list[dict[str, Any]] = []
-        for label, effort in [(f"配置 A ({effort_a})", effort_a), (f"配置 B ({effort_b})", effort_b)]:
-            res = self._stream_completion(
-                messages=[
-                    {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
-                    {"role": "user", "content": prompt},
-                ],
-                tools=None,
-                reasoning_effort=effort,
-                temperature=0.2,
-                max_tokens=1024,
-                on_delta=lambda _s: None,
-                on_thinking=lambda _s: None,
-            )
-            results.append(
-                {
-                    "label": label,
-                    "effort": effort,
-                    "content": res.get("content") or "",
-                    "thinking_chars": len(res.get("thinking") or ""),
-                    "metrics": res.get("metrics") or {},
-                }
-            )
+        try:
+            for label, effort in [(f"配置 A ({effort_a})", effort_a), (f"配置 B ({effort_b})", effort_b)]:
+                res = self._stream_completion(
+                    messages=[
+                        {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
+                        {"role": "user", "content": prompt},
+                    ],
+                    tools=None,
+                    reasoning_effort=effort,
+                    temperature=0.2,
+                    max_tokens=1024,
+                    on_delta=lambda _s: None,
+                    on_thinking=lambda _s: None,
+                    exact_effort=True,
+                )
+                results.append(
+                    {
+                        "label": label,
+                        "effort": effort,
+                        "content": res.get("content") or "",
+                        "thinking_chars": len(res.get("thinking") or ""),
+                        "metrics": res.get("metrics") or {},
+                    }
+                )
+        except Exception as exc:
+            return {"ok": False, "error": f"對決執行失敗：{exc}"}
         return {"ok": True, "prompt": prompt, "results": results}
 
     def _run_layer2_isolated_audit(self, user_prompt: str, tool_name: str, args: dict[str, Any]) -> dict[str, Any] | None:
@@ -581,6 +588,7 @@ class AgentService:
         max_tokens: int,
         on_delta: Callable[[str], None],
         on_thinking: Callable[[str], None],
+        exact_effort: bool = False,
     ) -> dict[str, Any]:
         cfg = self._get_config()
         gw_port = int(cfg.get("gateway_port") or 11438)
@@ -602,6 +610,8 @@ class AgentService:
 
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        if exact_effort:
+            headers["X-Inkling-Exact-Effort"] = "1"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         conn = http.client.HTTPConnection(target_host, gw_port, timeout=300.0)

@@ -997,12 +997,21 @@ struct AgentTestView: View {
                             HStack {
                                 Text(item.label).font(.callout.bold())
                                 Spacer()
-                                Text(String(format: "%.1f tok/s · 首字 %.2fs", item.metrics.decodeTps ?? 0, (item.metrics.ttftMs ?? 0) / 1000.0))
+                                Text(String(format: "%.1f tok/s · 首字 %.2fs · 思考 %d 字", item.metrics.decodeTps ?? 0, (item.metrics.ttftMs ?? 0) / 1000.0, item.thinkingChars))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
                             ScrollView {
-                                MarkdownMessageView(markdown: item.content)
+                                if item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    Text(item.thinkingChars > 0
+                                        ? "（此配置僅輸出思考過程 \(item.thinkingChars) 字，未於長度上限內產出最終正文）"
+                                        : "（此配置未回傳內容）")
+                                        .font(.callout)
+                                        .foregroundStyle(.secondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                } else {
+                                    MarkdownMessageView(markdown: item.content)
+                                }
                             }
                             .padding(10)
                             .background(Color.primary.opacity(0.04))
@@ -1012,8 +1021,24 @@ struct AgentTestView: View {
                     }
                 }
             } else if agent.isRunningArena {
-                VStack { Spacer(); ProgressView("正在依序執行配置 A 與配置 B…"); Spacer() }
-                    .frame(maxWidth: .infinity)
+                VStack(spacing: 8) {
+                    Spacer()
+                    ProgressView("正在依序執行配置 A（\(arenaEffortA)）與配置 B（\(arenaEffortB)）…")
+                    Text("雙組推論約需 5–30 秒，請稍候")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else if let err = agent.arenaError ?? agent.arenaReport?.error {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Label(err, systemImage: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                        .multilineTextAlignment(.center)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
             } else {
                 VStack { Spacer(); Text("點「開始對決」以同一道題目比較兩組思考深度／配置的速度與回覆品質。").foregroundStyle(.secondary); Spacer() }
                     .frame(maxWidth: .infinity)

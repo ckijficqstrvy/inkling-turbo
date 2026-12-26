@@ -479,7 +479,8 @@ class AsyncGatewayServer:
         self, req: dict[str, Any], headers: list[tuple[bytes, bytes]], *, has_tools: bool = False
     ) -> str | float:
         cfg = self.mgr.get_config()
-        if cfg.get("force_reasoning_effort"):
+        exact_hdr = _header_get(headers, "X-Inkling-Exact-Effort") == "1"
+        if cfg.get("force_reasoning_effort") and not exact_hdr:
             return cfg["default_reasoning_effort"]
         hdr = _header_get(headers, "X-Thinking-Level") or None
         eff, _ = extract_request_thinking(req, header_effort=hdr)

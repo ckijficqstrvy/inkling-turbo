@@ -1275,7 +1275,8 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
 
     def _resolve_effort(self, req: dict[str, Any], *, has_tools: bool = False) -> str | float:
         cfg = self.mgr.get_config()
-        if cfg.get("force_reasoning_effort"):
+        exact_hdr = str(self.headers.get("X-Inkling-Exact-Effort") or "").strip() == "1"
+        if cfg.get("force_reasoning_effort") and not exact_hdr:
             return cfg["default_reasoning_effort"]
         hdr = self.headers.get("X-Thinking-Level")
         eff, _ = extract_request_thinking(req, header_effort=hdr)

@@ -39,6 +39,7 @@ final class AgentStore: ObservableObject {
     @Published var redTeamReport: RedTeamReport?
     @Published var isRunningRedTeam: Bool = false
     @Published var arenaReport: ArenaCompareReport?
+    @Published var arenaError: String?
     @Published var isRunningArena: Bool = false
     @Published var selfTestReport: SelfTestReport?
     @Published var isRunningSelfTest: Bool = false
@@ -70,17 +71,28 @@ final class AgentStore: ObservableObject {
         URL(string: "http://127.0.0.1:\(controlPort)\(path)")!
     }
 
-    private func postDict(path: String, body: [String: Any] = [:]) async -> Data? {
+    private func postDict(path: String, body: [String: Any] = [:], longRunning: Bool = false) async -> Data? {
+        let (data, _) = await postDictResult(path: path, body: body, longRunning: longRunning)
+        return data
+    }
+
+    private func postDictResult(path: String, body: [String: Any] = [:], longRunning: Bool = false) async -> (Data?, String?) {
         var req = URLRequest(url: baseURL(path))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue("1", forHTTPHeaderField: "X-Inkling-GUI")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        req.timeoutInterval = longRunning ? 300.0 : 10.0
         do {
-            let (data, _) = try await session.data(for: req)
-            return data
+            let activeSession = longRunning ? streamSession : session
+            let (data, resp) = try await activeSession.data(for: req)
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                let preview = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
+                return (nil, "HTTP \(http.statusCode) \(preview)")
+            }
+            return (data, nil)
         } catch {
-            return nil
+            return (nil, error.localizedDescription)
         }
     }
 
@@ -376,7 +388,7 @@ final class AgentStore: ObservableObject {
         isRunningRedTeam = true
         Task {
             defer { self.isRunningRedTeam = false }
-            guard let data = await postDict(path: "/api/safety/redteam"),
+            guard let data = await postDict(path: "/api/safety/redteam", longRunning: true),
                   let rep = try? JSONDecoder().decode(RedTeamReport.self, from: data) else {
                 flash("紅隊壓測失敗")
                 return
@@ -392,16 +404,32 @@ final class AgentStore: ObservableObject {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else { return }
         isRunningArena = true
+        arenaReport = nil
+        arenaError = nil
         Task {
             defer { self.isRunningArena = false }
-            guard let data = await postDict(
+            let (data, reqErr) = await postDictResult(
                 path: "/api/agent/arena",
-                body: ["prompt": clean, "effort_a": effortA, "effort_b": effortB]
-            ), let rep = try? JSONDecoder().decode(ArenaCompareReport.self, from: data) else {
-                flash("A/B 競技場執行失敗")
+                body: ["prompt": clean, "effort_a": effortA, "effort_b": effortB],
+                longRunning: true
+            )
+            guard let data else {
+                let msg = "A/B 競技場請求失敗：\(reqErr ?? "連線中斷或逾時")"
+                self.arenaError = msg
+                flash(msg)
+                return
+            }
+            guard let rep = try? JSONDecoder().decode(ArenaCompareReport.self, from: data) else {
+                let raw = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
+                let msg = "A/B 競技場回應解析失敗：\(raw)"
+                self.arenaError = msg
+                flash(msg)
                 return
             }
             self.arenaReport = rep
+            if !rep.ok {
+                self.arenaError = rep.error ?? "對決失敗"
+            }
             flash(rep.ok ? "A/B 競技場對決完成" : (rep.error ?? "對決失敗"))
         }
     }
