@@ -74,7 +74,7 @@ struct EngineConfigView: View {
                     modeCard(
                         icon: "bolt.fill",
                         title: "單人極速使用（Solo Turbo）",
-                        subtitle: "獨佔 GPU · DFlash 2 投機解碼 + 48K 雙語短表 + M=16 無損驗證 · 最高單流速度",
+                        subtitle: "獨佔 GPU · Draft v4 (4-bit QAT) + 64K 混合雙語短表 + VPT=8 2-bit 核 · 最高單流速度",
                         isSelected: !isMulti,
                         tint: .blue
                     ) {
@@ -106,13 +106,13 @@ struct EngineConfigView: View {
                                 .frame(width: 150, alignment: .leading)
                             Picker("", selection: cfg.maxBatchSize) {
                                 Text(autoBatchHint).tag(0)
-                                Text("4").tag(4)
+                                Text("4 (M5/Max)").tag(4)
+                                Text("6 (Ultra)").tag(6)
                                 Text("8").tag(8)
                                 Text("16").tag(16)
-                                Text("24").tag(24)
                             }
                             .pickerStyle(.segmented)
-                            .frame(maxWidth: 420)
+                            .frame(maxWidth: 460)
                         }
 
                         HStack {
@@ -187,16 +187,18 @@ struct EngineConfigView: View {
     }
 
     private func presetBar(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox("一鍵推薦預設（M5 / Apple Silicon Metal 4）") {
+        GroupBox("一鍵推薦預設（Route 3A mix18 · Metal 4）") {
             HStack(spacing: 10) {
                 presetButton(
-                    title: "Phase 10 256K 極速全能",
-                    subtitle: "256K · k8v4+Quest 4K · Roofline · DFlash2 K=8",
-                    isSelected: cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.denseBits == 4 && cfg.wrappedValue.maxContext == 262144 && cfg.wrappedValue.globalKv == "k8v4"
+                    title: "Route 3A 平衡高準（推薦）",
+                    subtitle: "256K · k8v4+Quest 4K · Draft v4 64K · k6_core5 (10/10)",
+                    isSelected: cfg.wrappedValue.servingMode == "solo_turbo" && cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.moeTopK == 6 && cfg.wrappedValue.moeCoreK == 5
                 ) {
                     var c = cfg.wrappedValue
+                    c.servingMode = "solo_turbo"
                     c.maxContext = 262144
                     c.draft = "dflash2"
+                    c.draftShortlistSize = 65536
                     c.denseBits = 4
                     c.headBits = 4
                     c.blockSize = 8
@@ -208,26 +210,33 @@ struct EngineConfigView: View {
                     c.adaptiveVerify = "roofline"
                     c.globalKv = "k8v4"
                     c.globalKvSparseBudget = 4096
-                    c.moeTopK = 5
-                    c.moeCoreK = 3
+                    c.moeTopK = 6
+                    c.moeCoreK = 5
                     c.fuse = true
                     cfg.wrappedValue = c
                 }
 
                 presetButton(
-                    title: "高精度模式",
-                    subtitle: "d8h6 · Draft BF16 · Top-6",
-                    isSelected: cfg.wrappedValue.denseBits == 8 && cfg.wrappedValue.headBits == 6
+                    title: "Route 3A 極速最高分",
+                    subtitle: "256K · Draft v4 64K · k6_core4 (28/30 · 單人 60 t/s)",
+                    isSelected: cfg.wrappedValue.servingMode == "solo_turbo" && cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.moeTopK == 6 && cfg.wrappedValue.moeCoreK == 4
                 ) {
                     var c = cfg.wrappedValue
+                    c.servingMode = "solo_turbo"
+                    c.maxContext = 262144
                     c.draft = "dflash2"
-                    c.denseBits = 8
-                    c.headBits = 6
+                    c.draftShortlistSize = 65536
+                    c.denseBits = 4
+                    c.headBits = 4
                     c.blockSize = 8
-                    c.draftBits = 0
+                    c.draftBits = 4
                     c.draftHeadBits = 0
                     c.chunkSize = 2048
                     c.adaptiveDraft = true
+                    c.minTauThreshold = 2.3
+                    c.adaptiveVerify = "roofline"
+                    c.globalKv = "k8v4"
+                    c.globalKvSparseBudget = 4096
                     c.moeTopK = 6
                     c.moeCoreK = 4
                     c.fuse = true
@@ -235,17 +244,22 @@ struct EngineConfigView: View {
                 }
 
                 presetButton(
-                    title: "省記憶體穩定",
-                    subtitle: "1-tok 無草稿 · d4h4 · Chunk 1024",
-                    isSelected: cfg.wrappedValue.draft == "off"
+                    title: "多人 256K 共用最佳化",
+                    subtitle: "Multi-User · k6_core4 (+19% 吞吐) · Paged k8v4",
+                    isSelected: cfg.wrappedValue.servingMode == "multi_user"
                 ) {
                     var c = cfg.wrappedValue
+                    c.servingMode = "multi_user"
+                    c.maxContext = 262144
                     c.draft = "off"
                     c.denseBits = 4
                     c.headBits = 4
-                    c.chunkSize = 1024
-                    c.moeTopK = 5
-                    c.moeCoreK = 3
+                    c.chunkSize = 2048
+                    c.globalKv = "k8v4"
+                    c.globalKvSparseBudget = 4096
+                    c.prefixCache = true
+                    c.moeTopK = 6
+                    c.moeCoreK = 4
                     c.fuse = true
                     cfg.wrappedValue = c
                 }
@@ -552,10 +566,11 @@ struct EngineConfigView: View {
                                 .frame(width: 145, alignment: .leading)
                             Picker("", selection: cfg.draftShortlistSize) {
                                 Text("完整 200K").tag(0)
-                                Text("48K 雙語極速").tag(49152)
+                                Text("48K").tag(49152)
+                                Text("64K 雙語 (推薦)").tag(65536)
                             }
                             .pickerStyle(.segmented)
-                            .frame(width: 230)
+                            .frame(width: 280)
                         }
 
                         HStack {

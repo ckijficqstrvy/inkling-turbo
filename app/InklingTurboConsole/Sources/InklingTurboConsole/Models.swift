@@ -128,7 +128,7 @@ struct ServerConfig: Codable, Equatable {
         swaKvDtype = try c.decodeIfPresent(String.self, forKey: .swaKvDtype) ?? "bf16"
         diskKvCache = try c.decodeIfPresent(Bool.self, forKey: .diskKvCache) ?? false
         diskKvMaxGib = try c.decodeIfPresent(Double.self, forKey: .diskKvMaxGib) ?? 8.0
-        draftShortlistSize = try c.decodeIfPresent(Int.self, forKey: .draftShortlistSize) ?? 0
+        draftShortlistSize = try c.decodeIfPresent(Int.self, forKey: .draftShortlistSize) ?? 65536
         draftMaxCtx = try c.decodeIfPresent(Int.self, forKey: .draftMaxCtx) ?? 32768
         perUserMaxConcurrent = try c.decodeIfPresent(Int.self, forKey: .perUserMaxConcurrent) ?? 0
         perUserRpm = try c.decodeIfPresent(Int.self, forKey: .perUserRpm) ?? 0
@@ -145,10 +145,18 @@ struct ServerConfig: Codable, Equatable {
     }
 
     var estimatedMemoryGiB: Double {
-        let baseGiB: Double = denseBits <= 4 ? 11.08 : 15.8
+        let lowModel = model.lowercased()
+        let baseGiB: Double
+        if lowModel.contains("all2bit") || lowModel.contains("2bit") {
+            baseGiB = denseBits <= 4 ? 8.23 : 10.6
+        } else if lowModel.contains("mix18") || lowModel.contains("3a-") {
+            baseGiB = denseBits <= 4 ? 8.94 : 11.4
+        } else {
+            baseGiB = denseBits <= 4 ? 11.08 : 15.8
+        }
         let visionGiB: Double = vision ? 0.35 : 0.0
         if servingMode == "multi_user" {
-            let poolGiB: Double = kvPoolGib > 0 ? kvPoolGib : 3.8
+            let poolGiB: Double = kvPoolGib > 0 ? kvPoolGib : 2.5
             return baseGiB + visionGiB + poolGiB
         }
         let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : (draftShortlistSize > 0 ? 0.25 : 0.42)) : 0.0
