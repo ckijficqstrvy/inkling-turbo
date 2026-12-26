@@ -378,6 +378,77 @@ def identity_inverse(n: int) -> mx.array:
     return _identity_inverse_cached(int(n))
 
 
+_B2_GS64_VPT8_SOURCE = r"""
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int pair = int(order[threadgroup_position_in_grid.y]);
+    const size_t expert = size_t(rhs[pair]);
+
+    const int in_vec_size_w = K_SIZE / 4;
+    const int in_vec_size_g = K_SIZE / 64;
+    const int out_row = int(threadgroup_position_in_grid.z) * 8 + int(simd_gid) * 4;
+
+    const device uint8_t* ws = (const device uint8_t*)w +
+        expert * (size_t(N_SIZE) * in_vec_size_w) + size_t(out_row) * in_vec_size_w +
+        int(simd_lid) * 2;
+    const device T* sc = scales + expert * (size_t(N_SIZE) * in_vec_size_g) +
+        size_t(out_row) * in_vec_size_g + (int(simd_lid) >> 3);
+    const device T* bs = biases + expert * (size_t(N_SIZE) * in_vec_size_g) +
+        size_t(out_row) * in_vec_size_g + (int(simd_lid) >> 3);
+    const device T* xp = x + size_t(pair / LHS_DIV) * K_SIZE + int(simd_lid) * 8;
+
+    float result[4] = {0, 0, 0, 0};
+    int k = 0;
+    for (; k + 256 <= K_SIZE; k += 256) {
+      float x0 = float(xp[0]), x1 = float(xp[1]), x2 = float(xp[2]), x3 = float(xp[3]);
+      float x4 = float(xp[4]), x5 = float(xp[5]), x6 = float(xp[6]), x7 = float(xp[7]);
+      float sum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      x1 *= 0.25f; x2 *= 0.0625f; x3 *= 0.015625f;
+      x5 *= 0.25f; x6 *= 0.0625f; x7 *= 0.015625f;
+      for (int row = 0; row < 4; row++) {
+        uint16_t packed = *(const device uint16_t*)(ws + row * in_vec_size_w);
+        uint b0 = packed & 0xffu;
+        uint b1 = packed >> 8u;
+        float acc = (x0 * (b0 & 0x03u) + x1 * (b0 & 0x0cu) + x2 * (b0 & 0x30u) + x3 * (b0 & 0xc0u))
+                  + (x4 * (b1 & 0x03u) + x5 * (b1 & 0x0cu) + x6 * (b1 & 0x30u) + x7 * (b1 & 0xc0u));
+        result[row] += float(sc[row * in_vec_size_g]) * acc + sum * float(bs[row * in_vec_size_g]);
+      }
+      ws += 64; sc += 4; bs += 4; xp += 256;
+    }
+    if (k < K_SIZE && int(simd_lid) * 8 < (K_SIZE - k)) {
+      float x0 = float(xp[0]), x1 = float(xp[1]), x2 = float(xp[2]), x3 = float(xp[3]);
+      float x4 = float(xp[4]), x5 = float(xp[5]), x6 = float(xp[6]), x7 = float(xp[7]);
+      float sum = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      x1 *= 0.25f; x2 *= 0.0625f; x3 *= 0.015625f;
+      x5 *= 0.25f; x6 *= 0.0625f; x7 *= 0.015625f;
+      for (int row = 0; row < 4; row++) {
+        uint16_t packed = *(const device uint16_t*)(ws + row * in_vec_size_w);
+        uint b0 = packed & 0xffu;
+        uint b1 = packed >> 8u;
+        float acc = (x0 * (b0 & 0x03u) + x1 * (b0 & 0x0cu) + x2 * (b0 & 0x30u) + x3 * (b0 & 0xc0u))
+                  + (x4 * (b1 & 0x03u) + x5 * (b1 & 0x0cu) + x6 * (b1 & 0x30u) + x7 * (b1 & 0xc0u));
+        result[row] += float(sc[row * in_vec_size_g]) * acc + sum * float(bs[row * in_vec_size_g]);
+      }
+    }
+    for (int row = 0; row < 4; row++) {
+      float v = simd_sum(result[row]);
+      if (simd_lid == 0) {
+        y[size_t(pair) * N_SIZE + out_row + row] = static_cast<T>(v);
+      }
+    }
+"""
+
+
+@cache
+def _b2_gs64_vpt8_kernel():
+    return mx.fast.metal_kernel(
+        name="inkling_turbo_moe_verify_gather_b2_gs64_vpt8",
+        input_names=["x", "w", "scales", "biases", "rhs", "order"],
+        output_names=["y"],
+        source=_B2_GS64_VPT8_SOURCE,
+    )
+
+
 @cache
 def _kernel(bits: int, group_size: int, fast: bool):
     header = (
@@ -435,8 +506,13 @@ def gather_qmv(
     k = int(x.shape[-1])
     n = int(weight.shape[-2])
     pairs = int(rhs.shape[0])
-    fast = qmv_fast_layout(k, n, int(linear.bits), gathered=True)
-    kernel = _kernel(int(linear.bits), int(linear.group_size), fast)
+    bits = int(linear.bits)
+    gs = int(linear.group_size)
+    if bits == 2 and gs == 64 and k % 8 == 0:
+        kernel = _b2_gs64_vpt8_kernel()
+    else:
+        fast = qmv_fast_layout(k, n, bits, gathered=True)
+        kernel = _kernel(bits, gs, fast)
     return kernel(
         inputs=[x, weight, scales, biases, rhs.astype(mx.uint32), order.astype(mx.uint32)],
         template=[

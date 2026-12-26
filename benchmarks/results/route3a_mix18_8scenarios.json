@@ -1,0 +1,146 @@
+{
+  "mix18_k6c5": {
+    "thinking": {
+      "avg_tok_s": 45.41,
+      "avg_tau": 2.492
+    },
+    "non_thinking": {
+      "avg_tok_s": 55.32,
+      "avg_tau": 3.903
+    },
+    "overall": {
+      "avg_tok_s": 50.37,
+      "avg_tau": 3.198
+    },
+    "rows": [
+      {
+        "id": "think_low_zhtw_tech",
+        "group": "thinking",
+        "decode_tok_s": 41.82,
+        "mean_accept_len": 2.152,
+        "output_tokens": 384
+      },
+      {
+        "id": "think_med_math_zhtw",
+        "group": "thinking",
+        "decode_tok_s": 52.08,
+        "mean_accept_len": 3.261,
+        "output_tokens": 512
+      },
+      {
+        "id": "think_low_code_py",
+        "group": "thinking",
+        "decode_tok_s": 44.15,
+        "mean_accept_len": 2.4,
+        "output_tokens": 188
+      },
+      {
+        "id": "think_low_zhtw_samp",
+        "group": "thinking",
+        "decode_tok_s": 43.61,
+        "mean_accept_len": 2.155,
+        "output_tokens": 334
+      },
+      {
+        "id": "nothink_zhtw_tech",
+        "group": "non_thinking",
+        "decode_tok_s": 39.84,
+        "mean_accept_len": 2.087,
+        "output_tokens": 216
+      },
+      {
+        "id": "nothink_zhtw_samp",
+        "group": "non_thinking",
+        "decode_tok_s": 36.35,
+        "mean_accept_len": 1.735,
+        "output_tokens": 256
+      },
+      {
+        "id": "nothink_code_py",
+        "group": "non_thinking",
+        "decode_tok_s": 92.33,
+        "mean_accept_len": 7.077,
+        "output_tokens": 184
+      },
+      {
+        "id": "nothink_json_zhtw",
+        "group": "non_thinking",
+        "decode_tok_s": 52.77,
+        "mean_accept_len": 4.714,
+        "output_tokens": 64
+      }
+    ]
+  },
+  "mix18_k6c4": {
+    "thinking": {
+      "avg_tok_s": 49.84,
+      "avg_tau": 3.255
+    },
+    "non_thinking": {
+      "avg_tok_s": 56.19,
+      "avg_tau": 3.972
+    },
+    "overall": {
+      "avg_tok_s": 53.02,
+      "avg_tau": 3.614
+    },
+    "rows": [
+      {
+        "id": "think_low_zhtw_tech",
+        "group": "thinking",
+        "decode_tok_s": 47.87,
+        "mean_accept_len": 2.816,
+        "output_tokens": 384
+      },
+      {
+        "id": "think_med_math_zhtw",
+        "group": "thinking",
+        "decode_tok_s": 55.27,
+        "mean_accept_len": 4.231,
+        "output_tokens": 512
+      },
+      {
+        "id": "think_low_code_py",
+        "group": "thinking",
+        "decode_tok_s": 50.45,
+        "mean_accept_len": 3.692,
+        "output_tokens": 384
+      },
+      {
+        "id": "think_low_zhtw_samp",
+        "group": "thinking",
+        "decode_tok_s": 45.79,
+        "mean_accept_len": 2.28,
+        "output_tokens": 384
+      },
+      {
+        "id": "nothink_zhtw_tech",
+        "group": "non_thinking",
+        "decode_tok_s": 47.59,
+        "mean_accept_len": 2.738,
+        "output_tokens": 114
+      },
+      {
+        "id": "nothink_zhtw_samp",
+        "group": "non_thinking",
+        "decode_tok_s": 36.41,
+        "mean_accept_len": 1.718,
+        "output_tokens": 256
+      },
+      {
+        "id": "nothink_code_py",
+        "group": "non_thinking",
+        "decode_tok_s": 80.8,
+        "mean_accept_len": 6.433,
+        "output_tokens": 192
+      },
+      {
+        "id": "nothink_json_zhtw",
+        "group": "non_thinking",
+        "decode_tok_s": 59.97,
+        "mean_accept_len": 5.0,
+        "output_tokens": 64
+      }
+    ]
+  }
+}

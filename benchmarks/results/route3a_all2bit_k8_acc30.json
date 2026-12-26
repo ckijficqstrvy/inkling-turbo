@@ -1,0 +1,325 @@
+{
+  "timestamp": "2026-12-26T10:30:03+0800",
+  "label": "all2bit_k8",
+  "model_dir": "models/inkling2-mini-mlx-3a-all2bit",
+  "weights_gb": 8.23,
+  "moe_top_k": 8,
+  "moe_core_top_k": 8,
+  "shortlist_size": 65536,
+  "passed": 25,
+  "total": 30,
+  "mean_decode_tps": 37.8,
+  "mean_accept_len": 4.298,
+  "by_difficulty": {
+    "easy": {
+      "passed": 9,
+      "total": 9
+    },
+    "medium": {
+      "passed": 8,
+      "total": 11
+    },
+    "hard": {
+      "passed": 8,
+      "total": 10
+    }
+  },
+  "by_domain": {
+    "math": {
+      "passed": 3,
+      "total": 6
+    },
+    "coding": {
+      "passed": 5,
+      "total": 6
+    },
+    "logic": {
+      "passed": 6,
+      "total": 6
+    },
+    "json": {
+      "passed": 3,
+      "total": 4
+    },
+    "long_context": {
+      "passed": 4,
+      "total": 4
+    },
+    "zhtw_instruction": {
+      "passed": 4,
+      "total": 4
+    }
+  },
+  "items": [
+    {
+      "id": "M01_word_system",
+      "domain": "math",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 雞 23, 兔 12",
+      "decode_tps": 54.88,
+      "mean_accept_len": 5.364
+    },
+    {
+      "id": "M02_prob_no_replace",
+      "domain": "math",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 5/14",
+      "decode_tps": 43.08,
+      "mean_accept_len": 4.182
+    },
+    {
+      "id": "M03_crt_mod",
+      "domain": "math",
+      "difficulty": "medium",
+      "passed": false,
+      "detail": "expect x=23",
+      "decode_tps": 27.17,
+      "mean_accept_len": 2.0
+    },
+    {
+      "id": "M04_comb_nonadj",
+      "domain": "math",
+      "difficulty": "medium",
+      "passed": false,
+      "detail": "expect 14400",
+      "decode_tps": 31.98,
+      "mean_accept_len": 2.643
+    },
+    {
+      "id": "M05_expected_hh",
+      "domain": "math",
+      "difficulty": "hard",
+      "passed": false,
+      "detail": "expect E=6",
+      "decode_tps": 32.67,
+      "mean_accept_len": 4.444
+    },
+    {
+      "id": "M06_calc_extrema",
+      "domain": "math",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect M=6, m=2, M+m=8",
+      "decode_tps": 38.63,
+      "mean_accept_len": 4.659
+    },
+    {
+      "id": "C01_lru_cache",
+      "domain": "coding",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 38.04,
+      "mean_accept_len": 5.459
+    },
+    {
+      "id": "C02_merge_intervals",
+      "domain": "coding",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 47.62,
+      "mean_accept_len": 6.0
+    },
+    {
+      "id": "C03_search_rotated",
+      "domain": "coding",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 40.34,
+      "mean_accept_len": 5.806
+    },
+    {
+      "id": "C04_lis_length",
+      "domain": "coding",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 61.07,
+      "mean_accept_len": 7.267
+    },
+    {
+      "id": "C05_topo_sort",
+      "domain": "coding",
+      "difficulty": "hard",
+      "passed": false,
+      "detail": "rc=1 err=Traceback (most recent call last):\n  File \"<string>\", line 50, in <module>\n  File \"<string>\", line 45, in valid\nTypeError: object of type 'NoneType' ha",
+      "decode_tps": 54.64,
+      "mean_accept_len": 7.191
+    },
+    {
+      "id": "C06_edit_distance",
+      "domain": "coding",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 48.52,
+      "mean_accept_len": 6.568
+    },
+    {
+      "id": "L01_bat_ball",
+      "domain": "logic",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 5元 (not 10元)",
+      "decode_tps": 50.37,
+      "mean_accept_len": 5.0
+    },
+    {
+      "id": "L02_contrapositive",
+      "domain": "logic",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 可以 (contrapositive)",
+      "decode_tps": 28.71,
+      "mean_accept_len": 2.474
+    },
+    {
+      "id": "L03_knights_knaves",
+      "domain": "logic",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect A=騎士, B=無賴",
+      "decode_tps": 33.13,
+      "mean_accept_len": 3.132
+    },
+    {
+      "id": "L04_ranking_puzzle",
+      "domain": "logic",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect 乙 > 丙 > 丁 > 甲 > 戊",
+      "decode_tps": 35.95,
+      "mean_accept_len": 3.667
+    },
+    {
+      "id": "L05_12coins_weighing",
+      "domain": "logic",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect 3 次 (3^3=27 >= 24)",
+      "decode_tps": 28.88,
+      "mean_accept_len": 2.5
+    },
+    {
+      "id": "L06_bayes_medical",
+      "domain": "logic",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect ~16.7% (0.0099 / 0.0594)",
+      "decode_tps": 34.89,
+      "mean_accept_len": 4.435
+    },
+    {
+      "id": "J01_simple_json",
+      "domain": "json",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "{'name': '林志明', 'city': '台北', 'qty': 8, 'unit_price': 68900}",
+      "decode_tps": 59.69,
+      "mean_accept_len": 7.4
+    },
+    {
+      "id": "J02_calc_json",
+      "domain": "json",
+      "difficulty": "medium",
+      "passed": false,
+      "detail": "{'subtotal': 6600, 'after_discount': 5940, 'total_with_tax': 6237}",
+      "decode_tps": 34.66,
+      "mean_accept_len": 3.875
+    },
+    {
+      "id": "J03_nested_log_json",
+      "domain": "json",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "{'incident_id': 'INC-2026-884', 'severity': 'P1', 'affected_services': ['auth-api', 'billing-worker'], 'resolved': True}",
+      "decode_tps": 48.16,
+      "mean_accept_len": 5.727
+    },
+    {
+      "id": "J04_disambig_json",
+      "domain": "json",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "{'owner': '張雅婷', 'qty': 5, 'unit_price': 42000, 'total': 210000}",
+      "decode_tps": 60.71,
+      "mean_accept_len": 7.0
+    },
+    {
+      "id": "R01_4k_single_needle",
+      "domain": "long_context",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect TPE-9042-INKLING",
+      "decode_tps": 24.62,
+      "mean_accept_len": 4.5
+    },
+    {
+      "id": "R02_8k_dual_sum",
+      "domain": "long_context",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect 855 (340+515)",
+      "decode_tps": 18.85,
+      "mean_accept_len": 2.0
+    },
+    {
+      "id": "R03_8k_override_needle",
+      "domain": "long_context",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect 2048 (overriding 1280)",
+      "decode_tps": 13.32,
+      "mean_accept_len": 4.0
+    },
+    {
+      "id": "R04_9k6_multihop",
+      "domain": "long_context",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect 475ms via ALPHA-7",
+      "decode_tps": 17.28,
+      "mean_accept_len": 2.5
+    },
+    {
+      "id": "Z01_3bullets_zhtw",
+      "domain": "zhtw_instruction",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "bullets=3 simp=[]",
+      "decode_tps": 30.73,
+      "mean_accept_len": 2.015
+    },
+    {
+      "id": "Z02_markdown_table",
+      "domain": "zhtw_instruction",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "table_rows=5 sep=True simp=[]",
+      "decode_tps": 30.49,
+      "mean_accept_len": 2.579
+    },
+    {
+      "id": "Z03_no_english_2sent",
+      "domain": "zhtw_instruction",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "sents=2 ascii=False simp=[]",
+      "decode_tps": 32.12,
+      "mean_accept_len": 1.97
+    },
+    {
+      "id": "Z04_roofline_diag_zhtw",
+      "domain": "zhtw_instruction",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "has_68=True reason=True simp=[]",
+      "decode_tps": 32.66,
+      "mean_accept_len": 2.568
+    }
+  ]
+}

@@ -1484,14 +1484,28 @@ class SparseMoE(nn.Module):
 
         if tokens == 1:
             idx = indices.astype(mx.uint32)
-            gate_up = sw.gate_up(xe, idx, sorted_indices=False)
-            if kernels_available():
-                act = softcapped_swiglu_fused(
-                    gate_up, self.inter, self.gate_cap, self.up_cap
-                )
+            use_b2_vpt8 = (
+                kernels_available()
+                and getattr(sw.gate_up, "bits", None) == 2
+                and getattr(sw.down_proj, "bits", None) == 2
+                and verify_gather_supported(sw.gate_up, x.dtype)
+                and verify_gather_supported(sw.down_proj, x.dtype)
+            )
+            if use_b2_vpt8:
+                flat_pairs = idx.reshape(-1)
+                order = identity_inverse(eff_k)
+                gate_up = gather_qmv(sw.gate_up, x.reshape(1, -1), flat_pairs, eff_k, order)
+                act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
+                out = gather_qmv(sw.down_proj, act, flat_pairs, 1, order)
             else:
-                act = sw.activation(gate_up[..., self.inter :], gate_up[..., : self.inter])
-            out = sw.down_proj(act, idx, sorted_indices=False)
+                gate_up = sw.gate_up(xe, idx, sorted_indices=False)
+                if kernels_available():
+                    act = softcapped_swiglu_fused(
+                        gate_up, self.inter, self.gate_cap, self.up_cap
+                    )
+                else:
+                    act = sw.activation(gate_up[..., self.inter :], gate_up[..., : self.inter])
+                out = sw.down_proj(act, idx, sorted_indices=False)
             inverse = None
         elif (
             pairs < 4 * num_experts

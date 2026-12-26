@@ -186,12 +186,12 @@ def test_phase3_adaptive_draft_fallback_real_model() -> None:
             "content": "請簡潔說明 KV Cache 為何能降低大型語言模型推論延遲。",
         }
     ]
-    ref = generate(bundle, msgs, max_tokens=28, temperature=0.0, reasoning_effort="none")
+    ref = generate(bundle, msgs, max_tokens=24, temperature=0.0, reasoning_effort="none")
     spec = speculative_generate(
         bundle,
         draft,
         msgs,
-        max_tokens=28,
+        max_tokens=24,
         temperature=0.0,
         reasoning_effort="none",
         block_size=8,

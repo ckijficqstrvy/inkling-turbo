@@ -1,0 +1,254 @@
+{
+  "label": "mix18_k6c5",
+  "weights_gb": 8.94,
+  "k_out": 6,
+  "k_core": 5,
+  "acc10": "10/10",
+  "passed": 27,
+  "total": 30,
+  "mean_decode_tps": 53.17,
+  "mean_tau": 4.119,
+  "by_domain": {
+    "math": {
+      "passed": 6,
+      "total": 6
+    },
+    "coding": {
+      "passed": 5,
+      "total": 6
+    },
+    "logic": {
+      "passed": 5,
+      "total": 6
+    },
+    "json": {
+      "passed": 3,
+      "total": 4
+    },
+    "long_context": {
+      "passed": 4,
+      "total": 4
+    },
+    "zhtw_instruction": {
+      "passed": 4,
+      "total": 4
+    }
+  },
+  "fails": [
+    "C06_edit_distance",
+    "L04_ranking_puzzle",
+    "J02_calc_json"
+  ],
+  "items": [
+    {
+      "id": "M01_word_system",
+      "domain": "math",
+      "passed": true,
+      "decode_tps": 62.7,
+      "mean_accept_len": 4.37
+    },
+    {
+      "id": "M02_prob_no_replace",
+      "domain": "math",
+      "passed": true,
+      "decode_tps": 67.98,
+      "mean_accept_len": 3.682
+    },
+    {
+      "id": "M03_crt_mod",
+      "domain": "math",
+      "passed": true,
+      "decode_tps": 49.68,
+      "mean_accept_len": 3.368
+    },
+    {
+      "id": "M04_comb_nonadj",
+      "domain": "math",
+      "passed": true,
+      "decode_tps": 56.4,
+      "mean_accept_len": 3.244
+    },
+    {
+      "id": "M05_expected_hh",
+      "domain": "math",
+      "passed": true,
+      "decode_tps": 51.91,
+      "mean_accept_len": 4.018
+    },
+    {
+      "id": "M06_calc_extrema",
+      "domain": "math",
+      "passed": true,
+      "decode_tps": 49.49,
+      "mean_accept_len": 3.873
+    },
+    {
+      "id": "C01_lru_cache",
+      "domain": "coding",
+      "passed": true,
+      "decode_tps": 72.04,
+      "mean_accept_len": 6.139
+    },
+    {
+      "id": "C02_merge_intervals",
+      "domain": "coding",
+      "passed": true,
+      "decode_tps": 93.23,
+      "mean_accept_len": 6.9
+    },
+    {
+      "id": "C03_search_rotated",
+      "domain": "coding",
+      "passed": true,
+      "decode_tps": 75.73,
+      "mean_accept_len": 6.704
+    },
+    {
+      "id": "C04_lis_length",
+      "domain": "coding",
+      "passed": true,
+      "decode_tps": 87.0,
+      "mean_accept_len": 6.688
+    },
+    {
+      "id": "C05_topo_sort",
+      "domain": "coding",
+      "passed": true,
+      "decode_tps": 72.4,
+      "mean_accept_len": 5.843
+    },
+    {
+      "id": "C06_edit_distance",
+      "domain": "coding",
+      "passed": false,
+      "decode_tps": 75.95,
+      "mean_accept_len": 5.969
+    },
+    {
+      "id": "L01_bat_ball",
+      "domain": "logic",
+      "passed": true,
+      "decode_tps": 60.05,
+      "mean_accept_len": 3.941
+    },
+    {
+      "id": "L02_contrapositive",
+      "domain": "logic",
+      "passed": true,
+      "decode_tps": 35.81,
+      "mean_accept_len": 1.4
+    },
+    {
+      "id": "L03_knights_knaves",
+      "domain": "logic",
+      "passed": true,
+      "decode_tps": 50.31,
+      "mean_accept_len": 3.229
+    },
+    {
+      "id": "L04_ranking_puzzle",
+      "domain": "logic",
+      "passed": false,
+      "decode_tps": 49.91,
+      "mean_accept_len": 3.2
+    },
+    {
+      "id": "L05_12coins_weighing",
+      "domain": "logic",
+      "passed": true,
+      "decode_tps": 44.23,
+      "mean_accept_len": 2.416
+    },
+    {
+      "id": "L06_bayes_medical",
+      "domain": "logic",
+      "passed": true,
+      "decode_tps": 50.21,
+      "mean_accept_len": 4.079
+    },
+    {
+      "id": "J01_simple_json",
+      "domain": "json",
+      "passed": true,
+      "decode_tps": 101.9,
+      "mean_accept_len": 7.4
+    },
+    {
+      "id": "J02_calc_json",
+      "domain": "json",
+      "passed": false,
+      "decode_tps": 48.09,
+      "mean_accept_len": 3.875
+    },
+    {
+      "id": "J03_nested_log_json",
+      "domain": "json",
+      "passed": true,
+      "decode_tps": 65.38,
+      "mean_accept_len": 5.25
+    },
+    {
+      "id": "J04_disambig_json",
+      "domain": "json",
+      "passed": true,
+      "decode_tps": 78.98,
+      "mean_accept_len": 5.833
+    },
+    {
+      "id": "R01_4k_single_needle",
+      "domain": "long_context",
+      "passed": true,
+      "decode_tps": 32.41,
+      "mean_accept_len": 4.5
+    },
+    {
+      "id": "R02_8k_dual_sum",
+      "domain": "long_context",
+      "passed": true,
+      "decode_tps": 29.02,
+      "mean_accept_len": 2.25
+    },
+    {
+      "id": "R03_8k_override_needle",
+      "domain": "long_context",
+      "passed": true,
+      "decode_tps": 14.89,
+      "mean_accept_len": 4.0
+    },
+    {
+      "id": "R04_9k6_multihop",
+      "domain": "long_context",
+      "passed": true,
+      "decode_tps": 23.64,
+      "mean_accept_len": 2.5
+    },
+    {
+      "id": "Z01_3bullets_zhtw",
+      "domain": "zhtw_instruction",
+      "passed": true,
+      "decode_tps": 36.15,
+      "mean_accept_len": 1.696
+    },
+    {
+      "id": "Z02_markdown_table",
+      "domain": "zhtw_instruction",
+      "passed": true,
+      "decode_tps": 26.52,
+      "mean_accept_len": 3.0
+    },
+    {
+      "id": "Z03_no_english_2sent",
+      "domain": "zhtw_instruction",
+      "passed": true,
+      "decode_tps": 32.75,
+      "mean_accept_len": 1.824
+    },
+    {
+      "id": "Z04_roofline_diag_zhtw",
+      "domain": "zhtw_instruction",
+      "passed": true,
+      "decode_tps": 0.26,
+      "mean_accept_len": 2.364
+    }
+  ]
+}

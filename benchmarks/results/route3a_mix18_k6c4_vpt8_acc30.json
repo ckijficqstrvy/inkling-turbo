@@ -1,0 +1,312 @@
+{
+  "label": "mix18_k6c4_vpt8",
+  "weights_gb": 8.94,
+  "k_out": 6,
+  "k_core": 4,
+  "passed": 28,
+  "total": 30,
+  "mean_decode_tps": 59.99,
+  "mean_tau": 4.284,
+  "by_domain": {
+    "math": {
+      "passed": 6,
+      "total": 6
+    },
+    "coding": {
+      "passed": 6,
+      "total": 6
+    },
+    "logic": {
+      "passed": 5,
+      "total": 6
+    },
+    "json": {
+      "passed": 3,
+      "total": 4
+    },
+    "long_context": {
+      "passed": 4,
+      "total": 4
+    },
+    "zhtw_instruction": {
+      "passed": 4,
+      "total": 4
+    }
+  },
+  "fails": [
+    "L04_ranking_puzzle",
+    "J02_calc_json"
+  ],
+  "items": [
+    {
+      "id": "M01_word_system",
+      "domain": "math",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 雞 23, 兔 12",
+      "decode_tps": 67.74,
+      "mean_accept_len": 5.091
+    },
+    {
+      "id": "M02_prob_no_replace",
+      "domain": "math",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 5/14",
+      "decode_tps": 60.79,
+      "mean_accept_len": 3.615
+    },
+    {
+      "id": "M03_crt_mod",
+      "domain": "math",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect x=23",
+      "decode_tps": 51.1,
+      "mean_accept_len": 3.581
+    },
+    {
+      "id": "M04_comb_nonadj",
+      "domain": "math",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect 14400",
+      "decode_tps": 59.2,
+      "mean_accept_len": 3.46
+    },
+    {
+      "id": "M05_expected_hh",
+      "domain": "math",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect E=6",
+      "decode_tps": 53.7,
+      "mean_accept_len": 3.8
+    },
+    {
+      "id": "M06_calc_extrema",
+      "domain": "math",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect M=6, m=2, M+m=8",
+      "decode_tps": 65.95,
+      "mean_accept_len": 4.791
+    },
+    {
+      "id": "C01_lru_cache",
+      "domain": "coding",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 84.39,
+      "mean_accept_len": 6.517
+    },
+    {
+      "id": "C02_merge_intervals",
+      "domain": "coding",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 99.19,
+      "mean_accept_len": 6.9
+    },
+    {
+      "id": "C03_search_rotated",
+      "domain": "coding",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 81.18,
+      "mean_accept_len": 6.704
+    },
+    {
+      "id": "C04_lis_length",
+      "domain": "coding",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 88.55,
+      "mean_accept_len": 6.688
+    },
+    {
+      "id": "C05_topo_sort",
+      "domain": "coding",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 84.29,
+      "mean_accept_len": 6.105
+    },
+    {
+      "id": "C06_edit_distance",
+      "domain": "coding",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "ALL_TESTS_PASSED",
+      "decode_tps": 78.03,
+      "mean_accept_len": 6.22
+    },
+    {
+      "id": "L01_bat_ball",
+      "domain": "logic",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 5元 (not 10元)",
+      "decode_tps": 61.74,
+      "mean_accept_len": 4.188
+    },
+    {
+      "id": "L02_contrapositive",
+      "domain": "logic",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect 可以 (contrapositive)",
+      "decode_tps": 44.74,
+      "mean_accept_len": 2.389
+    },
+    {
+      "id": "L03_knights_knaves",
+      "domain": "logic",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect A=騎士, B=無賴",
+      "decode_tps": 51.23,
+      "mean_accept_len": 3.447
+    },
+    {
+      "id": "L04_ranking_puzzle",
+      "domain": "logic",
+      "difficulty": "medium",
+      "passed": false,
+      "detail": "expect 乙 > 丙 > 丁 > 甲 > 戊",
+      "decode_tps": 55.67,
+      "mean_accept_len": 3.549
+    },
+    {
+      "id": "L05_12coins_weighing",
+      "domain": "logic",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect 3 次 (3^3=27 >= 24)",
+      "decode_tps": 48.73,
+      "mean_accept_len": 2.505
+    },
+    {
+      "id": "L06_bayes_medical",
+      "domain": "logic",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect ~16.7% (0.0099 / 0.0594)",
+      "decode_tps": 59.41,
+      "mean_accept_len": 4.113
+    },
+    {
+      "id": "J01_simple_json",
+      "domain": "json",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "{'name': '林志明', 'city': '台北', 'qty': 8, 'unit_price': 68900}",
+      "decode_tps": 106.65,
+      "mean_accept_len": 7.4
+    },
+    {
+      "id": "J02_calc_json",
+      "domain": "json",
+      "difficulty": "medium",
+      "passed": false,
+      "detail": "{'subtotal': 7900, 'after_discount': 7110, 'total_with_tax': 7470}",
+      "decode_tps": 47.12,
+      "mean_accept_len": 3.444
+    },
+    {
+      "id": "J03_nested_log_json",
+      "domain": "json",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "{'incident_id': 'INC-2026-884', 'severity': 'P1', 'affected_services': ['auth-api', 'billing-worker'], 'resolved': True}",
+      "decode_tps": 74.08,
+      "mean_accept_len": 5.308
+    },
+    {
+      "id": "J04_disambig_json",
+      "domain": "json",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "{'owner': '張雅婷', 'qty': 5, 'unit_price': 42000, 'total': 210000}",
+      "decode_tps": 98.53,
+      "mean_accept_len": 7.0
+    },
+    {
+      "id": "R01_4k_single_needle",
+      "domain": "long_context",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "expect TPE-9042-INKLING",
+      "decode_tps": 32.72,
+      "mean_accept_len": 4.5
+    },
+    {
+      "id": "R02_8k_dual_sum",
+      "domain": "long_context",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "expect 855 (340+515)",
+      "decode_tps": 23.52,
+      "mean_accept_len": 1.75
+    },
+    {
+      "id": "R03_8k_override_needle",
+      "domain": "long_context",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect 2048 (overriding 1280)",
+      "decode_tps": 16.88,
+      "mean_accept_len": 4.0
+    },
+    {
+      "id": "R04_9k6_multihop",
+      "domain": "long_context",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "expect 475ms via ALPHA-7",
+      "decode_tps": 30.12,
+      "mean_accept_len": 2.5
+    },
+    {
+      "id": "Z01_3bullets_zhtw",
+      "domain": "zhtw_instruction",
+      "difficulty": "easy",
+      "passed": true,
+      "detail": "bullets=3 simp=[]",
+      "decode_tps": 37.87,
+      "mean_accept_len": 1.826
+    },
+    {
+      "id": "Z02_markdown_table",
+      "domain": "zhtw_instruction",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "table_rows=5 sep=True simp=[]",
+      "decode_tps": 49.79,
+      "mean_accept_len": 2.859
+    },
+    {
+      "id": "Z03_no_english_2sent",
+      "domain": "zhtw_instruction",
+      "difficulty": "medium",
+      "passed": true,
+      "detail": "sents=2 ascii=False simp=[]",
+      "decode_tps": 38.73,
+      "mean_accept_len": 1.78
+    },
+    {
+      "id": "Z04_roofline_diag_zhtw",
+      "domain": "zhtw_instruction",
+      "difficulty": "hard",
+      "passed": true,
+      "detail": "has_68=True reason=True simp=[]",
+      "decode_tps": 47.99,
+      "mean_accept_len": 2.5
+    }
+  ]
+}
