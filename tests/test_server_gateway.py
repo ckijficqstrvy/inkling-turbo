@@ -23,7 +23,6 @@ from inkling_turbo.gateway import (
     _ControlHTTPHandler,
     _GatewayHTTPHandler,
 )
-from inkling_turbo.generate import render_chat_prompt
 
 
 def test_channel_parser_thinking_and_split_tool_calls() -> None:
@@ -76,6 +75,8 @@ def test_sanitize_messages_ssrf_and_tool_args_canonicalization() -> None:
     # Verify jinja rendering accepts parsed tool args and tools declaration
     tmpl = Path("models/VisualInference--Inkling-2-Mini-MLX-3bit/chat_template.jinja")
     if tmpl.is_file():
+        from inkling_turbo.generate import render_chat_prompt
+
         rendered = render_chat_prompt(
             tmpl.read_text(encoding="utf-8"),
             clean,
@@ -462,6 +463,8 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
         )
         tmpl = Path("models/VisualInference--Inkling-2-Mini-MLX-3bit/chat_template.jinja")
         if tmpl.is_file():
+            from inkling_turbo.generate import render_chat_prompt
+
             rendered_img = render_chat_prompt(tmpl.read_text(encoding="utf-8"), clean_ol, reasoning_effort="none")
             assert "<|content_image|><|unused_200054|><|end_message|>" in rendered_img
     finally:
