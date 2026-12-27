@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Metal 4 kernels for Walsh-Hadamard (FWHT-128) rotated k8v4 Global KV Cache.
 
 Inspired by Strata's rotated KV quantization (FWHT-128 + k8v4):

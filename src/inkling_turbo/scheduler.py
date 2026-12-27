@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Single-GPU-thread Iteration-Level Continuous Batching Scheduler for Inkling-2-Mini.
 
 Supports two master serving modes behind one unified interface:

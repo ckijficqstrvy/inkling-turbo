@@ -18,7 +18,9 @@ from typing import Any
 
 import mlx.core as mx
 
-sys.path.insert(0, "/Users/ethan/dev/inkling-turbo")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from inkling_turbo.cache import HadamardK8V4SinkKVCache
 from inkling_turbo.config import RuntimeConfig
@@ -240,7 +242,7 @@ def main() -> None:
     steady_128k = _bench_steady_at_n(bundle, draft, 131_072, "128K")
     steady_256k = _bench_steady_at_n(bundle, draft, 262_144, "256K")
 
-    out_path = Path("/Users/ethan/dev/inkling-turbo/benchmarks/results/phase8_256k_k8v4_bench.json")
+    out_path = REPO_ROOT / "benchmarks/results/phase8_256k_k8v4_bench.json"
     out_path.write_text(
         json.dumps(
             {

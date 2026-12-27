@@ -217,7 +217,9 @@ def test_attention_kernels_ring_full_and_nax() -> None:
         assert mx.max(mx.abs(out_k.astype(mx.float32) - out_f.astype(mx.float32))).item() < 3e-2
 
     # 4. band_attention_nax (global & sliding, aligned & unaligned)
-    assert nax_available(), "M5 Metal 4 NAX attention must be available"
+    if not nax_available():
+        import pytest
+        pytest.skip("Requires Apple M5 Metal 4 NAX")
     for ql, kl, sliding in ((64, 64, 0), (55, 130, 0), (64, 1100, 1024)):
         qn = mx.random.normal((1, h, ql, d), dtype=mx.bfloat16)
         kn = mx.random.normal((1, kv, kl, d), dtype=mx.bfloat16)

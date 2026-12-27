@@ -1,7 +1,10 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct SidebarView: View {
     @ObservedObject var store: ConsoleStore
+
+    private var lang: AppLanguage { store.language }
 
     private var engineState: String {
         store.status?.engine.state ?? (store.daemonConnected ? "stopped" : "connecting")
@@ -20,10 +23,12 @@ struct SidebarView: View {
         switch engineState {
         case "running":
             let phase = store.status?.engine.health?.currentPhase ?? "idle"
-            return phase == "idle" ? "運行中" : "運行中 (\(phase))"
-        case "starting": return "載入權重中…"
-        case "stopped": return "已停止"
-        default: return "連線守護程式…"
+            return phase == "idle"
+                ? L10n.s("sidebar.state.running", lang: lang)
+                : String(format: L10n.s("sidebar.state.runningPhase", lang: lang), phase)
+        case "starting": return L10n.s("sidebar.state.starting", lang: lang)
+        case "stopped": return L10n.s("sidebar.state.stopped", lang: lang)
+        default: return L10n.s("sidebar.state.connecting", lang: lang)
         }
     }
 
@@ -38,37 +43,43 @@ struct SidebarView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Inkling Turbo")
                             .font(.headline)
-                        Text("MLX · Metal 4 控制台")
+                        Text(L10n.s("sidebar.subtitle", lang: lang))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
 
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(stateColor)
-                        .frame(width: 8, height: 8)
-                    Text(stateLabel)
-                        .font(.caption.weight(.semibold))
-                    Spacer()
-                    let visionOn = (store.status?.engine.health?.visionEnabled ?? store.status?.config.vision) ?? false
-                    if visionOn {
-                        Text("視覺")
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(stateColor)
+                            .frame(width: 8, height: 8)
+                        Text(stateLabel)
+                            .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    HStack(spacing: 6) {
+                        let visionOn = (store.status?.engine.health?.visionEnabled ?? store.status?.config.vision) ?? false
+                        if visionOn {
+                            Text(L10n.s("sidebar.badge.vision", lang: lang))
+                                .font(.caption2.monospaced())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.blue.opacity(0.18))
+                                .foregroundStyle(.blue)
+                                .clipShape(Capsule())
+                        }
+                        let gwOn = store.status?.gateway.running ?? false
+                        Text(L10n.s(gwOn ? "sidebar.badge.gwOn" : "sidebar.badge.gwOff", lang: lang))
                             .font(.caption2.monospaced())
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.blue.opacity(0.18))
-                            .foregroundStyle(.blue)
+                            .background(gwOn ? Color.green.opacity(0.18) : Color.secondary.opacity(0.15))
+                            .foregroundStyle(gwOn ? .green : .secondary)
                             .clipShape(Capsule())
+                        Spacer(minLength: 0)
                     }
-                    let gwOn = store.status?.gateway.running ?? false
-                    Text(gwOn ? "閘道 ON" : "閘道 OFF")
-                        .font(.caption2.monospaced())
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(gwOn ? Color.green.opacity(0.18) : Color.secondary.opacity(0.15))
-                        .foregroundStyle(gwOn ? .green : .secondary)
-                        .clipShape(Capsule())
                 }
 
                 if let st = store.status {
@@ -91,13 +102,35 @@ struct SidebarView: View {
             .background(Color.primary.opacity(0.05))
             .clipShape(RoundedRectangle(cornerRadius: 10))
 
+            // Prominent Language Switcher (always visible on Layer 1)
+            HStack(spacing: 8) {
+                Label(L10n.s("common.language", lang: lang), systemImage: "globe")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
+                Spacer(minLength: 4)
+                Picker(L10n.s("common.language", lang: lang), selection: $store.language) {
+                    ForEach(AppLanguage.allCases) { option in
+                        Text(option.menuTitle).tag(option)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 112)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+
             // Primary Lifecycle Controls
             VStack(spacing: 8) {
                 if engineState == "stopped" {
                     Button {
                         store.startEngine(applyDraft: true)
                     } label: {
-                        Label("啟動引擎", systemImage: "play.fill")
+                        Label(L10n.s("sidebar.startEngine", lang: lang), systemImage: "play.fill")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
@@ -108,7 +141,7 @@ struct SidebarView: View {
                         Button {
                             store.stopEngine()
                         } label: {
-                            Label("停止", systemImage: "stop.fill")
+                            Label(L10n.s("sidebar.stop", lang: lang), systemImage: "stop.fill")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.borderedProminent)
@@ -118,7 +151,7 @@ struct SidebarView: View {
                         Button {
                             store.restartEngine(applyDraft: true)
                         } label: {
-                            Label("重啟", systemImage: "arrow.clockwise")
+                            Label(L10n.s("sidebar.restart", lang: lang), systemImage: "arrow.clockwise")
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
@@ -131,7 +164,7 @@ struct SidebarView: View {
                     gwRunning ? store.stopGateway() : store.startGateway()
                 } label: {
                     Label(
-                        gwRunning ? "關閉對外閘道" : "開啟對外閘道",
+                        L10n.s(gwRunning ? "sidebar.closeGateway" : "sidebar.openGateway", lang: lang),
                         systemImage: gwRunning ? "antenna.radiowaves.left.and.right.slash" : "antenna.radiowaves.left.and.right"
                     )
                     .frame(maxWidth: .infinity)
@@ -156,8 +189,9 @@ struct SidebarView: View {
                         HStack(spacing: 10) {
                             Image(systemName: tab.icon)
                                 .frame(width: 18)
-                            Text(tab.rawValue)
+                            Text(tab.title(lang))
                                 .font(.callout)
+                                .lineLimit(1)
                             Spacer()
                             if tab == .gateway, let active = store.status?.gateway.activeRequests, active > 0 {
                                 Text("\(active)")
@@ -195,20 +229,21 @@ struct SidebarView: View {
 
             Divider()
 
-            // Bottom utilities & safe shutdown
+            // Bottom utilities: appearance & safe shutdown
             VStack(spacing: 8) {
-                Picker("外觀", selection: $store.theme) {
+                Picker(L10n.s("common.theme", lang: lang), selection: $store.theme) {
                     ForEach(AppTheme.allCases) { t in
-                        Text(t.rawValue).tag(t)
+                        Text(t.title(lang)).tag(t)
                     }
                 }
+                .labelsHidden()
                 .pickerStyle(.segmented)
 
                 HStack(spacing: 6) {
                     Button {
                         store.openFolder("")
                     } label: {
-                        Label("目錄", systemImage: "folder")
+                        Label(L10n.s("common.folder", lang: lang), systemImage: "folder")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
@@ -217,13 +252,13 @@ struct SidebarView: View {
                     Button {
                         store.restartDaemon()
                     } label: {
-                        Label("重啟服務", systemImage: "arrow.triangle.2.circlepath")
+                        Label(L10n.s("sidebar.restartDaemon", lang: lang), systemImage: "arrow.triangle.2.circlepath")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(store.isBusyAction)
-                    .help("重新啟動背景 Daemon（套用最新程式與規則）")
+                    .help(L10n.s("sidebar.restartDaemonHelp", lang: lang))
 
                     Button {
                         store.showCloseDialog = true
@@ -233,12 +268,12 @@ struct SidebarView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .tint(.red)
-                    .help("關閉控制台")
+                    .help(L10n.s("sidebar.closeHelp", lang: lang))
                 }
             }
         }
         .padding(12)
-        .frame(width: 245)
+        .frame(width: 248)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 }

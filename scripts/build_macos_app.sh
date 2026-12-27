@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="$ROOT_DIR/app/InklingTurboConsole"
-APP_NAME="Inkling Turbo 控制台.app"
+APP_NAME="${INKLING_APP_NAME:-Inkling Turbo Console.app}"
 APP_DIR="$ROOT_DIR/$APP_NAME"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RES_DIR="$CONTENTS_DIR/Resources"
 
 echo "[build] Compiling InklingTurboConsole (release)..."
+if ! command -v swift >/dev/null 2>&1; then
+  echo "[error] Swift toolchain not found. Install Xcode Command Line Tools: xcode-select --install" >&2
+  exit 1
+fi
 cd "$PKG_DIR"
 swift build -c release
 
@@ -83,7 +88,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_TW</string>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hant</string>
+        <string>zh-Hans</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>InklingTurboConsole</string>
     <key>CFBundleIconFile</key>
@@ -93,7 +104,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>Inkling Turbo 控制台</string>
+    <string>Inkling Turbo Console</string>
+    <key>CFBundleDisplayName</key>
+    <string>Inkling Turbo Console</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

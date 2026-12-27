@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Built-in Local Stdio MCP Server for Inkling Turbo (macOS Red-Team & Vision Capture).
 
 Can be enabled with one click inside Inkling Turbo's MCP tab OR mounted by any external

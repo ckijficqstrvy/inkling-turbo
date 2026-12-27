@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Download, clean, decontaminate, and build balanced zh-TW + replay prompt pools for DFlash 2 Colab fine-tuning."""
 
 from __future__ import annotations

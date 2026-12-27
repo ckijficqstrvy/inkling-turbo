@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Generate 100% target-matched on-policy trajectories on local Apple M5 using deployed 3-bit MLX.
 
 Runs in parallel with Colab (0.00 Colab Compute Units!) via `multi_user` continuous batching (`B=4`)

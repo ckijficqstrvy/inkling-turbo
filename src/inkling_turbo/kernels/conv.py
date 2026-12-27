@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fused 4-tap static and dynamic causal short-convolution Metal kernels."""
 
 from __future__ import annotations

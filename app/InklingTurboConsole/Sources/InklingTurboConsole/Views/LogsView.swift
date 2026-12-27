@@ -1,65 +1,69 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct LogsView: View {
     @ObservedObject var store: ConsoleStore
+    private var lang: AppLanguage { store.language }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
-                Text("即時終端機日誌")
+                Text(L10n.s("logs.title", lang: lang))
                     .font(.title2.bold())
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
 
                 Picker("", selection: $store.logSource) {
-                    Text("全部合併").tag("all")
-                    Text("引擎").tag("engine")
-                    Text("守護程式").tag("daemon")
-                    Text("安全稽核").tag("safety")
+                    Text(L10n.s("logs.all", lang: lang)).tag("all")
+                    Text(L10n.s("logs.engine", lang: lang)).tag("engine")
+                    Text(L10n.s("logs.daemon", lang: lang)).tag("daemon")
+                    Text(L10n.s("logs.safety", lang: lang)).tag("safety")
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .frame(width: 340)
+                .frame(width: 300)
                 .onChange(of: store.logSource) { _, _ in
                     Task { await store.refreshLogs() }
                 }
 
                 Spacer()
 
-                TextField("篩選關鍵字…", text: $store.logQuery)
+                TextField(L10n.s("logs.filterPlaceholder", lang: lang), text: $store.logQuery)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
+                    .frame(width: 150)
                     .onSubmit { Task { await store.refreshLogs() } }
 
                 Button {
                     Task { await store.refreshLogs() }
                 } label: {
-                    Label("重新整理", systemImage: "arrow.clockwise")
+                    Label(L10n.s("common.refresh", lang: lang), systemImage: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
 
                 Button {
                     store.openFolder("logs")
                 } label: {
-                    Label("開啟目錄", systemImage: "folder")
+                    Label(L10n.s("logs.openDir", lang: lang), systemImage: "folder")
                 }
                 .buttonStyle(.bordered)
             }
 
             HStack {
-                Toggle("自動捲動至底部", isOn: $store.logAutoScroll)
+                Toggle(L10n.s("logs.autoScroll", lang: lang), isOn: $store.logAutoScroll)
                     .font(.caption)
-                Picker("行數", selection: $store.logLineCount) {
-                    Text("200 行").tag(200)
-                    Text("500 行").tag(500)
-                    Text("1000 行").tag(1000)
-                    Text("3000 行").tag(3000)
-                    Text("5000 行").tag(5000)
+                Picker(L10n.s("logs.lines", lang: lang), selection: $store.logLineCount) {
+                    Text(String(format: L10n.s("logs.linesItem", lang: lang), 200)).tag(200)
+                    Text(String(format: L10n.s("logs.linesItem", lang: lang), 500)).tag(500)
+                    Text(String(format: L10n.s("logs.linesItem", lang: lang), 1000)).tag(1000)
+                    Text(String(format: L10n.s("logs.linesItem", lang: lang), 3000)).tag(3000)
+                    Text(String(format: L10n.s("logs.linesItem", lang: lang), 5000)).tag(5000)
                 }
-                .frame(width: 120)
+                .frame(width: 130)
                 .onChange(of: store.logLineCount) { _, _ in
                     Task { await store.refreshLogs() }
                 }
                 Spacer()
-                Text("共顯示 \(store.logLines.count) 行")
+                Text(String(format: L10n.s("logs.showing", lang: lang), store.logLines.count))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
@@ -68,7 +72,7 @@ struct LogsView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         if store.logLines.isEmpty {
-                            Text("（尚無日誌輸出）")
+                            Text(L10n.s("logs.empty", lang: lang))
                                 .font(.system(.caption, design: .monospaced))
                                 .foregroundStyle(.secondary)
                                 .padding(8)

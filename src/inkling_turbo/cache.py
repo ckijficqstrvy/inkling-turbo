@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """KV, Ring SWA, and ShortConv state caches with exact snapshot/rollback support."""
 
 from __future__ import annotations

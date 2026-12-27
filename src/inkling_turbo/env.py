@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Centralized environment (.env) and default configuration management."""
 
 from __future__ import annotations
@@ -206,6 +207,9 @@ class Settings:
         data_dir = _get_path("INKLING_DATA_DIR", Path("data"), dotenv)
         results_dir = _get_path("INKLING_RESULTS_DIR", Path("benchmarks/results"), dotenv)
 
+        # Default upstream Apache-2.0 repositories. Once Route 3A mix18 / Draft v4
+        # are published to Hugging Face, override via INKLING_MODEL_REPO /
+        # INKLING_DFLASH2_REPO in .env or the shell environment for automatic downloads.
         model_repo = _get_str(
             "INKLING_MODEL_REPO",
             "VisualInference/Inkling-2-Mini-MLX-3bit",

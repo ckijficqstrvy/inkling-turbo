@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fused block attention residual, single-token depth_mix (+sconv), and message_gates kernels."""
 
 from __future__ import annotations

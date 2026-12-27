@@ -1,31 +1,81 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct EngineConfigView: View {
     @ObservedObject var store: ConsoleStore
-    @State private var showAdvanced = false
+    @State private var showCustomModelPath = false
 
     private let contextPresets = [8192, 16384, 32768, 65536, 131072, 262144]
     private let chunkPresets = [512, 1024, 2048, 4096]
     private let blockPresets = [4, 6, 8]
 
+    private var lang: AppLanguage { store.language }
+
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 headerSection
 
                 if let binding = cfgBinding {
+                    // === Layer 1: Everyday Settings (Default Expanded) ===
+                    generalPreferencesCard(cfg: binding)
                     servingModeMasterSwitch(cfg: binding)
                     presetBar(cfg: binding)
-                    mountSection(cfg: binding)
-                    quantAndDraftSection(cfg: binding)
-                    advancedSection(cfg: binding)
+                    everydayControlsSection(cfg: binding)
+
+                    // === Layer 2: Collapsible Topic Sections (Default Collapsed + Live Summary Badges) ===
+                    multiUserSection(cfg: binding)
+                    cacheAndLongContextSection(cfg: binding)
+                    draftDetailsSection(cfg: binding)
+
+                    // === Layer 3: Expert / Advanced Zone (Default Collapsed + Caution Notice) ===
+                    expertSection(cfg: binding)
+
                     actionBar
                 } else {
-                    ProgressView("讀取伺服器組態中…")
+                    ProgressView(L10n.s("engine.loading", lang: lang))
                         .frame(maxWidth: .infinity, minHeight: 200)
                 }
             }
             .padding(20)
+        }
+    }
+
+    // MARK: - Layer 1: General Preferences (Language, Appearance, Prevent Sleep)
+
+    private func generalPreferencesCard(cfg: Binding<ServerConfig>) -> some View {
+        GroupBox(L10n.s("engine.general.group", lang: lang)) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.s("engine.general.hint", lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                settingRow(label: L10n.s("common.language", lang: lang), hint: nil) {
+                    Picker("", selection: $store.language) {
+                        ForEach(AppLanguage.allCases) { option in
+                            Text(option.menuTitle).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 180)
+                }
+
+                settingRow(label: L10n.s("common.theme", lang: lang), hint: nil) {
+                    Picker("", selection: $store.theme) {
+                        ForEach(AppTheme.allCases) { option in
+                            Text(option.title(lang)).tag(option)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
+                }
+
+                settingRow(label: L10n.s("engine.keepAwake.label", lang: lang), hint: L10n.s("engine.keepAwake.hint", lang: lang)) {
+                    Toggle(L10n.s("engine.keepAwake.toggle", lang: lang), isOn: cfg.keepAwake)
+                }
+            }
+            .padding(.top, 4)
         }
     }
 
@@ -41,40 +91,51 @@ struct EngineConfigView: View {
     }
 
     private var headerSection: some View {
-        HStack {
+        HStack(alignment: .top) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("引擎與掛載參數調校")
+                Text(L10n.s("engine.title", lang: lang))
                     .font(.title2.bold())
                 if let hw = store.status?.hardware {
-                    Text("\(hw.gpuName) · 統一記憶體 \(String(format: "%.0f", hw.ramTotalGb)) GB · 可用磁碟 \(String(format: "%.1f", hw.diskFreeGb)) GB")
+                    Text(String(format: L10n.s("engine.hwSummary", lang: lang), hw.gpuName, hw.ramTotalGb, hw.diskFreeGb))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
             Spacer()
-            if store.hasUnsavedEngineEdits {
-                Label("參數已修改（未套用）", systemImage: "exclamationmark.circle.fill")
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.orange.opacity(0.16))
-                    .foregroundStyle(.orange)
-                    .clipShape(Capsule())
+            HStack(spacing: 8) {
+                if store.draftConfig != nil {
+                    Button {
+                        store.applyRecommendedDefaults()
+                    } label: {
+                        Label(L10n.s("engine.restoreDefaults", lang: lang), systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                if store.hasUnsavedEngineEdits {
+                    Label(L10n.s("engine.unsaved", lang: lang), systemImage: "exclamationmark.circle.fill")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.orange.opacity(0.16))
+                        .foregroundStyle(.orange)
+                        .clipShape(Capsule())
+                }
             }
         }
     }
 
+    // MARK: - Layer 1: Serving Mode (Clean cards, no low-level scheduling inline)
+
     private func servingModeMasterSwitch(cfg: Binding<ServerConfig>) -> some View {
         let isMulti = cfg.wrappedValue.servingMode == "multi_user"
-        let ramGb = store.status?.hardware.ramTotalGb ?? 24.0
-        let autoBatchHint = ramGb <= 32 ? "Auto (4 併發 · 24G 安全)" : (ramGb <= 104 ? "Auto (16 併發)" : (ramGb <= 160 ? "Auto (16 併發)" : "Auto (24 併發 · 15×256K)"))
-        return GroupBox("主模式開關（單人極速 vs 多人高併發共用）") {
-            VStack(alignment: .leading, spacing: 12) {
+        return GroupBox(L10n.s("engine.mode.group", lang: lang)) {
+            VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 12) {
                     modeCard(
                         icon: "bolt.fill",
-                        title: "單人極速使用（Solo Turbo）",
-                        subtitle: "獨佔 GPU · Draft v4 (4-bit QAT) + 64K 混合雙語短表 + VPT=8 2-bit 核 · 最高單流速度",
+                        title: L10n.s("engine.mode.solo.title", lang: lang),
+                        subtitle: L10n.s("engine.mode.solo.sub", lang: lang),
                         isSelected: !isMulti,
                         tint: .blue
                     ) {
@@ -85,8 +146,8 @@ struct EngineConfigView: View {
 
                     modeCard(
                         icon: "person.3.fill",
-                        title: "多人共用（Multi-User 高併發）",
-                        subtitle: "連續批次 + 64-tok Paged k8v4 + 0-Copy Radix 前綴共享 + Single-Flight 去重 + 抗隊頭阻塞",
+                        title: L10n.s("engine.mode.multi.title", lang: lang),
+                        subtitle: L10n.s("engine.mode.multi.sub", lang: lang),
                         isSelected: isMulti,
                         tint: .green
                     ) {
@@ -99,55 +160,9 @@ struct EngineConfigView: View {
                 }
 
                 if isMulti {
-                    Divider()
-                    VStack(alignment: .leading, spacing: 10) {
-                        HStack {
-                            Text("同時批次上限 (Slots)")
-                                .frame(width: 150, alignment: .leading)
-                            Picker("", selection: cfg.maxBatchSize) {
-                                Text(autoBatchHint).tag(0)
-                                Text("4 (M5/Max)").tag(4)
-                                Text("6 (Ultra)").tag(6)
-                                Text("8").tag(8)
-                                Text("16").tag(16)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 460)
-                        }
-
-                        HStack {
-                            Text("多人聚合視窗 (Coalesce)")
-                                .frame(width: 150, alignment: .leading)
-                            Picker("", selection: cfg.coalesceWindowMs) {
-                                Text("即時 0ms").tag(0)
-                                Text("40ms (推薦)").tag(40)
-                                Text("200ms").tag(200)
-                                Text("1 秒").tag(1000)
-                                Text("3 秒").tag(3000)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 420)
-                        }
-
-                        HStack(spacing: 24) {
-                            HStack {
-                                Text("SWA 滑窗 KV 格式")
-                                    .frame(width: 150, alignment: .leading)
-                                Picker("", selection: cfg.swaKvDtype) {
-                                    Text("BF16 (原精準)").tag("bf16")
-                                    Text("INT8 (省 50% 顯存)").tag("int8")
-                                }
-                                .pickerStyle(.segmented)
-                                .frame(width: 260)
-                            }
-
-                            Toggle("啟用 SSD L2 前綴冷快取（\(String(format: "%.0f", cfg.wrappedValue.diskKvMaxGib)) GiB）", isOn: cfg.diskKvCache)
-                        }
-
-                        Text("多人模式會自動依本機記憶體（\(String(format: "%.0f", ramGb)) GB）配置安全 Paged KV 池、Single-Flight 前綴去重、公平排隊與客戶端斷線秒停。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+                    Label(L10n.s("engine.mode.multiHint", lang: lang), systemImage: "slider.horizontal.3")
+                        .font(.caption)
+                        .foregroundStyle(.green)
                 }
             }
             .padding(.top, 4)
@@ -170,7 +185,7 @@ struct EngineConfigView: View {
                     .frame(width: 28)
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title).font(.callout.bold())
-                    Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(3)
+                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
                 }
                 Spacer(minLength: 0)
             }
@@ -186,12 +201,14 @@ struct EngineConfigView: View {
         .buttonStyle(.plain)
     }
 
+    // MARK: - Layer 1: One-Click Presets (Aligned with docs/PROGRESS_LEDGER.md active default k6_core4)
+
     private func presetBar(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox("一鍵推薦預設（Route 3A mix18 · Metal 4）") {
+        GroupBox(L10n.s("engine.presets.group", lang: lang)) {
             HStack(spacing: 10) {
                 presetButton(
-                    title: "Route 3A 平衡高準（推薦）",
-                    subtitle: "256K · k8v4+Quest 4K · Draft v4 64K · k6_core5 (10/10)",
+                    title: L10n.s("engine.preset.balanced.title", lang: lang),
+                    subtitle: L10n.s("engine.preset.balanced.sub", lang: lang),
                     isSelected: cfg.wrappedValue.servingMode == "solo_turbo" && cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.moeTopK == 6 && cfg.wrappedValue.moeCoreK == 5
                 ) {
                     var c = cfg.wrappedValue
@@ -199,6 +216,7 @@ struct EngineConfigView: View {
                     c.maxContext = 262144
                     c.draft = "dflash2"
                     c.draftShortlistSize = 65536
+                    c.draftMaxCtx = 32768
                     c.denseBits = 4
                     c.headBits = 4
                     c.blockSize = 8
@@ -217,8 +235,8 @@ struct EngineConfigView: View {
                 }
 
                 presetButton(
-                    title: "Route 3A 極速最高分",
-                    subtitle: "256K · Draft v4 64K · k6_core4 (28/30 · 單人 60 t/s)",
+                    title: L10n.s("engine.preset.turbo.title", lang: lang),
+                    subtitle: L10n.s("engine.preset.turbo.sub", lang: lang),
                     isSelected: cfg.wrappedValue.servingMode == "solo_turbo" && cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.moeTopK == 6 && cfg.wrappedValue.moeCoreK == 4
                 ) {
                     var c = cfg.wrappedValue
@@ -226,6 +244,7 @@ struct EngineConfigView: View {
                     c.maxContext = 262144
                     c.draft = "dflash2"
                     c.draftShortlistSize = 65536
+                    c.draftMaxCtx = 32768
                     c.denseBits = 4
                     c.headBits = 4
                     c.blockSize = 8
@@ -244,8 +263,8 @@ struct EngineConfigView: View {
                 }
 
                 presetButton(
-                    title: "多人 256K 共用最佳化",
-                    subtitle: "Multi-User · k6_core4 (+19% 吞吐) · Paged k8v4",
+                    title: L10n.s("engine.preset.multi.title", lang: lang),
+                    subtitle: L10n.s("engine.preset.multi.sub", lang: lang),
                     isSelected: cfg.wrappedValue.servingMode == "multi_user"
                 ) {
                     var c = cfg.wrappedValue
@@ -271,64 +290,67 @@ struct EngineConfigView: View {
     private func presetButton(title: String, subtitle: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.callout.bold())
+                Text(title).font(.callout.bold()).lineLimit(1)
                 Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(10)
             .background(isSelected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: 1)
+                    .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: isSelected ? 1.5 : 1)
             )
             .clipShape(RoundedRectangle(cornerRadius: 8))
         }
         .buttonStyle(.plain)
     }
 
-    private func mountSection(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox("模型掛載與上下文視窗（Context Window）") {
+    // MARK: - Layer 1: Everyday Model & System Controls
+
+    private func everydayControlsSection(cfg: Binding<ServerConfig>) -> some View {
+        GroupBox(L10n.s("engine.basic.group", lang: lang)) {
             VStack(alignment: .leading, spacing: 12) {
-                // Base Model
-                HStack {
-                    Text("目標模型 (Base)")
-                        .frame(width: 145, alignment: .leading)
-                    TextField("HF Repo 或本機路徑", text: cfg.model)
-                        .textFieldStyle(.roundedBorder)
-                    if let bases = store.status?.models.baseModels, !bases.isEmpty {
-                        Menu("本機模型") {
-                            ForEach(bases) { m in
-                                Button("\(m.name) (\(String(format: "%.1f", m.sizeGb)) GB)") {
-                                    cfg.model.wrappedValue = m.path
+                // Target Model (Clean dropdown when local models exist; custom path tucked in Layer 2)
+                let bases = store.status?.models.baseModels ?? []
+                settingRow(label: L10n.s("engine.model.label", lang: lang), hint: L10n.s("engine.model.hint", lang: lang)) {
+                    if !bases.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            let isKnownLocal = bases.contains { $0.path == cfg.wrappedValue.model }
+                            let pickerBinding = Binding<String>(
+                                get: { (isKnownLocal && !showCustomModelPath) ? cfg.wrappedValue.model : "__custom__" },
+                                set: { newVal in
+                                    if newVal == "__custom__" {
+                                        showCustomModelPath = true
+                                    } else {
+                                        showCustomModelPath = false
+                                        cfg.model.wrappedValue = newVal
+                                    }
                                 }
+                            )
+                            Picker("", selection: pickerBinding) {
+                                ForEach(bases) { m in
+                                    Text("\(m.name) (\(String(format: "%.1f", m.sizeGb)) GB)").tag(m.path)
+                                }
+                                Text(L10n.s("engine.model.customOption", lang: lang)).tag("__custom__")
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 420)
+
+                            if !isKnownLocal || showCustomModelPath {
+                                TextField(L10n.s("engine.model.placeholder", lang: lang), text: cfg.model)
+                                    .textFieldStyle(.roundedBorder)
+                                    .frame(maxWidth: 420)
                             }
                         }
-                        .frame(width: 110)
+                    } else {
+                        TextField(L10n.s("engine.model.placeholder", lang: lang), text: cfg.model)
+                            .textFieldStyle(.roundedBorder)
+                            .frame(maxWidth: 420)
                     }
                 }
 
-                // Draft Model
-                HStack {
-                    Text("草稿模型 (DFlash 2)")
-                        .frame(width: 145, alignment: .leading)
-                    TextField("DFlash 2 Repo 或本機路徑", text: cfg.draftModel)
-                        .textFieldStyle(.roundedBorder)
-                    if let drafts = store.status?.models.draftModels, !drafts.isEmpty {
-                        Menu("本機草稿") {
-                            ForEach(drafts) { m in
-                                Button("\(m.name) (\(String(format: "%.2f", m.sizeGb)) GB)") {
-                                    cfg.draftModel.wrappedValue = m.path
-                                }
-                            }
-                        }
-                        .frame(width: 110)
-                    }
-                }
-
-                // Context Window selector + custom stepper
-                HStack(alignment: .center) {
-                    Text("上下文長度上限")
-                        .frame(width: 145, alignment: .leading)
+                // Context Window Presets + Metal Memory Bar (exact numeric field moved to Layer 2)
+                settingRow(label: L10n.s("engine.ctx.label", lang: lang), hint: L10n.s("engine.ctx.hint", lang: lang)) {
                     HStack(spacing: 6) {
                         ForEach(contextPresets, id: \.self) { ctx in
                             Button("\(ctx / 1024)K") {
@@ -337,329 +359,497 @@ struct EngineConfigView: View {
                             .buttonStyle(.bordered)
                             .tint(cfg.wrappedValue.maxContext == ctx ? .accentColor : .secondary)
                         }
+                        if !contextPresets.contains(cfg.wrappedValue.maxContext) {
+                            Text("\(String(cfg.wrappedValue.maxContext)) tok")
+                                .font(.caption.monospacedDigit())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
                     }
-                    Spacer()
-                    TextField("", value: cfg.maxContext, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 82)
-                    Text("tok")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
                 }
 
-                // Estimated memory indicator
                 let est = cfg.wrappedValue.estimatedMemoryGiB
                 let totalRam = store.status?.hardware.ramTotalGb ?? 24.0
-                HStack {
-                    Text("預估 Metal 記憶體")
-                        .frame(width: 145, alignment: .leading)
-                    ProgressView(value: min(est / totalRam, 1.0))
-                        .tint(est > totalRam * 0.78 ? .orange : .accentColor)
-                    Text(String(format: "~%.1f / %.0f GiB", est, totalRam))
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(est > totalRam * 0.78 ? .orange : .secondary)
-                }
-
-                // Chunk Size
-                HStack {
-                    Text("Prefill 分塊 (Chunk)")
-                        .frame(width: 145, alignment: .leading)
-                    Picker("", selection: cfg.chunkSize) {
-                        ForEach(chunkPresets, id: \.self) { ch in
-                            Text("\(ch)").tag(ch)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(maxWidth: 320)
-                }
-
-                Divider()
-
-                // Multimodal Vision toggle & resolution cap
-                VStack(alignment: .leading, spacing: 8) {
+                settingRow(label: L10n.s("engine.mem.label", lang: lang), hint: L10n.s("engine.mem.hint", lang: lang)) {
                     HStack {
-                        Text("視覺模組 (Vision)")
-                            .frame(width: 145, alignment: .leading)
-                        Toggle("接入視覺模組（Inkling2 Vision · +0.32 GiB）", isOn: cfg.vision)
-                    }
-
-                    if cfg.wrappedValue.vision {
-                        HStack {
-                            Text("影像解析度上限")
-                                .frame(width: 145, alignment: .leading)
-                            Picker("", selection: cfg.visionMaxSide) {
-                                Text("省記憶體 896px").tag(896)
-                                Text("標準 1280px").tag(1280)
-                                Text("高清 1568px").tag(1568)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 360)
-                        }
-                        Text("支援 OpenAI / Magpie / Anthropic / Ollama 圖片輸入；套用重啟引擎後，於 Magpie 重新取得模型即可開啟看圖。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 149)
+                        ProgressView(value: min(est / totalRam, 1.0))
+                            .tint(est > totalRam * 0.78 ? .orange : .accentColor)
+                        Text(String(format: "~%.1f / %.0f GiB", est, totalRam))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(est > totalRam * 0.78 ? .orange : .secondary)
                     }
                 }
 
                 Divider()
 
-                // Multi-checkpoint Prefix KV Cache
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("前綴快取 (Prefix KV)")
-                            .frame(width: 145, alignment: .leading)
-                        Toggle("啟用多點 Prefix KV + DFlash2 狀態快取（Agent 多輪零重複 Prefill）", isOn: cfg.prefixCache)
-                    }
-
-                    if cfg.wrappedValue.prefixCache {
-                        HStack {
-                            Text("快取記憶體上限")
-                                .frame(width: 145, alignment: .leading)
-                            Picker("", selection: cfg.prefixCacheMaxGib) {
-                                Text("1 GiB").tag(1.0)
-                                Text("2 GiB").tag(2.0)
-                                Text("4 GiB").tag(4.0)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 260)
-                        }
-                        Text("自動快取系統工具前綴與多輪對話狀態；工具呼叫 / 續聊直接接續計算。")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(.leading, 149)
-                    }
+                // Draft Acceleration Toggle (on/off in Layer 1)
+                let draftEnabledBinding = Binding<Bool>(
+                    get: { cfg.wrappedValue.draft == "dflash2" },
+                    set: { on in cfg.draft.wrappedValue = on ? "dflash2" : "off" }
+                )
+                settingRow(label: L10n.s("engine.draft.label", lang: lang), hint: L10n.s("engine.draft.hint", lang: lang)) {
+                    Toggle(L10n.s("engine.draft.toggle", lang: lang), isOn: draftEnabledBinding)
                 }
 
                 Divider()
 
-                // Phase 7-10: FWHT-128 k8v4 + Quest Page-Level Sparse Global KV
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Global KV 壓縮")
-                            .frame(width: 145, alignment: .leading)
-                        Picker("", selection: cfg.globalKv) {
-                            Text("FWHT-128 k8v4 (2.61×)").tag("k8v4")
-                            Text("原生 FP16").tag("fp16")
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 320)
-                    }
-
-                    if cfg.wrappedValue.globalKv == "k8v4" {
-                        HStack {
-                            Text("Quest 分頁稀疏預算")
-                                .frame(width: 145, alignment: .leading)
-                            Picker("", selection: cfg.globalKvSparseBudget) {
-                                Text("4K (256K 最速)").tag(4096)
-                                Text("8K").tag(8192)
-                                Text("關閉 (全掃描)").tag(0)
+                // Vision Module Toggle (+ resolution only when enabled)
+                settingRow(label: L10n.s("engine.vision.label", lang: lang), hint: L10n.s("engine.vision.hint", lang: lang)) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Toggle(L10n.s("engine.vision.toggle", lang: lang), isOn: cfg.vision)
+                        if cfg.wrappedValue.vision {
+                            HStack {
+                                Text(L10n.s("engine.vision.resLabel", lang: lang))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("", selection: cfg.visionMaxSide) {
+                                    Text(L10n.s("engine.vision.resLow", lang: lang)).tag(896)
+                                    Text(L10n.s("engine.vision.resStd", lang: lang)).tag(1280)
+                                    Text(L10n.s("engine.vision.resHigh", lang: lang)).tag(1568)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 360)
                             }
-                            .pickerStyle(.segmented)
-                            .frame(maxWidth: 340)
                         }
                     }
-
-                    HStack {
-                        Text("Roofline 動態驗證")
-                            .frame(width: 145, alignment: .leading)
-                        Picker("", selection: cfg.adaptiveVerify) {
-                            Text("Roofline (推薦)").tag("roofline")
-                            Text("Min-P").tag("min_p")
-                            Text("關閉").tag("off")
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(maxWidth: 300)
-                    }
-
-                    Text("256K 最佳化預設：k8v4 壓縮 Global KV 61.7%（24 GB 零 Swap）＋ Quest 4K 實現 O(1) 恆定解碼（32–75 tok/s）＋ Roofline 動態驗證截斷。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 149)
                 }
             }
             .padding(.top, 4)
         }
     }
 
-    private func quantAndDraftSection(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox("量化與投機解碼（DFlash 2）設定") {
+    // MARK: - Layer 2: Collapsible Topic Sections with Summary Badges
+
+    private func multiUserSection(cfg: Binding<ServerConfig>) -> some View {
+        let c = cfg.wrappedValue
+        let isMulti = c.servingMode == "multi_user"
+        let slotsLabel = c.maxBatchSize == 0 ? "Auto" : "\(c.maxBatchSize)"
+        let ssdLabel = c.diskKvCache ? "SSD \(Int(c.diskKvMaxGib))G" : "SSD \(L10n.s("common.off", lang: lang))"
+        let summary = "Slots \(slotsLabel) · \(c.coalesceWindowMs)ms · \(c.swaKvDtype.uppercased()) · \(ssdLabel)"
+        let ramGb = store.status?.hardware.ramTotalGb ?? 24.0
+        let autoBatchText = ramGb <= 32 ? L10n.s("engine.slots.auto24", lang: lang) : (ramGb <= 160 ? L10n.s("engine.slots.autoMid", lang: lang) : L10n.s("engine.slots.autoUltra", lang: lang))
+
+        return SettingsDisclosureCard(
+            title: L10n.s("engine.l2.multi.title", lang: lang),
+            icon: "person.3",
+            summary: summary,
+            accentBadge: isMulti ? L10n.s("engine.l2.multi.activeTag", lang: lang) : nil,
+            accentColor: .green
+        ) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 24) {
+                Text(L10n.s("engine.l2.multi.hint", lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                settingRow(label: L10n.s("engine.slots.label", lang: lang), hint: L10n.s("engine.slots.hint", lang: lang)) {
+                    Picker("", selection: cfg.maxBatchSize) {
+                        Text(autoBatchText).tag(0)
+                        Text("4 (M5/Max)").tag(4)
+                        Text("6 (Ultra)").tag(6)
+                        Text("8").tag(8)
+                        Text("16").tag(16)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 460)
+                }
+
+                settingRow(label: L10n.s("engine.coalesce.label", lang: lang), hint: L10n.s("engine.coalesce.hint", lang: lang)) {
+                    Picker("", selection: cfg.coalesceWindowMs) {
+                        Text(L10n.s("engine.coalesce.instant", lang: lang)).tag(0)
+                        Text(L10n.s("engine.coalesce.rec", lang: lang)).tag(40)
+                        Text("200ms").tag(200)
+                        Text(L10n.s("engine.coalesce.1s", lang: lang)).tag(1000)
+                        Text(L10n.s("engine.coalesce.3s", lang: lang)).tag(3000)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 440)
+                }
+
+                settingRow(label: L10n.s("engine.swa.label", lang: lang), hint: L10n.s("engine.swa.hint", lang: lang)) {
+                    Picker("", selection: cfg.swaKvDtype) {
+                        Text(L10n.s("engine.swa.bf16", lang: lang)).tag("bf16")
+                        Text(L10n.s("engine.swa.int8", lang: lang)).tag("int8")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 290)
+                }
+
+                settingRow(label: L10n.s("engine.diskKv.label", lang: lang), hint: L10n.s("engine.diskKv.hint", lang: lang)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(String(format: L10n.s("engine.diskKv.toggle", lang: lang), c.diskKvMaxGib), isOn: cfg.diskKvCache)
+                        if c.diskKvCache {
+                            HStack(spacing: 8) {
+                                Text(L10n.s("engine.diskKv.maxLabel", lang: lang))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("", selection: cfg.diskKvMaxGib) {
+                                    Text("4 GiB").tag(4.0)
+                                    Text("8 GiB").tag(8.0)
+                                    Text("16 GiB").tag(16.0)
+                                    Text("32 GiB").tag(32.0)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(width: 280)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func cacheAndLongContextSection(cfg: Binding<ServerConfig>) -> some View {
+        let c = cfg.wrappedValue
+        let questLabel = c.globalKv == "k8v4"
+            ? (c.globalKvSparseBudget == 0 ? "Full" : "Quest \(c.globalKvSparseBudget / 1024)K")
+            : "Dense"
+        let prefixLabel = c.prefixCache ? "Prefix \(String(format: "%.0f", c.prefixCacheMaxGib))G" : "Prefix \(L10n.s("common.off", lang: lang))"
+        let summary = "\(c.globalKv) · \(questLabel) · \(prefixLabel) · Chunk \(c.chunkSize)"
+
+        return SettingsDisclosureCard(
+            title: L10n.s("engine.l2.cache.title", lang: lang),
+            icon: "memorychip",
+            summary: summary
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.s("engine.l2.cache.hint", lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                settingRow(label: L10n.s("engine.ctx.exactLabel", lang: lang), hint: L10n.s("engine.ctx.exactHint", lang: lang)) {
+                    HStack(spacing: 6) {
+                        TextField("", value: cfg.maxContext, format: .number.grouping(.never))
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 96)
+                        Text("tok")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.prefix.label", lang: lang), hint: L10n.s("engine.prefix.hint", lang: lang)) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(L10n.s("engine.prefix.toggle", lang: lang), isOn: cfg.prefixCache)
+                        if c.prefixCache {
+                            HStack(spacing: 8) {
+                                Text(L10n.s("engine.prefix.maxLabel", lang: lang))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("", selection: cfg.prefixCacheMaxGib) {
+                                    Text("1 GiB").tag(1.0)
+                                    Text("2 GiB").tag(2.0)
+                                    Text("4 GiB").tag(4.0)
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.segmented)
+                                .frame(maxWidth: 260)
+                            }
+                        }
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.gkv.label", lang: lang), hint: L10n.s("engine.gkv.hint", lang: lang)) {
+                    Picker("", selection: cfg.globalKv) {
+                        Text(L10n.s("engine.gkv.k8v4", lang: lang)).tag("k8v4")
+                        Text(L10n.s("engine.gkv.fp16", lang: lang)).tag("fp16")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 340)
+                }
+
+                if c.globalKv == "k8v4" {
+                    settingRow(label: L10n.s("engine.quest.label", lang: lang), hint: L10n.s("engine.quest.hint", lang: lang)) {
+                        Picker("", selection: cfg.globalKvSparseBudget) {
+                            Text(L10n.s("engine.quest.4k", lang: lang)).tag(4096)
+                            Text("8K").tag(8192)
+                            Text(L10n.s("engine.quest.off", lang: lang)).tag(0)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 340)
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.chunk.label", lang: lang), hint: L10n.s("engine.chunk.hint", lang: lang)) {
+                    Picker("", selection: cfg.chunkSize) {
+                        ForEach(chunkPresets, id: \.self) { ch in
+                            Text(String(ch)).tag(ch)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 320)
+                }
+            }
+        }
+    }
+
+    private func draftDetailsSection(cfg: Binding<ServerConfig>) -> some View {
+        let c = cfg.wrappedValue
+        let slLabel = c.draftShortlistSize == 0 ? "200K" : "\(c.draftShortlistSize / 1024)K"
+        let ctxLabel = c.draftMaxCtx == 0 ? L10n.s("common.unlimited", lang: lang) : "\(c.draftMaxCtx / 1024)K"
+        let summary = c.draft == "dflash2"
+            ? "K=\(c.blockSize) · \(slLabel) · ≤\(ctxLabel) · \(c.adaptiveDraft ? "Adaptive" : "Fixed")"
+            : L10n.s("common.off", lang: lang)
+
+        return SettingsDisclosureCard(
+            title: L10n.s("engine.l2.draft.title", lang: lang),
+            icon: "sparkles",
+            summary: summary
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text(L10n.s("engine.l2.draft.hint", lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                settingRow(label: L10n.s("engine.model.customPath", lang: lang), hint: L10n.s("engine.model.customHint", lang: lang)) {
                     HStack {
-                        Text("Dense / Attn 位元")
-                            .frame(width: 145, alignment: .leading)
+                        TextField(L10n.s("engine.model.placeholder", lang: lang), text: cfg.model)
+                            .textFieldStyle(.roundedBorder)
+                        if let bases = store.status?.models.baseModels, !bases.isEmpty {
+                            Menu(L10n.s("engine.model.localMenu", lang: lang)) {
+                                ForEach(bases) { m in
+                                    Button("\(m.name) (\(String(format: "%.1f", m.sizeGb)) GB)") {
+                                        showCustomModelPath = false
+                                        cfg.model.wrappedValue = m.path
+                                    }
+                                }
+                            }
+                            .frame(width: 120)
+                        }
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.draftModel.label", lang: lang), hint: L10n.s("engine.draftModel.hint", lang: lang)) {
+                    HStack {
+                        TextField(L10n.s("engine.draftModel.placeholder", lang: lang), text: cfg.draftModel)
+                            .textFieldStyle(.roundedBorder)
+                        if let drafts = store.status?.models.draftModels, !drafts.isEmpty {
+                            Menu(L10n.s("engine.draftModel.localMenu", lang: lang)) {
+                                ForEach(drafts) { m in
+                                    Button("\(m.name) (\(String(format: "%.2f", m.sizeGb)) GB)") {
+                                        cfg.draftModel.wrappedValue = m.path
+                                    }
+                                }
+                            }
+                            .frame(width: 120)
+                        }
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.block.label", lang: lang), hint: L10n.s("engine.block.hint", lang: lang)) {
+                    Picker("", selection: cfg.blockSize) {
+                        ForEach(blockPresets, id: \.self) { b in
+                            Text("K=\(b)").tag(b)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(width: 200)
+                }
+
+                settingRow(label: L10n.s("engine.shortlist.label", lang: lang), hint: L10n.s("engine.shortlist.hint", lang: lang)) {
+                    Picker("", selection: cfg.draftShortlistSize) {
+                        Text(L10n.s("engine.shortlist.full", lang: lang)).tag(0)
+                        Text("48K").tag(49152)
+                        Text(L10n.s("engine.shortlist.64k", lang: lang)).tag(65536)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 320)
+                }
+
+                settingRow(label: L10n.s("engine.draftMaxCtx.label", lang: lang), hint: L10n.s("engine.draftMaxCtx.hint", lang: lang)) {
+                    Picker("", selection: cfg.draftMaxCtx) {
+                        Text(L10n.s("engine.draftMaxCtx.32k", lang: lang)).tag(32768)
+                        Text("64K").tag(65536)
+                        Text(L10n.s("common.unlimited", lang: lang)).tag(0)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 260)
+                }
+
+                settingRow(label: L10n.s("engine.adaptiveDraft.label", lang: lang), hint: L10n.s("engine.adaptiveDraft.hint", lang: lang)) {
+                    Toggle(L10n.s("engine.adaptiveDraft.toggle", lang: lang), isOn: cfg.adaptiveDraft)
+                }
+            }
+        }
+    }
+
+    // MARK: - Layer 3: Expert / Advanced Zone (Default Collapsed + Caution Notice)
+
+    private func expertSection(cfg: Binding<ServerConfig>) -> some View {
+        let c = cfg.wrappedValue
+        let coreLabel = c.moeCoreK.map { "_core\($0)" } ?? ""
+        let summary = "d\(c.denseBits)h\(c.headBits) · k\(c.moeTopK)\(coreLabel) · \(c.adaptiveVerify) · :\(c.enginePort)"
+
+        return SettingsDisclosureCard(
+            title: L10n.s("engine.l3.title", lang: lang),
+            icon: "wrench.and.screwdriver",
+            summary: summary,
+            accentColor: .orange
+        ) {
+            VStack(alignment: .leading, spacing: 12) {
+                Label(L10n.s("engine.l3.warning", lang: lang), systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.orange.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                settingRow(label: L10n.s("engine.denseBits.label", lang: lang), hint: L10n.s("engine.bits.hint", lang: lang)) {
+                    HStack(spacing: 18) {
                         Picker("", selection: cfg.denseBits) {
                             Text("4-bit").tag(4)
                             Text("6-bit").tag(6)
                             Text("8-bit").tag(8)
                         }
+                        .labelsHidden()
                         .pickerStyle(.segmented)
                         .frame(width: 210)
-                    }
 
-                    HStack {
-                        Text("LM Head 位元")
-                        Picker("", selection: cfg.headBits) {
-                            Text("4-bit").tag(4)
-                            Text("6-bit").tag(6)
-                            Text("8-bit").tag(8)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 210)
-                    }
-                }
-
-                HStack {
-                    Text("DFlash 2 草稿加速")
-                        .frame(width: 145, alignment: .leading)
-                    Picker("", selection: cfg.draft) {
-                        Text("開啟 (DFlash 2)").tag("dflash2")
-                        Text("關閉 (1-tok)").tag("off")
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                    Spacer()
-                }
-
-                if cfg.wrappedValue.draft == "dflash2" {
-                    HStack(spacing: 24) {
-                        HStack {
-                            Text("Block Size (K)")
-                                .frame(width: 145, alignment: .leading)
-                            Picker("", selection: cfg.blockSize) {
-                                ForEach(blockPresets, id: \.self) { b in
-                                    Text("K=\(b)").tag(b)
-                                }
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 180)
-                        }
-
-                        HStack {
-                            Text("草稿量化")
-                            Picker("", selection: cfg.draftBits) {
+                        HStack(spacing: 8) {
+                            Text(L10n.s("engine.headBits.label", lang: lang))
+                                .font(.callout)
+                            Picker("", selection: cfg.headBits) {
                                 Text("4-bit").tag(4)
+                                Text("6-bit").tag(6)
                                 Text("8-bit").tag(8)
-                                Text("BF16").tag(0)
                             }
-                            .pickerStyle(.segmented)
-                            .frame(width: 190)
-                        }
-                    }
-
-                    HStack {
-                        Text("草稿 Head 獨立位元")
-                            .frame(width: 145, alignment: .leading)
-                        Picker("", selection: cfg.draftHeadBits) {
-                            Text("共享目標 Head (0)").tag(0)
-                            Text("4-bit").tag(4)
-                            Text("6-bit").tag(6)
-                        }
-                        .pickerStyle(.segmented)
-                        .frame(width: 290)
-                    }
-
-                    HStack(spacing: 24) {
-                        HStack {
-                            Text("無損雙語短表")
-                                .frame(width: 145, alignment: .leading)
-                            Picker("", selection: cfg.draftShortlistSize) {
-                                Text("完整 200K").tag(0)
-                                Text("48K").tag(49152)
-                                Text("64K 雙語 (推薦)").tag(65536)
-                            }
-                            .pickerStyle(.segmented)
-                            .frame(width: 280)
-                        }
-
-                        HStack {
-                            Text("長文自動退讓")
-                            Picker("", selection: cfg.draftMaxCtx) {
-                                Text("32K (推薦)").tag(32768)
-                                Text("64K").tag(65536)
-                                Text("不限").tag(0)
-                            }
+                            .labelsHidden()
                             .pickerStyle(.segmented)
                             .frame(width: 210)
                         }
                     }
+                }
 
-                    HStack(spacing: 20) {
-                        Toggle("自適應退回 (Adaptive Draft)", isOn: cfg.adaptiveDraft)
-                        if cfg.wrappedValue.adaptiveDraft {
-                            HStack {
-                                Text("EWMA τ 門檻")
-                                    .font(.callout)
-                                TextField("", value: cfg.minTauThreshold, format: .number)
-                                    .textFieldStyle(.roundedBorder)
-                                    .frame(width: 60)
+                settingRow(label: L10n.s("engine.draftBits.label", lang: lang), hint: nil) {
+                    HStack(spacing: 18) {
+                        Picker("", selection: cfg.draftBits) {
+                            Text("4-bit").tag(4)
+                            Text("8-bit").tag(8)
+                            Text("BF16").tag(0)
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 210)
+
+                        HStack(spacing: 8) {
+                            Text(L10n.s("engine.draftHeadBits.label", lang: lang))
+                                .font(.callout)
+                            Picker("", selection: cfg.draftHeadBits) {
+                                Text(L10n.s("engine.draftHeadBits.share", lang: lang)).tag(0)
+                                Text("4-bit").tag(4)
+                                Text("6-bit").tag(6)
                             }
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .frame(width: 280)
                         }
                     }
                 }
+
+                settingRow(label: L10n.s("engine.adaptiveVerify.label", lang: lang), hint: nil) {
+                    HStack(spacing: 18) {
+                        Picker("", selection: cfg.adaptiveVerify) {
+                            Text(L10n.s("engine.adaptiveVerify.roofline", lang: lang)).tag("roofline")
+                            Text("Min-P").tag("min_p")
+                            Text(L10n.s("common.off", lang: lang)).tag("off")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 300)
+
+                        HStack(spacing: 8) {
+                            Text(L10n.s("engine.minTau.label", lang: lang))
+                                .font(.callout)
+                            TextField("", value: cfg.minTauThreshold, format: .number)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 64)
+                        }
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.moeTopK.label", lang: lang), hint: L10n.s("engine.moe.hint", lang: lang)) {
+                    HStack(spacing: 20) {
+                        Stepper("\(c.moeTopK)", value: cfg.moeTopK, in: 1...12)
+                            .frame(width: 110)
+
+                        HStack(spacing: 6) {
+                            Text(L10n.s("engine.moeCoreK.label", lang: lang))
+                                .font(.callout)
+                            Picker("", selection: Binding(
+                                get: { cfg.wrappedValue.moeCoreK ?? 0 },
+                                set: { cfg.moeCoreK.wrappedValue = ($0 == 0 ? nil : $0) }
+                            )) {
+                                Text(L10n.s("engine.moeCoreK.same", lang: lang)).tag(0)
+                                Text("K=3").tag(3)
+                                Text("K=4").tag(4)
+                                Text("K=5").tag(5)
+                            }
+                            .labelsHidden()
+                            .frame(width: 135)
+                        }
+
+                        HStack(spacing: 6) {
+                            Text(L10n.s("engine.varloop.label", lang: lang))
+                                .font(.callout)
+                            Picker("", selection: cfg.varloop) {
+                                Text("off").tag("off")
+                                Text("moe_skip").tag("moe_skip")
+                                Text("pass_exit").tag("pass_exit")
+                            }
+                            .labelsHidden()
+                            .frame(width: 120)
+                        }
+                    }
+                }
+
+                settingRow(label: L10n.s("engine.metalKernel.label", lang: lang), hint: nil) {
+                    Toggle(L10n.s("engine.fuse.toggle", lang: lang), isOn: cfg.fuse)
+                }
+
+                settingRow(label: L10n.s("engine.port.label", lang: lang), hint: L10n.s("engine.port.hint", lang: lang)) {
+                    TextField("", value: cfg.enginePort, format: .number.grouping(.never))
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 90)
+                }
             }
-            .padding(.top, 4)
         }
     }
 
-    private func advancedSection(cfg: Binding<ServerConfig>) -> some View {
-        DisclosureGroup("進階引擎選項（MoE 專家數 / Metal Kernel / 防休眠 / 埠號）", isExpanded: $showAdvanced) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 24) {
-                    HStack {
-                        Text("MoE Top-K")
-                            .frame(width: 145, alignment: .leading)
-                        Stepper("\(cfg.wrappedValue.moeTopK)", value: cfg.moeTopK, in: 1...12)
-                            .frame(width: 120)
-                    }
+    // MARK: - Helpers
 
-                    HStack {
-                        Text("Core Pass 1/2 K")
-                        Picker("", selection: Binding(
-                            get: { cfg.wrappedValue.moeCoreK ?? 0 },
-                            set: { cfg.moeCoreK.wrappedValue = ($0 == 0 ? nil : $0) }
-                        )) {
-                            Text("同 Top-K").tag(0)
-                            Text("K=3").tag(3)
-                            Text("K=4").tag(4)
-                            Text("K=5").tag(5)
-                        }
-                        .frame(width: 130)
-                    }
-
-                    HStack {
-                        Text("VarLoop 模式")
-                        Picker("", selection: cfg.varloop) {
-                            Text("off").tag("off")
-                            Text("moe_skip").tag("moe_skip")
-                            Text("pass_exit").tag("pass_exit")
-                        }
-                        .frame(width: 120)
-                    }
-                }
-
-                HStack(spacing: 24) {
-                    Toggle("啟用 Phase 1–5 融合 Metal 4 Kernel (--fuse)", isOn: cfg.fuse)
-                    Toggle("運行期間防止 Mac 休眠 (caffeinate)", isOn: cfg.keepAwake)
-                }
-
-                HStack {
-                    Text("內部引擎連接埠")
-                        .frame(width: 145, alignment: .leading)
-                    TextField("", value: cfg.enginePort, format: .number)
-                        .textFieldStyle(.roundedBorder)
-                        .frame(width: 90)
-                    Text("僅監聽 127.0.0.1，由閘道代為對外轉發")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
+    private func settingRow<Content: View>(
+        label: String,
+        hint: String?,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .center, spacing: 10) {
+                Text(label)
+                    .font(.callout)
+                    .frame(width: 155, alignment: .leading)
+                content()
+                Spacer(minLength: 0)
             }
-            .padding(.top, 8)
+            if let hint, !hint.isEmpty {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, 165)
+            }
         }
-        .padding(12)
-        .background(Color.primary.opacity(0.03))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
     }
 
     private var actionBar: some View {
@@ -667,7 +857,7 @@ struct EngineConfigView: View {
             Button {
                 store.saveConfigOnly()
             } label: {
-                Label("僅儲存參數", systemImage: "square.and.arrow.down")
+                Label(L10n.s("engine.action.saveOnly", lang: lang), systemImage: "square.and.arrow.down")
             }
             .buttonStyle(.bordered)
             .disabled(!store.hasUnsavedEngineEdits)
@@ -681,12 +871,18 @@ struct EngineConfigView: View {
                 }
             } label: {
                 Label(
-                    running ? "儲存並套用重啟引擎" : "儲存並啟動引擎",
+                    L10n.s(running ? "engine.action.saveAndRestart" : "engine.action.saveAndStart", lang: lang),
                     systemImage: running ? "arrow.clockwise.circle.fill" : "play.circle.fill"
                 )
             }
             .buttonStyle(.borderedProminent)
             .disabled(store.isBusyAction)
+
+            if store.hasUnsavedEngineEdits {
+                Text(L10n.s("engine.unsaved", lang: lang))
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
 
             Spacer()
         }

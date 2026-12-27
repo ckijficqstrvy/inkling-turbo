@@ -5,19 +5,61 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "inkling-turbo"
 version = "0.1.0"
-description = "High-speed Apple M5 Metal/MLX inference engine for Inkling-2-Mini (inkling2_loop)"
+description = "Dedicated Apple Silicon Metal/MLX inference engine and 256K multi-user gateway for Inkling-2-Mini (inkling2_loop)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Inkling-Turbo Contributors" }]
 requires-python = ">=3.12,<3.14"
+keywords = [
+    "apple-silicon",
+    "mlx",
+    "metal",
+    "llm",
+    "inference",
+    "moe",
+    "speculative-decoding",
+    "dflash2",
+    "inkling2",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: MacOS X",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS :: MacOS X",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+# Core dependencies target Apple Silicon macOS (mlx / mlx-lm require Apple Silicon GPU).
+# Verified on Apple M5 24 GB, macOS 27.3, mlx 0.32.5, mlx-lm 0.32.2.
 dependencies = [
     "mlx>=0.30.0",
     "mlx-lm>=0.30.0",
+    "h11>=0.14.0",
     "safetensors>=0.4.5",
     "tokenizers>=0.20.0",
     "huggingface-hub>=0.26.0",
     "jinja2>=3.1.4",
     "numpy>=2.0.0",
     "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
     "pytest>=8.3.0",
 ]
+scripts = [
+    "pyarrow>=15.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/<YOUR_ORG>/inkling-turbo"
+Repository = "https://github.com/<YOUR_ORG>/inkling-turbo"
+Issues = "https://github.com/<YOUR_ORG>/inkling-turbo/issues"
+Documentation = "https://github.com/<YOUR_ORG>/inkling-turbo/tree/main/docs"
 
 [project.scripts]
 inkling-turbo = "inkling_turbo.cli:main"

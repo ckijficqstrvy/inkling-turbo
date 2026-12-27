@@ -16,7 +16,9 @@ from typing import Any
 
 import mlx.core as mx
 
-sys.path.insert(0, "/Users/ethan/dev/inkling-turbo")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.accuracy_eval_extended import build_suite
 from benchmarks.bench_256k_k8v4 import _build_steady_needle_prompt
@@ -202,7 +204,7 @@ def main() -> None:
     mean_tps = round(sum(r["decode_tps"] for r in recs) / len(recs), 2)
     print(f"\n>>> Phase 10 Sparse 30-Item Accuracy: {passed}/{len(suite)} | mean_decode={mean_tps} tok/s | by_diff={by_diff}", flush=True)
 
-    out_path = Path("/Users/ethan/dev/inkling-turbo/benchmarks/results/phase10_sparse_256k_bench.json")
+    out_path = REPO_ROOT / "benchmarks/results/phase10_sparse_256k_bench.json"
     out_path.write_text(
         json.dumps(
             {

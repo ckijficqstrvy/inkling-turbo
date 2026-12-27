@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pure-PyTorch / CUDA mirror of DFlash 2 parallel block-diffusion drafter for Inkling-2-Mini.
 
 Matches ``src/inkling_turbo/dflash2.py`` architecture and ``incoai/Inkling-2-Mini-DFlash2``

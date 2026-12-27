@@ -1,7 +1,9 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct McpSkillsView: View {
     @ObservedObject var agent: AgentStore
+    let language: AppLanguage
 
     @State private var section: Int = 0 // 0 = MCP, 1 = Skills, 2 = Feature Plugins
     @State private var showMCPSheet: Bool = false
@@ -22,15 +24,15 @@ struct McpSkillsView: View {
     // Add Skill fields
     @State private var skillName = ""
     @State private var skillDesc = ""
-    @State private var skillBody = "# 執行步驟\n1. 先檢查輸入條件\n2. 輸出精簡結果"
+    @State private var skillBody = L10n.s("skills.editor.defaultBody")
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Picker("", selection: $section) {
-                    Text("MCP 外部工具 (\(agent.mcpServers.count))").tag(0)
-                    Text("Agent Skills (\(agent.skills.count))").tag(1)
-                    Text("外掛功能 (\(agent.plugins.count))").tag(2)
+                    Text(String(format: L10n.s("mcp.tab.servers", lang: language), agent.mcpServers.count)).tag(0)
+                    Text(String(format: L10n.s("mcp.tab.skills", lang: language), agent.skills.count)).tag(1)
+                    Text(String(format: L10n.s("mcp.tab.plugins", lang: language), agent.plugins.count)).tag(2)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
@@ -49,21 +51,22 @@ struct McpSkillsView: View {
                     Button {
                         openAddMCPSheet()
                     } label: {
-                        Label("新增 MCP", systemImage: "plus")
+                        Label(L10n.s("mcp.add", lang: language), systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
                 } else if section == 1 {
                     Button {
                         agent.importSkillFromPanel()
                     } label: {
-                        Label("匯入本機 Skill", systemImage: "square.and.arrow.down")
+                        Label(L10n.s("mcp.importSkill", lang: language), systemImage: "square.and.arrow.down")
                     }
                     .buttonStyle(.bordered)
 
                     Button {
+                        skillBody = L10n.s("skills.editor.defaultBody", lang: language)
                         showAddSkill = true
                     } label: {
-                        Label("新增 Skill", systemImage: "plus")
+                        Label(L10n.s("mcp.addSkill", lang: language), systemImage: "plus")
                     }
                     .buttonStyle(.borderedProminent)
                 }
@@ -78,7 +81,7 @@ struct McpSkillsView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
-                .help("重新整理")
+                .help(L10n.s("common.refresh", lang: language))
             }
             .padding(16)
 
@@ -133,14 +136,13 @@ struct McpSkillsView: View {
 
     private var mcpSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("支援 MCP 2026-07-28 無狀態核心與 2025-11-25 傳統協定（POSIX Stdio / Streamable HTTP）。停用時佔用 0 Token；API Key 以 0600 權限加密存放，不會洩漏給模型。")
+            Text(L10n.s("mcp.desc", lang: language))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
             ForEach(agent.mcpServers) { srv in
                 let isBusy = agent.busyMCPIds.contains(srv.id)
                 VStack(alignment: .leading, spacing: 10) {
-                    // Header row
                     HStack(spacing: 8) {
                         Circle()
                             .fill(srv.connected ? Color.green : (srv.enabled ? Color.orange : Color.secondary))
@@ -154,7 +156,7 @@ struct McpSkillsView: View {
                             .clipShape(Capsule())
 
                         if srv.connected {
-                            Text("已連線 · \(srv.toolCount) 工具")
+                            Text(String(format: L10n.s("mcp.connected", lang: language), srv.toolCount))
                                 .font(.caption2.monospaced())
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -163,7 +165,7 @@ struct McpSkillsView: View {
                                 .clipShape(Capsule())
                         }
                         if srv.hasApiKey {
-                            Label("已存金鑰", systemImage: "key.fill")
+                            Label(L10n.s("mcp.keySaved", lang: language), systemImage: "key.fill")
                                 .font(.caption2)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -177,22 +179,22 @@ struct McpSkillsView: View {
                         if isBusy {
                             ProgressView()
                                 .controlSize(.small)
-                            Text("連線中…")
+                            Text(L10n.s("mcp.connecting", lang: language))
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
 
-                        Button("編輯") { openEditMCPSheet(srv) }
+                        Button(L10n.s("common.edit", lang: language)) { openEditMCPSheet(srv) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(isBusy)
 
-                        Button("測試連線") { agent.probeMCP(id: srv.id) }
+                        Button(L10n.s("mcp.probe", lang: language)) { agent.probeMCP(id: srv.id) }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                             .disabled(isBusy)
 
-                        Toggle(srv.enabled ? "啟用" : "停用", isOn: Binding(
+                        Toggle(L10n.s(srv.enabled ? "common.enabled" : "common.disabled", lang: language), isOn: Binding(
                             get: { srv.enabled },
                             set: { agent.toggleMCP(id: srv.id, enabled: $0) }
                         ))
@@ -207,7 +209,7 @@ struct McpSkillsView: View {
                         }
                         .buttonStyle(.borderless)
                         .disabled(isBusy)
-                        .help("刪除此 MCP")
+                        .help(L10n.s("mcp.deleteHelp", lang: language))
                     }
 
                     if !srv.notes.isEmpty {
@@ -218,14 +220,15 @@ struct McpSkillsView: View {
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
 
-                    // Inline API Key bar for Streamable HTTP servers (Exa, Tavily, etc.)
                     if srv.transport == "streamable_http" {
                         HStack(spacing: 8) {
                             Image(systemName: "key")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             SecureField(
-                                srv.hasApiKey ? "已設定 API Key（輸入新金鑰可覆寫）" : "貼上 \(srv.id.uppercased()) API Key 後按儲存並連線",
+                                srv.hasApiKey
+                                    ? L10n.s("mcp.keyOverride", lang: language)
+                                    : String(format: L10n.s("mcp.keyPaste", lang: language), srv.id.uppercased()),
                                 text: Binding(
                                     get: { inlineKeys[srv.id] ?? "" },
                                     set: { inlineKeys[srv.id] = $0 }
@@ -234,7 +237,7 @@ struct McpSkillsView: View {
                             .textFieldStyle(.roundedBorder)
                             .font(.caption)
 
-                            Button("儲存並連線") {
+                            Button(L10n.s("mcp.saveConnect", lang: language)) {
                                 let k = inlineKeys[srv.id] ?? ""
                                 inlineKeys[srv.id] = ""
                                 agent.saveMCPApiKey(id: srv.id, apiKey: k, autoProbe: true)
@@ -248,7 +251,7 @@ struct McpSkillsView: View {
                     if !srv.lastError.isEmpty {
                         HStack(spacing: 6) {
                             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
-                            Text("連線失敗：\(srv.lastError)")
+                            Text(String(format: L10n.s("mcp.connectFail", lang: language), srv.lastError))
                                 .font(.caption2)
                                 .foregroundStyle(.red)
                                 .textSelection(.enabled)
@@ -257,7 +260,7 @@ struct McpSkillsView: View {
 
                     if !srv.tools.isEmpty {
                         ClickableDisclosure {
-                            Text("已探索工具 (\(srv.tools.count))")
+                            Text(String(format: L10n.s("mcp.toolsDiscovered", lang: language), srv.tools.count))
                                 .font(.caption.weight(.medium))
                         } content: {
                             VStack(alignment: .leading, spacing: 5) {
@@ -265,10 +268,10 @@ struct McpSkillsView: View {
                                     HStack {
                                         Text(t.fullName).font(.caption2.monospaced().bold())
                                         if t.readOnlyHint == true {
-                                            Text("唯讀").font(.caption2).foregroundStyle(.green)
+                                            Text(L10n.s("mcp.readOnly", lang: language)).font(.caption2).foregroundStyle(.green)
                                         }
                                         if t.destructiveHint == true {
-                                            Text("破壞性").font(.caption2).foregroundStyle(.red)
+                                            Text(L10n.s("mcp.destructive", lang: language)).font(.caption2).foregroundStyle(.red)
                                         }
                                         Spacer()
                                     }
@@ -295,7 +298,7 @@ struct McpSkillsView: View {
 
     private var skillsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("遵循 agentskills.io 3-Tier 漸進式揭露標準：啟用時僅注入 name + description（約 40–80 tokens），模型判斷需要時才呼叫 load_skill 載入完整手冊。")
+            Text(L10n.s("skills.desc", lang: language))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -305,11 +308,11 @@ struct McpSkillsView: View {
                         Image(systemName: sk.valid ? "doc.text.fill" : "exclamationmark.triangle.fill")
                             .foregroundStyle(sk.valid ? Color.accentColor : .orange)
                         Text(sk.name).font(.callout.bold())
-                        Text("\(sk.bodyChars) 字元")
+                        Text(String(format: L10n.s("skills.chars", lang: language), sk.bodyChars))
                             .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Toggle(sk.enabled ? "啟用" : "停用", isOn: Binding(
+                        Toggle(L10n.s(sk.enabled ? "common.enabled" : "common.disabled", lang: language), isOn: Binding(
                             get: { sk.enabled },
                             set: { agent.toggleSkill(name: sk.name, enabled: $0) }
                         ))
@@ -322,11 +325,11 @@ struct McpSkillsView: View {
                             Image(systemName: "trash")
                         }
                         .buttonStyle(.borderless)
-                        .help("刪除此 Skill")
+                        .help(L10n.s("skills.deleteHelp", lang: language))
                     }
                     Text(sk.description).font(.caption).foregroundStyle(.secondary)
                     if !sk.errors.isEmpty {
-                        Text(sk.errors.joined(separator: "；"))
+                        Text(sk.errors.joined(separator: "; "))
                             .font(.caption2)
                             .foregroundStyle(.red)
                     }
@@ -341,7 +344,7 @@ struct McpSkillsView: View {
 
     private var pluginsSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("一鍵開關內建進階外掛套件（關閉即零開銷、自動隱藏對應 UI 控件；其中「紅隊壓測」與「互動框選截圖」亦可於 MCP 分頁以標準 Stdio MCP 形式掛載給外部工具使用）。")
+            Text(L10n.s("plugins.desc", lang: language))
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -360,7 +363,7 @@ struct McpSkillsView: View {
                                 .background(Color.primary.opacity(0.08))
                                 .clipShape(Capsule())
                             if p.kind.contains("mcp") {
-                                Text("支援 MCP")
+                                Text(L10n.s("plugins.mcpBadge", lang: language))
                                     .font(.caption2.monospaced())
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
@@ -374,7 +377,7 @@ struct McpSkillsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    Toggle(p.enabled ? "啟用" : "停用", isOn: Binding(
+                    Toggle(L10n.s(p.enabled ? "common.enabled" : "common.disabled", lang: language), isOn: Binding(
                         get: { p.enabled },
                         set: { agent.togglePlugin(id: p.id, enabled: $0) }
                     ))
@@ -395,28 +398,52 @@ struct McpSkillsView: View {
 
     private var mcpEditorSheet: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text(isEditingMCP ? "編輯 MCP 伺服器（\(mcpId)）" : "新增 MCP 伺服器").font(.headline)
+            Text(
+                isEditingMCP
+                    ? String(format: L10n.s("mcp.editor.editTitle", lang: language), mcpId)
+                    : L10n.s("mcp.editor.addTitle", lang: language)
+            ).font(.headline)
+            Text(L10n.s("mcp.editor.basicHint", lang: language))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             if !isEditingMCP {
-                TextField("ID（如 chronos）", text: $mcpId)
+                TextField(L10n.s("mcp.editor.idPlaceholder", lang: language), text: $mcpId)
             }
-            TextField("顯示名稱", text: $mcpName)
-            Picker("傳輸方式", selection: $mcpTransport) {
-                Text("Stdio (本機子行程)").tag("stdio")
-                Text("Streamable HTTP").tag("streamable_http")
-            }
-            .pickerStyle(.segmented)
+            TextField(L10n.s("mcp.editor.name", lang: language), text: $mcpName)
             if mcpTransport == "stdio" {
-                TextField("執行檔（如 npx / python3）", text: $mcpCommand)
-                TextField("參數（空白分隔）", text: $mcpArgs)
+                TextField(L10n.s("mcp.editor.command", lang: language), text: $mcpCommand)
             } else {
-                TextField("Endpoint URL", text: $mcpUrl)
+                TextField(L10n.s("common.endpointUrl", lang: language), text: $mcpUrl)
             }
-            SecureField(isEditingMCP ? "新 API Key（留空則保留原金鑰）" : "API Key（選填，以 0600 儲存）", text: $mcpApiKey)
-            TextField("備註", text: $mcpNotes)
+            SecureField(L10n.s(isEditingMCP ? "mcp.editor.keyEdit" : "mcp.editor.keyNew", lang: language), text: $mcpApiKey)
+
+            ClickableDisclosure {
+                Text(L10n.s("mcp.editor.advanced", lang: language))
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            } content: {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker(L10n.s("mcp.editor.transport", lang: language), selection: $mcpTransport) {
+                        Text(L10n.s("mcp.editor.stdio", lang: language)).tag("stdio")
+                        Text("Streamable HTTP").tag("streamable_http")
+                    }
+                    .pickerStyle(.segmented)
+                    if mcpTransport == "stdio" {
+                        TextField(L10n.s("mcp.editor.args", lang: language), text: $mcpArgs)
+                    }
+                    TextField(L10n.s("mcp.editor.notes", lang: language), text: $mcpNotes)
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.03))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            }
+
             HStack {
                 Spacer()
-                Button("取消") { showMCPSheet = false }
-                Button("儲存") {
+                Button(L10n.s("common.cancel", lang: language)) { showMCPSheet = false }
+                Button(L10n.s("common.save", lang: language)) {
                     agent.upsertMCP(id: mcpId, name: mcpName, transport: mcpTransport, url: mcpUrl, command: mcpCommand, argsText: mcpArgs, apiKey: mcpApiKey, notes: mcpNotes)
                     showMCPSheet = false
                 }
@@ -430,18 +457,18 @@ struct McpSkillsView: View {
 
     private var addSkillSheet: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("新增 Agent Skill (SKILL.md)").font(.headline)
-            TextField("名稱（小寫英文與連字號，如 code-review）", text: $skillName)
-            TextField("觸發描述（description）", text: $skillDesc)
-            Text("SKILL.md 內容：").font(.caption).foregroundStyle(.secondary)
+            Text(L10n.s("skills.editor.title", lang: language)).font(.headline)
+            TextField(L10n.s("skills.editor.name", lang: language), text: $skillName)
+            TextField(L10n.s("skills.editor.desc", lang: language), text: $skillDesc)
+            Text(L10n.s("skills.editor.body", lang: language)).font(.caption).foregroundStyle(.secondary)
             TextEditor(text: $skillBody)
                 .font(.caption.monospaced())
                 .frame(height: 180)
                 .border(Color.primary.opacity(0.15))
             HStack {
                 Spacer()
-                Button("取消") { showAddSkill = false }
-                Button("建立") {
+                Button(L10n.s("common.cancel", lang: language)) { showAddSkill = false }
+                Button(L10n.s("common.create", lang: language)) {
                     agent.createSkill(name: skillName, description: skillDesc, body: skillBody)
                     showAddSkill = false
                 }

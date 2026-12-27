@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Read-only inspector for DFlash 2 safetensors draft weights."""
 
 from __future__ import annotations

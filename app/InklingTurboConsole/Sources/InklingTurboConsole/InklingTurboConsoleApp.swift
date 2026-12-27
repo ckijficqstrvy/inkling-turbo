@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import AppKit
 import SwiftUI
 
@@ -48,9 +49,9 @@ struct CloseOptionsSheet: View {
                     .font(.system(size: 28))
                     .foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("關閉 Inkling Turbo 控制台")
+                    Text(L10n.s("app.close.title", lang: store.language))
                         .font(.headline)
-                    Text("選擇要保留背景 Agent 服務，或是連同引擎與閘道一併停止：")
+                    Text(L10n.s("app.close.subtitle", lang: store.language))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -62,8 +63,11 @@ struct CloseOptionsSheet: View {
                     store.hideConsoleToMenuBar()
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("僅關閉控制台（保留背景服務）").font(.callout.bold())
-                        Text("隱藏視窗並常駐頂部選單列，引擎與 :\(store.status?.gateway.port ?? 11435) 閘道持續待機。").font(.caption2).foregroundStyle(.secondary)
+                        Text(L10n.s("app.close.keepBg", lang: store.language)).font(.callout.bold())
+                        Text(String(format: L10n.s("app.close.keepBgDesc", lang: store.language), store.status?.gateway.port ?? 11435))
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
@@ -75,8 +79,11 @@ struct CloseOptionsSheet: View {
                     store.shutdownConsole(stopServices: true)
                 } label: {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("停止引擎與閘道並關閉").font(.callout.bold())
-                        Text("立刻中止推論引擎、釋放全部 Metal 統一記憶體並停止閘道。").font(.caption2).foregroundStyle(.white.opacity(0.85))
+                        Text(L10n.s("app.close.stopAll", lang: store.language)).font(.callout.bold())
+                        Text(L10n.s("app.close.stopAllDesc", lang: store.language))
+                            .font(.caption2)
+                            .foregroundStyle(.white.opacity(0.85))
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
@@ -84,7 +91,7 @@ struct CloseOptionsSheet: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
 
-                Button("取消") {
+                Button(L10n.s("common.cancel", lang: store.language)) {
                     store.showCloseDialog = false
                 }
                 .buttonStyle(.bordered)
@@ -92,7 +99,7 @@ struct CloseOptionsSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 440)
+        .frame(width: 500)
     }
 }
 
@@ -112,7 +119,7 @@ struct RootContentView: View {
                             Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
                             Text(err).font(.caption)
                             Spacer()
-                            Button("關閉") { store.errorBanner = nil }.buttonStyle(.borderless)
+                            Button(L10n.s("common.close", lang: store.language)) { store.errorBanner = nil }.buttonStyle(.borderless)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 8)
@@ -123,7 +130,7 @@ struct RootContentView: View {
                         ForEach(warnings) { w in
                             HStack(spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                                Text("\(w.title)：\(w.detail)").font(.caption)
+                                Text("\(w.title): \(w.detail)").font(.caption)
                                 Spacer()
                             }
                             .padding(.horizontal, 16)
@@ -140,9 +147,9 @@ struct RootContentView: View {
                     case .gateway:
                         GatewayView(store: store)
                     case .mcpSkills:
-                        McpSkillsView(agent: agentStore)
+                        McpSkillsView(agent: agentStore, language: store.language)
                     case .safety:
-                        SafetyBoundaryView(agent: agentStore)
+                        SafetyBoundaryView(agent: agentStore, language: store.language)
                     case .observability:
                         ObservabilityView(store: store)
                     case .logs:
@@ -183,34 +190,56 @@ struct InklingTurboConsoleApp: App {
     @StateObject private var agentStore = AgentStore()
 
     var body: some Scene {
-        WindowGroup("Inkling Turbo 控制台") {
+        WindowGroup(L10n.s("app.windowTitle", lang: store.language)) {
             RootContentView(store: store, agentStore: agentStore, delegate: appDelegate)
         }
         .defaultSize(width: 1080, height: 720)
 
         MenuBarExtra {
             let est = store.status?.engine.state ?? "stopped"
-            Text("引擎狀態：\(est)")
-            Text("閘道：\(store.status?.gateway.running == true ? "運行中" : "已停止") (:\(store.status?.gateway.port ?? 11435))")
+            Text(String(format: L10n.s("app.menu.engineState", lang: store.language), est))
+            Text(String(format: L10n.s("app.menu.gatewayState", lang: store.language), store.status?.gateway.running == true ? L10n.s("common.running", lang: store.language) : L10n.s("common.stopped", lang: store.language), store.status?.gateway.port ?? 11435))
             Divider()
-            Button("打開主控制台視窗") {
+            Button(L10n.s("app.menu.openWindow", lang: store.language)) {
                 store.showMainConsoleWindow()
             }
             if est == "stopped" {
-                Button("啟動引擎") { store.startEngine(applyDraft: false) }
+                Button(L10n.s("app.menu.startEngine", lang: store.language)) { store.startEngine(applyDraft: false) }
             } else {
-                Button("停止引擎") { store.stopEngine() }
+                Button(L10n.s("app.menu.stopEngine", lang: store.language)) { store.stopEngine() }
             }
             Divider()
-            Button("僅退出控制台（保留背景）") {
+            Button(L10n.s("app.menu.quitKeepBg", lang: store.language)) {
                 store.shutdownConsole(stopServices: false)
             }
-            Button("停止所有服務並退出") {
+            Button(L10n.s("app.menu.quitStopAll", lang: store.language)) {
                 store.shutdownConsole(stopServices: true)
             }
         } label: {
             let running = store.status?.engine.state == "running"
             Image(systemName: running ? "bolt.circle.fill" : "bolt.circle")
+        }
+
+        Settings {
+            Form {
+                Picker(L10n.s("common.language", lang: store.language), selection: $store.language) {
+                    ForEach(AppLanguage.allCases) { option in
+                        Text(option.menuTitle).tag(option)
+                    }
+                }
+                Picker(L10n.s("common.theme", lang: store.language), selection: $store.theme) {
+                    ForEach(AppTheme.allCases) { t in
+                        Text(t.title(store.language)).tag(t)
+                    }
+                }
+                Text(L10n.s("settings.window.note", lang: store.language))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            .formStyle(.grouped)
+            .navigationTitle(L10n.s("settings.window.title", lang: store.language))
+            .frame(width: 440, height: 220)
+            .preferredColorScheme(store.theme.colorScheme)
         }
     }
 }

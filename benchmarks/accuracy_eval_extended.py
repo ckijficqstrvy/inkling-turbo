@@ -18,7 +18,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-sys.path.insert(0, "/Users/ethan/dev/inkling-turbo")
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 from benchmarks.accuracy_eval import (
     SIMPLIFIED_ONLY_CHARS,
@@ -533,7 +535,7 @@ assert edit_distance("same", "same") == 0
 
 
 def run_extended_eval(
-    out_path: Path = Path("/Users/ethan/dev/inkling-turbo/benchmarks/results/phase6_extended_30item_ab.json"),
+    out_path: Path = REPO_ROOT / "benchmarks/results/phase6_extended_30item_ab.json",
 ) -> dict[str, Any]:
     runtime = RuntimeConfig(
         dense_bits=4,

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pure-PyTorch / CUDA implementation of Inkling-2-Mini (``inkling2_loop``) Teacher.
 
 Loads official ``thinkingmachines/Inkling-2-Mini`` safetensors directly:

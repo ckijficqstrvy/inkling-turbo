@@ -1,4 +1,5 @@
-"""Zero-MLX multi-protocol Agent/Magpie Gateway, Engine Lifecycle & Control/Observability Daemon."""
+# SPDX-License-Identifier: Apache-2.0
+"""Zero-MLX multi-protocol OpenAI/Anthropic/Ollama-compatible Gateway (including Magpie), Engine Lifecycle & Control Daemon."""
 
 from __future__ import annotations
 
@@ -89,7 +90,7 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "draft_max_ctx": cfg.draft_max_ctx,
         "engine_port": 8081,
         "keep_awake": True,
-        # External Agent / Magpie gateway parameters
+        # External OpenAI / Anthropic / Ollama compatible gateway parameters (including Magpie)
         "gateway_enabled": True,
         "bind_host": "127.0.0.1",
         "gateway_port": 11435,
@@ -865,7 +866,7 @@ class _FastThreadingHTTPServer(ThreadingHTTPServer):
 
 
 class GatewayManager:
-    """Unified Magpie / OpenAI / LM Studio / Ollama / Anthropic Gateway with JIT auto-wake."""
+    """Unified OpenAI / Anthropic / Ollama / LM Studio compatible Gateway (including Magpie) with JIT auto-wake."""
 
     def __init__(
         self,

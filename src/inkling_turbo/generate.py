@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Prompt rendering, chunked prefill, async-pipelined decode, and memory telemetry."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Isolated MLX / Metal 4 inference worker with ContinuousBatchingScheduler & Prometheus metrics."""
 
 from __future__ import annotations

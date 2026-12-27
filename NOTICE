@@ -1,0 +1,53 @@
+Inkling-Turbo
+Copyright [YYYY] [Author Name / Organization]
+
+This product includes software developed as part of the Inkling-Turbo project.
+
+================================================================================
+Third-Party Software, Model Weights, and Design Attributions
+================================================================================
+
+1. thinkingmachines/Inkling-2-Mini (Apache-2.0)
+   Upstream base model architecture ("inkling2_loop") and weights developed by
+   Thinking Machines Lab. Inkling-Turbo targets this architecture, and derived
+   quantized model weights (e.g., Route 3A mix18) are quantized strictly from
+   the Apache-2.0 upstream model.
+   License: Apache License, Version 2.0
+   Source:  https://huggingface.co/thinkingmachines/Inkling-2-Mini
+
+2. incoai/Inkling-2-Mini-DFlash2 (Apache-2.0)
+   Upstream DFlash 2 parallel block speculative draft model architecture and
+   base weights. Derived draft checkpoints (e.g., Stage 2 Draft v4) are
+   fine-tuned strictly from this Apache-2.0 base and on-policy trajectories of
+   Apache-2.0 Inkling-2-Mini.
+   License: Apache License, Version 2.0
+   Source:  https://huggingface.co/incoai/Inkling-2-Mini-DFlash2
+
+3. jundot/oMLX v0.8.5 (Apache-2.0)
+   Portions of the following Metal 4 / MLX kernel modules are adapted from oMLX
+   v0.8.5 under the Apache License, Version 2.0:
+   - src/inkling_turbo/kernels/moe_nax.py
+     (adapted from omlx/patches/m5_gather_qmm_nax.py and omlx/patches/moe_routes.py,
+      extended with Inkling-2-Mini softcapped SwiGLU epilogue support)
+   - src/inkling_turbo/kernels/moe_verify.py
+     (adapted from omlx/patches/moe_verify_gather.py, extended with zero-tail
+      uint16_t VPT=8 2-bit gs=64 verification/decode kernel)
+   License: Apache License, Version 2.0
+   Source:  https://github.com/jundot/omlx
+
+4. Strata (Design Inspiration)
+   The FWHT-128 rotated k8v4 Global KV cache quantization design in
+   src/inkling_turbo/kernels/kv_hadamard.py was inspired by Strata's rotated KV
+   quantization approach (FWHT-128 + asymmetric INT8-K / INT4-V packing). The
+   Metal kernel implementation in Inkling-Turbo is original code written for
+   MLX / Metal 4.
+
+5. Clean-Room Comparison Statement: FermionResearch/Neutrino-2
+   FermionResearch/Neutrino-2 was benchmarked solely as an independent,
+   numerical baseline comparison in a completely isolated environment using its
+   official runtime (`fermion serve`). NO weights, model outputs, logits,
+   trajectories, prompts, or source code from FermionResearch/Neutrino-2 have
+   been incorporated into any Inkling-Turbo codebase, training pipeline,
+   distillation dataset, quantization calibration set, or inference runtime.
+   The benchmark numbers recorded in docs/ and benchmarks/results/neutrino2_comparison.json
+   exist purely for transparent performance reference.

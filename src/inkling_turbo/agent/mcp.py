@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Lightweight MCP 2.0 (2026-07-28 Stateless Core) + Legacy (2025-11-25) Plugin Client for macOS/POSIX.
 
 Pure Python stdlib, zero external dependencies:

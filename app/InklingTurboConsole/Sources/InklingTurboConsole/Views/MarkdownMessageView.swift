@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import AppKit
 import SwiftUI
 
@@ -103,7 +104,7 @@ struct MarkdownMessageView: View {
                         NSPasteboard.general.setString(code, forType: .string)
                     }
                 } label: {
-                    Label("複製程式碼", systemImage: "doc.on.doc")
+                    Label(L10n.s("common.copyCode"), systemImage: "doc.on.doc")
                         .font(.caption2)
                 }
                 .buttonStyle(.borderless)

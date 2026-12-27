@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pure Python Agent Core for Inkling Turbo: Agent Runtime, MCP, Skills, and macOS Safety Boundary."""
 from __future__ import annotations
 

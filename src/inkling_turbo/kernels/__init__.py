@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Custom Metal 4 / MSL kernels for Inkling-2-Mini on Apple M5."""
 
 from __future__ import annotations

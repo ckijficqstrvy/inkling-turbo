@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import AppKit
 import SwiftUI
 
@@ -8,7 +9,7 @@ import SwiftUI
 struct AutoGrowingChatInput: NSViewRepresentable {
     @Binding var text: String
     @Binding var dynamicHeight: CGFloat
-    var placeholder: String = "輸入訊息（Enter 送出，Shift+Enter 換行）…"
+    var placeholder: String = L10n.s("agent.inputPlaceholder")
     var minHeight: CGFloat = 30
     var maxHeight: CGFloat = 140
     var isDisabled: Bool = false

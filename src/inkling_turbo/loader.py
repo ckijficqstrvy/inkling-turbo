@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Selective text-only model, tokenizer, and chat-template loader for Inkling-2-Mini."""
 
 from __future__ import annotations

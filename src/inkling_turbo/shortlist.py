@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Clean-room deterministic bilingual shortlist builder for lossless DFlash 2 acceleration.
 
 Slices the draft model's `lm_head` (201K -> 48K/64K rows = 3-4x smaller) using the local

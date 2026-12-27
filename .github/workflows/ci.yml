@@ -1,0 +1,72 @@
+name: CI (CPU-Only Checks)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  static-and-cpu-tests:
+    name: Syntax, Imports, and CPU-Only Unit Tests
+    # Full Metal/MLX kernel & model accuracy tests require an Apple Silicon runner.
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install lightweight CPU-only dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install h11 jinja2 numpy pillow pytest safetensors tokenizers huggingface-hub
+
+      - name: Byte-compile Python sources
+        run: |
+          python -m compileall -q src benchmarks scripts colab tests
+
+      - name: Verify pure-Python module imports
+        env:
+          PYTHONPATH: src
+        run: |
+          python -c "import inkling_turbo.config, inkling_turbo.dialect, inkling_turbo.effort_router, inkling_turbo.env, inkling_turbo.gateway, inkling_turbo.agent.safety, inkling_turbo.agent.plugins, inkling_turbo.agent.runtime"
+
+      - name: Run CPU-only unit tests (no Metal GPU or model weights required)
+        env:
+          PYTHONPATH: src
+        run: |
+          pytest tests/test_env_config.py tests/test_effort_router.py tests/test_agent_workbench.py tests/test_server_gateway.py -q
+
+      - name: Verify local Markdown relative links
+        run: |
+          python - <<'PY'
+          import pathlib, re
+          root = pathlib.Path(".").resolve()
+          link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
+          broken = []
+          for md in sorted([root / "README.md", root / "README.zh-TW.md", root / "README.zh-CN.md", root / "CONTRIBUTING.md", root / "SECURITY.md", root / "CHANGELOG.md", *root.glob("docs/**/*.md")]):
+              if not md.exists():
+                  continue
+              text = md.read_text(encoding="utf-8")
+              for raw in link_re.findall(text):
+                  url = raw.split("#", 1)[0].strip()
+                  if not url or url.startswith(("http://", "https://", "mailto:", "file://")):
+                      if url.startswith("file://"):
+                          broken.append((str(md.relative_to(root)), raw))
+                      continue
+                  target = (md.parent / url).resolve()
+                  if not target.exists():
+                      broken.append((str(md.relative_to(root)), raw))
+          if broken:
+              for src, link in broken:
+                  print(f"BROKEN LINK in {src}: {link}")
+              raise SystemExit(1)
+          print("All Markdown relative links verified.")
+          PY
+
+      - name: Note on Apple Silicon tests
+        run: |
+          echo "Full Metal / MLX kernel and model tests require an Apple Silicon macOS runner."

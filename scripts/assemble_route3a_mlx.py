@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Assemble standalone MLX 2-bit / mixed 2+3-bit Inkling-2-Mini checkpoints locally on Apple Silicon.
 
 Merges Colab Route 3A per-layer 2-bit GPTQ+AWQ safetensors patches (`layer_XX_b2.safetensors`)

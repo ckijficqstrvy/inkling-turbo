@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Route 3A: Bilingual-Calibrated GPTQ + Activation-Weighted Optimal Clipping 2-bit / Mixed-Bit
 Quantizer for Apache-2.0 ``thinkingmachines/Inkling-2-Mini`` -> Bit-Exact MLX ``affine gs=64``.
 

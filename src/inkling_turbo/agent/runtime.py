@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Pure Python Agent Runtime for Inkling Turbo (macOS / MLX Daemon).
 
 Features:
@@ -43,18 +44,98 @@ from .skills import SKILL_TOOLS_SCHEMA, SkillsManager
 
 DEFAULT_MAX_AGENT_STEPS = 20
 
-AGENT_SYSTEM_PROMPT = """你是 Inkling Turbo 內建本機 Agent（運行於 macOS Apple Silicon）。
+_LANGUAGE_RULES: dict[str, tuple[str, str, str, str]] = {
+    "auto": (
+        "Reply in the same language as the user's message unless the user explicitly asks for another language. If replying in Traditional Chinese, use natural Taiwan Traditional Chinese terminology; if replying in Simplified Chinese, use natural Mainland Simplified Chinese terminology.",
+        "Reply in the same language as the user's message unless the user explicitly asks for another language. If replying in Traditional Chinese, use natural Taiwan Traditional Chinese terminology; if replying in Simplified Chinese, use natural Mainland Simplified Chinese terminology.",
+        "Reply concisely to the assigned subtask in the same language as the task prompt unless explicitly asked otherwise.",
+        "Currently in ultra-fast low-thinking mode: keep internal reasoning brief and call tools or give the final answer immediately.",
+    ),
+    "en": (
+        "Always reply in clear, concise English unless the user explicitly asks for another language.",
+        "Always reply in clear, concise English unless the user explicitly asks for another language.",
+        "You are an isolated-context subagent. Answer the assigned subtask concisely in English unless explicitly asked otherwise.",
+        "Currently in ultra-fast low-thinking mode: keep internal reasoning brief and call tools or give the final answer immediately.",
+    ),
+    "zh-TW": (
+        "無論使用者以何種語言輸入，除非使用者明確指定其他語言，否則一律使用清晰簡潔的台灣繁體中文（台灣慣用語）回覆。",
+        "無論使用者以何種語言輸入，除非使用者明確指定其他語言，否則一律使用清晰簡潔的台灣繁體中文（台灣慣用語）直接回答。",
+        "你是隔離上下文的子 Agent。無論輸入為何種語言，除非明確指定其他語言，否則一律以台灣繁體中文（台灣慣用語）精簡回答指定子任務。",
+        "目前為極速低思考模式：內部思考務必精簡（勿長篇反覆糾結），立即呼叫工具或直接給出結論。",
+    ),
+    "zh-CN": (
+        "无论用户使用何种语言输入，除非用户明确指定其他语言，否则一律使用清晰简洁的简体中文（中国大陆常用术语）回复。",
+        "无论用户使用何种语言输入，除非用户明确指定其他语言，否则一律使用清晰简洁的简体中文（中国大陆常用术语）直接回答。",
+        "你是隔离上下文的子 Agent。无论输入为何种语言，除非明确指定其他语言，否则一律使用简体中文精简回答指定子任务。",
+        "当前为极速低思考模式：内部思考务必精简（勿长篇反复纠结），立即调用工具或直接给出结论。",
+    ),
+}
+
+
+def resolve_agent_language(override: str | None = None) -> str:
+    """Resolve INKLING_AGENT_LANGUAGE (`auto` | `en` | `zh-TW` | `zh-CN`). Defaults to `auto`."""
+    raw = (override if override is not None else os.environ.get("INKLING_AGENT_LANGUAGE", "auto")).strip().lower()
+    if raw in ("en", "english"):
+        return "en"
+    if raw in ("zh-tw", "zh_tw", "zh-hant", "tc", "traditional"):
+        return "zh-TW"
+    if raw in ("zh-cn", "zh_cn", "zh-hans", "sc", "simplified"):
+        return "zh-CN"
+    return "auto"
+
+
+def build_agent_system_prompt(language: str | None = None) -> str:
+    lang = resolve_agent_language(language)
+    lang_rule = _LANGUAGE_RULES[lang][0]
+    if lang == "zh-TW":
+        return f"""你是 Inkling Turbo 內建本機 Agent（運行於 macOS Apple Silicon）。
 規則：
-1. 無論使用者以何種語言輸入（包含英文、簡體中文、日文等），除非使用者明確指定其他語言，否則一律使用清晰簡潔的台灣繁體中文（台灣慣用語）回覆，且不編造未查證的檔案內容或指令輸出。
+1. {lang_rule}切勿編造未查證的檔案內容或指令輸出。
 2. 複雜任務請先呼叫 `update_todo` 列出步驟並隨進度更新。
 3. 修改檔案或執行變更型指令前先確認路徑與影響範圍，嚴格遵守安全邊界，不存取鎖定目錄與機密金鑰。
 4. 遇到符合 `<AVAILABLE_SKILLS>` 的任務時，先呼叫 `load_skill` 讀取完整規範再動手。
 5. 需要多個獨立子任務時可呼叫 `delegate_subagent`。"""
+    if lang == "zh-CN":
+        return f"""你是 Inkling Turbo 内置本地 Agent（运行于 macOS Apple Silicon）。
+规则：
+1. {lang_rule}切勿编造未查证的文件内容或命令输出。
+2. 复杂任务请先调用 `update_todo` 列出步骤并随进度更新。
+3. 修改文件或执行变更型命令前先确认路径与影响范围，严格遵守安全边界，不访问锁定目录与机密密钥。
+4. 遇到符合 `<AVAILABLE_SKILLS>` 的任务时，先调用 `load_skill` 读取完整规范再动手。
+5. 需要多个独立子任务时可调用 `delegate_subagent`。"""
+    return f"""You are Inkling Turbo's built-in local Agent (running on macOS Apple Silicon).
+Rules:
+1. {lang_rule} Never fabricate unverified file contents or command output.
+2. For complex tasks, call `update_todo` first to outline steps and update progress as you go.
+3. Before modifying files or running mutating commands, verify paths and scope. Strictly respect the safety boundary and never access locked directories or secrets.
+4. When a task matches an entry in `<AVAILABLE_SKILLS>`, call `load_skill` first to read the full instructions.
+5. Call `delegate_subagent` when a task benefits from isolated independent subtasks."""
 
-PLAIN_SYSTEM_PROMPT = (
-    "你是 Inkling Turbo 本機助理（運行於 macOS Apple Silicon）。"
-    "無論使用者以何種語言輸入（包含英文、簡體中文、日文等），除非使用者明確指定其他語言，否則一律使用清晰簡潔的台灣繁體中文（台灣慣用語）直接回答。"
-)
+
+def build_plain_system_prompt(language: str | None = None) -> str:
+    lang = resolve_agent_language(language)
+    lang_rule = _LANGUAGE_RULES[lang][1]
+    if lang == "zh-TW":
+        return f"你是 Inkling Turbo 本機助理（運行於 macOS Apple Silicon）。{lang_rule}"
+    if lang == "zh-CN":
+        return f"你是 Inkling Turbo 本地助理（运行于 macOS Apple Silicon）。{lang_rule}"
+    return f"You are Inkling Turbo, a local assistant running on macOS Apple Silicon. {lang_rule}"
+
+
+def build_subagent_system_prompt(language: str | None = None) -> str:
+    lang = resolve_agent_language(language)
+    rule = _LANGUAGE_RULES[lang][2]
+    if lang in ("zh-TW", "zh-CN"):
+        return rule
+    return f"You are an isolated-context subagent. {rule}"
+
+
+def _low_thinking_hint(language: str | None = None) -> str:
+    return _LANGUAGE_RULES[resolve_agent_language(language)][3]
+
+
+AGENT_SYSTEM_PROMPT = build_agent_system_prompt("auto")
+PLAIN_SYSTEM_PROMPT = build_plain_system_prompt("auto")
 
 
 def _builtin_tools_schema() -> list[dict[str, Any]]:
@@ -495,7 +576,7 @@ class AgentService:
             for label, effort in [(f"配置 A ({effort_a})", effort_a), (f"配置 B ({effort_b})", effort_b)]:
                 res = self._stream_completion(
                     messages=[
-                        {"role": "system", "content": PLAIN_SYSTEM_PROMPT},
+                        {"role": "system", "content": build_plain_system_prompt()},
                         {"role": "user", "content": prompt},
                     ],
                     tools=None,
@@ -901,7 +982,7 @@ class AgentService:
                 return {"ok": False, "error": "缺少 task 說明"}
             sub_res = self._stream_completion(
                 messages=[
-                    {"role": "system", "content": "你是隔離上下文的子 Agent。無論輸入為何種語言，除非明確指定其他語言，否則一律以台灣繁體中文（台灣慣用語）精簡回答指定子任務。"},
+                    {"role": "system", "content": build_subagent_system_prompt()},
                     {"role": "user", "content": task},
                 ],
                 tools=None,
@@ -1261,9 +1342,9 @@ class AgentService:
                 effective_effort = "low" if (mode == "agent" and reasoning_effort == "default") else reasoning_effort
 
             # Build conversation messages (keep static system prompt for Prefix KV Cache!)
-            sys_prompt = AGENT_SYSTEM_PROMPT if mode == "agent" else PLAIN_SYSTEM_PROMPT
+            sys_prompt = build_agent_system_prompt() if mode == "agent" else build_plain_system_prompt()
             if mode == "agent" and str(effective_effort).strip().lower() in ("none", "0", "off"):
-                sys_prompt += "\n6. 目前為極速低思考模式：內部思考務必精簡（勿長篇反覆糾結），立即呼叫工具或直接給出結論。"
+                sys_prompt += f"\n6. {_low_thinking_hint()}"
             if mode == "agent" and enable_skills:
                 skill_block = self.skills.build_tier1_prompt_block()
                 if skill_block:

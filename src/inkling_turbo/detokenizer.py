@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """O(1) incremental streaming detokenizer and compiled Jinja2 chat template cache."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fused Metal 4 attention prep, SWA ring decode, Global split-K decode, and NAX Flash prefill."""
 
 from __future__ import annotations

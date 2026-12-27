@@ -279,3 +279,39 @@ def test_sticky_effort_cache_isolation_monotonic_and_lru() -> None:
         m = [{"role": "user", "content": f"q-{i}"}]
         cache.record_turn(m, f"a-{i}", has_tools=False, effort="low")
     assert len(cache._data) == 16
+
+
+def test_router_simplified_chinese_triggers_and_agent_language(monkeypatch) -> None:
+    from inkling_turbo.agent.runtime import build_agent_system_prompt, build_plain_system_prompt
+
+    eff_sc_simple, _ = route_reasoning_effort([{"role": "user", "content": "请把这句话翻译成英文：今天天气很好"}])
+    assert eff_sc_simple == "none"
+
+    eff_sc_code, _ = route_reasoning_effort(
+        [{"role": "user", "content": "实现一个拓扑排序算法，分析时间复杂度与空间复杂度，必须包含单元测试"}]
+    )
+    assert eff_sc_code in ("low", "medium", "high")
+
+    eff_sc_code_fenced, _ = route_reasoning_effort(
+        [{"role": "user", "content": "实现 Python 函数处理 LRU 缓存，必须支持容量 0 与 O(1) 时间复杂度\n```python\nclass LRU:\n    pass\n```"}]
+    )
+    assert eff_sc_code_fenced in ("medium", "high")
+
+    eff_sc_math, _ = route_reasoning_effort(
+        [{"role": "user", "content": "请严格证明 12 个球里有一个重量不同，用天平最少称几次找出来？"}]
+    )
+    assert eff_sc_math == "high"
+
+    eff_sc_quick, _ = route_reasoning_effort([{"role": "user", "content": "简短回答：实现快速排序算法"}])
+    assert eff_sc_quick == "none"
+
+    # Agent system prompt defaults to `auto` (follows user language) and supports explicit modes
+    monkeypatch.delenv("INKLING_AGENT_LANGUAGE", raising=False)
+    assert "same language as the user" in build_agent_system_prompt()
+    assert "same language as the user" in build_plain_system_prompt()
+    monkeypatch.setenv("INKLING_AGENT_LANGUAGE", "zh-TW")
+    assert "台灣繁體中文" in build_agent_system_prompt()
+    monkeypatch.setenv("INKLING_AGENT_LANGUAGE", "zh-CN")
+    assert "简体中文" in build_agent_system_prompt()
+    monkeypatch.setenv("INKLING_AGENT_LANGUAGE", "en")
+    assert "English" in build_agent_system_prompt()

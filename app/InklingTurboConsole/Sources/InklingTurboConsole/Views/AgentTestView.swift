@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct AgentTestView: View {
@@ -11,7 +12,7 @@ struct AgentTestView: View {
     @State private var showSelfTestSheet: Bool = false
     @State private var showHistorySheet: Bool = false
     @State private var showArenaSheet: Bool = false
-    @State private var arenaPrompt: String = "請用繁體中文比較 Apple Silicon 統一記憶體與傳統獨立顯卡在推論 MoE 模型時的頻寬差異（限 120 字內）。"
+    @State private var arenaPrompt: String = L10n.s("agent.defaultArenaPrompt")
     @State private var arenaEffortA: String = "none"
     @State private var arenaEffortB: String = "medium"
     @State private var historyQuery: String = ""
@@ -25,101 +26,118 @@ struct AgentTestView: View {
     var body: some View {
         ZStack {
             VStack(spacing: 0) {
-                // Top Toolbar: Mode, Approval Policy, New Chat, History, Arena
-                HStack(spacing: 8) {
-                    Picker("", selection: $agent.mode) {
-                        Text("Agent").tag("agent")
-                        Text("純對話").tag("plain")
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 125)
-
-                    Picker("", selection: $agent.reasoningEffort) {
-                        ForEach(reasoningLevels, id: \.self) { lvl in
-                            Text(lvl == "default" ? "預設思考" : (lvl == "auto" ? "自動路由" : "思考:\(lvl)")).tag(lvl)
+                // Top Toolbar (2 clean rows so no button truncates even at minWidth 960pt)
+                VStack(spacing: 6) {
+                    HStack(spacing: 8) {
+                        Picker("", selection: $agent.mode) {
+                            Text("Agent").tag("agent")
+                            Text(L10n.s("agent.mode.plain", lang: store.language)).tag("plain")
                         }
-                    }
-                    .labelsHidden()
-                    .frame(width: 105)
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .frame(width: 125)
 
-                    // Quick 3-Mode Approval Switcher
-                    let curAppr = agent.safetyStatus?.config.approvalMode ?? "manual"
-                    Menu {
-                        Button("一、逐條安全確認 \(curAppr == "manual" ? "✓" : "")") { agent.setApprovalMode("manual") }
-                        Button("二、自動評估確認 \(curAppr == "auto" ? "✓" : "")") { agent.setApprovalMode("auto") }
-                        Button("三、Turbo（全部同意） \(curAppr == "turbo" ? "✓" : "")") { agent.setApprovalMode("turbo") }
-                    } label: {
-                        Label(
-                            curAppr == "turbo" ? "Turbo" : (curAppr == "auto" ? "自動評估" : "逐條確認"),
-                            systemImage: curAppr == "turbo" ? "bolt.shield.fill" : "shield.lefthalf.filled"
-                        )
-                        .font(.caption.weight(.medium))
-                    }
-                    .frame(width: 102)
-                    .help("切換安全核准模式：逐條確認 / 自動評估 / Turbo 全部同意")
+                        Picker("", selection: $agent.reasoningEffort) {
+                            ForEach(reasoningLevels, id: \.self) { lvl in
+                                Text(lvl == "default" ? L10n.s("agent.effort.default", lang: store.language) : (lvl == "auto" ? L10n.s("agent.effort.auto", lang: store.language) : String(format: L10n.s("agent.effort.prefix", lang: store.language), lvl))).tag(lvl)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(minWidth: 125, idealWidth: 138, maxWidth: 160)
 
-                    if agent.safetyStatus?.config.sandboxMode == true {
-                        Label("沙盒", systemImage: "lock.doc.fill")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(Color.accentColor.opacity(0.18))
-                            .foregroundStyle(Color.accentColor)
-                            .clipShape(Capsule())
-                            .help("沙盒目錄：\(agent.safetyStatus?.config.sandboxDir ?? "")")
-                    }
-
-                    Divider().frame(height: 16)
-
-                    Button {
-                        agent.startNewSession()
-                    } label: {
-                        Label("新對話", systemImage: "square.and.pencil")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-
-                    Button {
-                        Task { await agent.refreshAgentStatus() }
-                        showHistorySheet = true
-                    } label: {
-                        Label("歷史 (\(agent.sessions.count))", systemImage: "clock.arrow.circlepath")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-
-                    if agent.isPluginEnabled("conversation_fork_arena") {
-                        Button {
-                            showArenaSheet = true
+                        // Quick 3-Mode Approval Switcher
+                        let curAppr = agent.safetyStatus?.config.approvalMode ?? "manual"
+                        Menu {
+                            Button("\(L10n.s("safety.mode.manual", lang: store.language)) \(curAppr == "manual" ? "✓" : "")") { agent.setApprovalMode("manual") }
+                            Button("\(L10n.s("safety.mode.auto", lang: store.language)) \(curAppr == "auto" ? "✓" : "")") { agent.setApprovalMode("auto") }
+                            Button("\(L10n.s("safety.mode.turbo", lang: store.language)) \(curAppr == "turbo" ? "✓" : "")") { agent.setApprovalMode("turbo") }
                         } label: {
-                            Label("競技場", systemImage: "flag.2.crossed")
+                            Label(
+                                L10n.s(curAppr == "turbo" ? "agent.appr.turbo" : (curAppr == "auto" ? "agent.appr.auto" : "agent.appr.manual"), lang: store.language),
+                                systemImage: curAppr == "turbo" ? "bolt.shield.fill" : "shield.lefthalf.filled"
+                            )
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                        }
+                        .fixedSize(horizontal: true, vertical: false)
+                        .help(L10n.s("agent.appr.help", lang: store.language))
+
+                        if agent.safetyStatus?.config.sandboxMode == true {
+                            Label(L10n.s("agent.sandbox", lang: store.language), systemImage: "lock.doc.fill")
+                                .font(.caption2.weight(.semibold))
+                                .lineLimit(1)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.accentColor.opacity(0.18))
+                                .foregroundStyle(Color.accentColor)
+                                .clipShape(Capsule())
+                                .fixedSize(horizontal: true, vertical: false)
+                                .help(L10n.s("safety.sandbox.label", lang: store.language) + (agent.safetyStatus?.config.sandboxDir ?? ""))
+                        }
+
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            agent.startNewSession()
+                        } label: {
+                            Label(L10n.s("agent.newChat", lang: store.language), systemImage: "square.and.pencil")
+                                .lineLimit(1)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+
+                        Button {
+                            Task { await agent.refreshAgentStatus() }
+                            showHistorySheet = true
+                        } label: {
+                            Label(String(format: L10n.s("agent.history", lang: store.language), agent.sessions.count), systemImage: "clock.arrow.circlepath")
+                                .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
-                    }
+                        .fixedSize(horizontal: true, vertical: false)
 
-                    Spacer()
+                        if agent.isPluginEnabled("conversation_fork_arena") {
+                            Button {
+                                showArenaSheet = true
+                            } label: {
+                                Label(L10n.s("agent.arena", lang: store.language), systemImage: "flag.2.crossed")
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
 
-                    if agent.undoCount > 0 {
+                        Spacer(minLength: 0)
+
+                        if agent.undoCount > 0 {
+                            Button {
+                                agent.undoLastFileEdit()
+                            } label: {
+                                Label(String(format: L10n.s("agent.undo", lang: store.language), agent.undoCount), systemImage: "arrow.uturn.backward")
+                                    .lineLimit(1)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+
                         Button {
-                            agent.undoLastFileEdit()
+                            showSelfTestSheet = true
+                            agent.runSelfTest(includeLiveLLM: store.status?.engine.state == "running")
                         } label: {
-                            Label("復原 (\(agent.undoCount))", systemImage: "arrow.uturn.backward")
+                            Label(L10n.s("agent.selfTest", lang: store.language), systemImage: "checkmark.shield")
+                                .lineLimit(1)
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .disabled(agent.isRunningSelfTest)
                     }
-
-                    Button {
-                        showSelfTestSheet = true
-                        agent.runSelfTest(includeLiveLLM: store.status?.engine.state == "running")
-                    } label: {
-                        Label("自檢", systemImage: "checkmark.shield")
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(agent.isRunningSelfTest)
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 8)
@@ -137,7 +155,7 @@ struct AgentTestView: View {
                         HStack {
                             Image(systemName: showTodos ? "chevron.down" : "chevron.right")
                                 .font(.caption2)
-                            Text("任務進度 \(doneCount)/\(agent.todos.count)")
+                            Text(String(format: L10n.s("agent.todoProgress", lang: store.language), doneCount, agent.todos.count))
                                 .font(.caption.weight(.semibold))
                             Spacer()
                             ProgressView(value: Double(doneCount), total: Double(max(1, agent.todos.count)))
@@ -199,7 +217,7 @@ struct AgentTestView: View {
                                 proxy.scrollTo("BOTTOM_ANCHOR", anchor: .bottom)
                             }
                         } label: {
-                            Label("回到最新", systemImage: "arrow.down")
+                            Label(L10n.s("agent.scrollLatest", lang: store.language), systemImage: "arrow.down")
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
@@ -210,7 +228,7 @@ struct AgentTestView: View {
                         }
                         .buttonStyle(.plain)
                         .padding(.bottom, 8)
-                        .help("捲動到最新訊息")
+                        .help(L10n.s("agent.scrollLatestHelp", lang: store.language))
                     }
                 }
                 .onAppear {
@@ -265,15 +283,15 @@ struct AgentTestView: View {
                             .font(.system(size: 26))
                             .foregroundStyle(riskColor(apr.risk))
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("安全邊界待核准 [\(apr.risk)]")
+                            Text(String(format: L10n.s("agent.pendingTitle", lang: store.language), apr.risk))
                                 .font(.headline.bold())
                                 .foregroundStyle(riskColor(apr.risk))
-                            Text("工具：\(apr.tool)")
+                            Text(String(format: L10n.s("agent.pendingTool", lang: store.language), apr.tool))
                                 .font(.callout.monospaced().weight(.semibold))
                         }
                         Spacer()
                         if agent.pendingApprovals.count > 1 {
-                            Text("尚有 \(agent.pendingApprovals.count) 項待審")
+                            Text(String(format: L10n.s("agent.pendingMore", lang: store.language), agent.pendingApprovals.count))
                                 .font(.caption2.weight(.medium))
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 3)
@@ -305,7 +323,7 @@ struct AgentTestView: View {
                         Button {
                             agent.resolveApproval(id: apr.approvalId, approved: false)
                         } label: {
-                            Label("拒絕此操作", systemImage: "xmark.circle.fill")
+                            Label(L10n.s("agent.pendingDeny", lang: store.language), systemImage: "xmark.circle.fill")
                                 .font(.callout.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
@@ -317,7 +335,7 @@ struct AgentTestView: View {
                         Button {
                             agent.resolveApproval(id: apr.approvalId, approved: true)
                         } label: {
-                            Label("允許執行一次", systemImage: "checkmark.shield.fill")
+                            Label(L10n.s("agent.pendingAllow", lang: store.language), systemImage: "checkmark.shield.fill")
                                 .font(.callout.weight(.semibold))
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 4)
@@ -366,12 +384,12 @@ struct AgentTestView: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     if agent.timeline.isEmpty && hud.historyTokens == 0 {
-                        Text("對話 0 tok（工具基底預估 \(hud.systemTokens + hud.skillsTokens + hud.mcpTokens) / \(hud.maxContext / 1024)K）")
+                        Text(String(format: L10n.s("agent.hud.empty", lang: store.language), hud.systemTokens + hud.skillsTokens + hud.mcpTokens, hud.maxContext / 1024))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else {
-                        Text("Context \(hud.totalTokens) / \(hud.maxContext / 1024)K (\(String(format: "%.1f", hud.utilizationPct))%) · 歷史 \(hud.historyTokens) · 工具 \(hud.systemTokens + hud.skillsTokens + hud.mcpTokens)")
+                        Text(String(format: L10n.s("agent.hud.full", lang: store.language), hud.totalTokens, hud.maxContext / 1024, hud.utilizationPct, hud.historyTokens, hud.systemTokens + hud.skillsTokens + hud.mcpTokens))
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -391,7 +409,7 @@ struct AgentTestView: View {
                         ForEach(agent.queuedPrompts) { q in
                             HStack(spacing: 4) {
                                 Image(systemName: "text.badge.plus").foregroundStyle(.blue)
-                                Text("排隊：\(q.prompt.isEmpty ? "(\(q.attachments.count) 附件)" : q.prompt)")
+                                Text(String(format: L10n.s("agent.queued", lang: store.language), q.prompt.isEmpty ? String(format: L10n.s("as.attachedCount", lang: store.language), q.attachments.count) : q.prompt))
                                     .lineLimit(1)
                                     .frame(maxWidth: 220)
                                 Button {
@@ -445,12 +463,12 @@ struct AgentTestView: View {
                     Button {
                         agent.pickAttachments(imagesOnly: true)
                     } label: {
-                        Label("加入圖片（PNG / JPG / WebP）", systemImage: "photo")
+                        Label(L10n.s("agent.attachImage", lang: store.language), systemImage: "photo")
                     }
                     Button {
                         agent.pickAttachments(imagesOnly: false)
                     } label: {
-                        Label("加入檔案（程式碼 / 文字 / JSON）", systemImage: "doc.badge.plus")
+                        Label(L10n.s("agent.attachFile", lang: store.language), systemImage: "doc.badge.plus")
                     }
                 } label: {
                     Image(systemName: "plus.circle.fill")
@@ -460,7 +478,7 @@ struct AgentTestView: View {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .frame(width: 24, height: 24)
-                .help("加入圖片或檔案附件")
+                .help(L10n.s("agent.attachHelp", lang: store.language))
 
                 // Plugin 2: One-Click macOS Region Screenshot Button
                 if agent.isPluginEnabled("vision_quick_capture") {
@@ -473,15 +491,15 @@ struct AgentTestView: View {
                     }
                     .buttonStyle(.plain)
                     .frame(width: 24, height: 24)
-                    .help("互動框選螢幕截圖（也支援直接 ⌘+V 貼上剪貼簿圖片）")
+                    .help(L10n.s("agent.captureHelp", lang: store.language))
                 }
 
                 AutoGrowingChatInput(
                     text: $inputText,
                     dynamicHeight: $composerHeight,
                     placeholder: busy
-                        ? "執行中可隨時插話引導轉向（Enter 立即轉向，或點「排隊」）…"
-                        : "輸入訊息…（Enter 送出，Shift+Enter 換行）",
+                        ? L10n.s("agent.inputPlaceholderBusy", lang: store.language)
+                        : L10n.s("agent.inputPlaceholder", lang: store.language),
                     minHeight: 30,
                     maxHeight: 140,
                     isDisabled: false,
@@ -496,7 +514,7 @@ struct AgentTestView: View {
                             Button {
                                 steerFromInput()
                             } label: {
-                                Label("插話轉向", systemImage: "arrow.triangle.turn.up.right.diamond.fill")
+                                Label(L10n.s("agent.steer", lang: store.language), systemImage: "arrow.triangle.turn.up.right.diamond.fill")
                                     .font(.caption.weight(.semibold))
                             }
                             .buttonStyle(.borderedProminent)
@@ -507,7 +525,7 @@ struct AgentTestView: View {
                             Button {
                                 queueFromInput()
                             } label: {
-                                Label("排隊", systemImage: "text.badge.plus")
+                                Label(L10n.s("agent.queue", lang: store.language), systemImage: "text.badge.plus")
                                     .font(.caption)
                             }
                             .buttonStyle(.bordered)
@@ -516,7 +534,7 @@ struct AgentTestView: View {
                         Button {
                             agent.stopRun()
                         } label: {
-                            Label("停止", systemImage: "stop.fill")
+                            Label(L10n.s("sidebar.stop", lang: store.language), systemImage: "stop.fill")
                                 .font(.caption.weight(.semibold))
                         }
                         .buttonStyle(.borderedProminent)
@@ -533,7 +551,7 @@ struct AgentTestView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(!canSend)
-                    .help("傳送 (Enter)")
+                    .help(L10n.s("agent.sendHelp", lang: store.language))
                 }
             }
             .padding(.horizontal, 10)
@@ -547,7 +565,7 @@ struct AgentTestView: View {
 
             // Compact subtle status footer
             HStack(spacing: 10) {
-                Text(busy ? "Enter 插話轉向 · Shift+Enter 換行" : "Enter 送出 · Shift+Enter 換行")
+                Text(L10n.s(busy ? "agent.hintBusy" : "agent.hintIdle", lang: store.language))
                 Text("·")
                 Label("MCP \(store.status?.agentSummary?.mcpToolCount ?? 0)", systemImage: "puzzlepiece.extension")
                 Label("Skills \(store.status?.agentSummary?.enabledSkillsCount ?? 0)", systemImage: "doc.text")
@@ -611,7 +629,7 @@ struct AgentTestView: View {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.triangle.turn.up.right.diamond.fill")
                     .foregroundStyle(.orange)
-                Text("即時插話引導：\(entry.text)")
+                Text(String(format: L10n.s("agent.steerLabel", lang: store.language), entry.text))
                     .font(.caption.weight(.medium))
                 Spacer()
                 Text(timeString(entry.timestamp))
@@ -637,12 +655,12 @@ struct AgentTestView: View {
                             .foregroundStyle(.secondary)
                     }
                     .buttonStyle(.plain)
-                    .help("複製訊息")
+                    .help(L10n.s("agent.copyMsgHelp", lang: store.language))
 
                     Text(timeString(entry.timestamp))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text("你")
+                    Text(L10n.s("agent.you", lang: store.language))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                     Image(systemName: "person.circle.fill")
@@ -693,7 +711,7 @@ struct AgentTestView: View {
                         .foregroundStyle(.secondary)
                     if entry.isStreaming {
                         ProgressView().controlSize(.mini)
-                        Text(agent.currentStepText.isEmpty ? "生成中…" : agent.currentStepText)
+                        Text(agent.currentStepText.isEmpty ? L10n.s("agent.generating", lang: store.language) : agent.currentStepText)
                             .font(.caption2.monospaced())
                             .foregroundStyle(.orange)
                     }
@@ -703,7 +721,7 @@ struct AgentTestView: View {
                 // Whole-Row Clickable Thinking Disclosure
                 if !entry.thinking.isEmpty {
                     ClickableDisclosure {
-                        Text("思考過程（\(entry.thinking.count) 字）")
+                        Text(String(format: L10n.s("agent.thinkingChars", lang: store.language), entry.thinking.count))
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                     } content: {
@@ -739,7 +757,7 @@ struct AgentTestView: View {
                                 }
                             } content: {
                                 VStack(alignment: .leading, spacing: 4) {
-                                    Text("參數：\(t.argsPreview)")
+                                    Text(String(format: L10n.s("agent.argsPrefix", lang: store.language), t.argsPreview))
                                         .font(.caption2.monospaced())
                                         .foregroundStyle(.secondary)
                                         .textSelection(.enabled)
@@ -773,7 +791,7 @@ struct AgentTestView: View {
                         if entry.text.isEmpty {
                             HStack(spacing: 6) {
                                 ProgressView().controlSize(.small)
-                                Text(agent.currentStepText.isEmpty ? "等待模型首字…" : agent.currentStepText)
+                                Text(agent.currentStepText.isEmpty ? L10n.s("agent.waitingFirstTok", lang: store.language) : agent.currentStepText)
                                     .font(.callout)
                                     .foregroundStyle(.secondary)
                             }
@@ -786,7 +804,7 @@ struct AgentTestView: View {
                             MarkdownMessageView(
                                 markdown: entry.text + (entry.isStreaming ? " ▍" : ""),
                                 onCopyCode: { code in
-                                    store.copyText(code, label: "已複製程式碼")
+                                    store.copyText(code, label: L10n.s("common.codeCopied", lang: store.language))
                                 }
                             )
                         }
@@ -810,9 +828,9 @@ struct AgentTestView: View {
                 if let eff = entry.routedEffort, !eff.isEmpty {
                     let routeText: String = {
                         if entry.routedEscalated, let from = entry.routedFromEffort, !from.isEmpty, from != eff {
-                            return "自動思考：\(from) → \(eff)（已升級）"
+                            return String(format: L10n.s("agent.routedEscalated", lang: store.language), from, eff)
                         }
-                        return "自動思考：\(eff)"
+                        return String(format: L10n.s("agent.routed", lang: store.language), eff)
                     }()
                     HStack(spacing: 5) {
                         Image(systemName: entry.routedEscalated ? "arrow.up.circle.fill" : "brain")
@@ -843,7 +861,7 @@ struct AgentTestView: View {
                                     .fontWeight(.semibold)
                                     .foregroundStyle(.primary)
                                 if m.ttftMs > 0 {
-                                    Text(String(format: "· 首字 %.2fs", m.ttftMs / 1000.0))
+                                    Text(String(format: L10n.s("agent.ttftFmt", lang: store.language), m.ttftMs / 1000.0))
                                 }
                                 if m.completionTokens > 0 {
                                     Text("· \(m.completionTokens) tok")
@@ -861,7 +879,7 @@ struct AgentTestView: View {
                         Button {
                             agent.toggleRawMode(entryId: entry.id)
                         } label: {
-                            Label(entry.showRaw ? "切回 MD" : "RAW", systemImage: entry.showRaw ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
+                            Label(entry.showRaw ? L10n.s("agent.showMd", lang: store.language) : "RAW", systemImage: entry.showRaw ? "doc.richtext" : "chevron.left.forwardslash.chevron.right")
                                 .font(.caption2)
                         }
                         .buttonStyle(.bordered)
@@ -870,7 +888,7 @@ struct AgentTestView: View {
                         Button {
                             copyWithFeedback(entry)
                         } label: {
-                            Label(copiedEntryId == entry.id ? "已複製" : "複製", systemImage: copiedEntryId == entry.id ? "checkmark" : "doc.on.doc")
+                            Label(L10n.s(copiedEntryId == entry.id ? "common.copied" : "common.copy", lang: store.language), systemImage: copiedEntryId == entry.id ? "checkmark" : "doc.on.doc")
                                 .font(.caption2)
                         }
                         .buttonStyle(.bordered)
@@ -882,19 +900,19 @@ struct AgentTestView: View {
                                     agent.forkSession(upToIndex: idx)
                                 }
                             } label: {
-                                Label("分叉", systemImage: "arrow.triangle.branch")
+                                Label(L10n.s("agent.fork", lang: store.language), systemImage: "arrow.triangle.branch")
                                     .font(.caption2)
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
-                            .help("從此處分叉為平行新對話（沿用 Prefix KV Cache）")
+                            .help(L10n.s("agent.forkHelp", lang: store.language))
                         }
 
                         if isLast && !entry.isStreaming && !agent.isRunning {
                             Button {
                                 agent.regenerateLast()
                             } label: {
-                                Label("重試", systemImage: "arrow.clockwise")
+                                Label(L10n.s("agent.retry", lang: store.language), systemImage: "arrow.clockwise")
                                     .font(.caption2)
                             }
                             .buttonStyle(.bordered)
@@ -931,7 +949,7 @@ struct AgentTestView: View {
         let totalMs = max(1.0, spans.map { $0.startMs + $0.durationMs }.max() ?? 1.0)
         return ClickableDisclosure {
             HStack(spacing: 8) {
-                Text("執行瀑布時間軸 (\(spans.count) 段 · \(String(format: "%.2fs", totalMs / 1000.0)))")
+                Text(String(format: L10n.s("agent.waterfall", lang: store.language), spans.count, totalMs / 1000.0))
                     .font(.caption2.weight(.medium))
                     .foregroundStyle(.secondary)
                 GeometryReader { geo in
@@ -984,35 +1002,40 @@ struct AgentTestView: View {
     private var arenaSheetView: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("A/B 引擎競技場（同題並排對決）", systemImage: "flag.2.crossed")
+                Label(L10n.s("agent.arenaTitle", lang: store.language), systemImage: "flag.2.crossed")
                     .font(.headline)
                 Spacer()
-                Button("關閉") { showArenaSheet = false }
+                Button(L10n.s("common.close", lang: store.language)) { showArenaSheet = false }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
 
             HStack(spacing: 10) {
-                Picker("配置 A", selection: $arenaEffortA) {
-                    ForEach(["none", "low", "medium", "high"], id: \.self) { Text("思考: \($0)").tag($0) }
+                Picker(L10n.s("agent.configA", lang: store.language), selection: $arenaEffortA) {
+                    ForEach(["none", "low", "medium", "high"], id: \.self) { Text(String(format: L10n.s("agent.effort.prefix", lang: store.language), $0)).tag($0) }
                 }
                 .frame(width: 160)
-                Picker("配置 B", selection: $arenaEffortB) {
-                    ForEach(["none", "low", "medium", "high"], id: \.self) { Text("思考: \($0)").tag($0) }
+                Picker(L10n.s("agent.configB", lang: store.language), selection: $arenaEffortB) {
+                    ForEach(["none", "low", "medium", "high"], id: \.self) { Text(String(format: L10n.s("agent.effort.prefix", lang: store.language), $0)).tag($0) }
                 }
                 .frame(width: 160)
                 Spacer()
                 Button {
                     agent.runArena(prompt: arenaPrompt, effortA: arenaEffortA, effortB: arenaEffortB)
                 } label: {
-                    Label(agent.isRunningArena ? "對決執行中…" : "開始對決", systemImage: "play.fill")
+                    Label(L10n.s(agent.isRunningArena ? "agent.arenaRunning" : "agent.arenaRun", lang: store.language), systemImage: "play.fill")
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(agent.isRunningArena || arenaPrompt.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            TextField("輸入對決測試題目…", text: $arenaPrompt)
+            TextField(L10n.s("agent.arenaPromptPh", lang: store.language), text: $arenaPrompt)
                 .textFieldStyle(.roundedBorder)
+                .onChange(of: store.language) { oldLang, newLang in
+                    if arenaPrompt == L10n.s("agent.defaultArenaPrompt", lang: oldLang) {
+                        arenaPrompt = L10n.s("agent.defaultArenaPrompt", lang: newLang)
+                    }
+                }
 
             Divider()
 
@@ -1023,15 +1046,15 @@ struct AgentTestView: View {
                             HStack {
                                 Text(item.label).font(.callout.bold())
                                 Spacer()
-                                Text(String(format: "%.1f tok/s · 首字 %.2fs · 思考 %d 字", item.metrics.decodeTps ?? 0, (item.metrics.ttftMs ?? 0) / 1000.0, item.thinkingChars))
+                                Text(String(format: L10n.s("agent.arenaMetrics", lang: store.language), item.metrics.decodeTps ?? 0, (item.metrics.ttftMs ?? 0) / 1000.0, item.thinkingChars))
                                     .font(.caption2.monospacedDigit())
                                     .foregroundStyle(.secondary)
                             }
                             ScrollView {
                                 if item.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     Text(item.thinkingChars > 0
-                                        ? "（此配置僅輸出思考過程 \(item.thinkingChars) 字，未於長度上限內產出最終正文）"
-                                        : "（此配置未回傳內容）")
+                                        ? String(format: L10n.s("agent.arenaThinkOnly", lang: store.language), item.thinkingChars)
+                                        : L10n.s("agent.arenaEmpty", lang: store.language))
                                         .font(.callout)
                                         .foregroundStyle(.secondary)
                                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1049,8 +1072,8 @@ struct AgentTestView: View {
             } else if agent.isRunningArena {
                 VStack(spacing: 8) {
                     Spacer()
-                    ProgressView("正在依序執行配置 A（\(arenaEffortA)）與配置 B（\(arenaEffortB)）…")
-                    Text("雙組推論約需 5–30 秒，請稍候")
+                    ProgressView(String(format: L10n.s("agent.arenaBusy", lang: store.language), arenaEffortA, arenaEffortB))
+                    Text(L10n.s("agent.arenaWaitHint", lang: store.language))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()
@@ -1066,7 +1089,7 @@ struct AgentTestView: View {
                 }
                 .frame(maxWidth: .infinity)
             } else {
-                VStack { Spacer(); Text("點「開始對決」以同一道題目比較兩組思考深度／配置的速度與回覆品質。").foregroundStyle(.secondary); Spacer() }
+                VStack { Spacer(); Text(L10n.s("agent.arenaEmptyHint", lang: store.language)).foregroundStyle(.secondary); Spacer() }
                     .frame(maxWidth: .infinity)
             }
         }
@@ -1084,24 +1107,24 @@ struct AgentTestView: View {
         }
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("歷史對話紀錄", systemImage: "clock.arrow.circlepath")
+                Label(L10n.s("agent.historyTitle", lang: store.language), systemImage: "clock.arrow.circlepath")
                     .font(.headline)
                 Spacer()
                 Button {
                     agent.startNewSession()
                     showHistorySheet = false
                 } label: {
-                    Label("開啟新對話", systemImage: "square.and.pencil")
+                    Label(L10n.s("agent.newChat", lang: store.language), systemImage: "square.and.pencil")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
 
-                Button("關閉") { showHistorySheet = false }
+                Button(L10n.s("common.close", lang: store.language)) { showHistorySheet = false }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
 
-            TextField("搜尋對話標題或 ID…", text: $historyQuery)
+            TextField(L10n.s("agent.historySearch", lang: store.language), text: $historyQuery)
                 .textFieldStyle(.roundedBorder)
 
             Divider()
@@ -1109,7 +1132,7 @@ struct AgentTestView: View {
             if filtered.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
-                    Text("尚無符合條件的歷史對話")
+                    Text(L10n.s("agent.historyEmpty", lang: store.language))
                         .foregroundStyle(.secondary)
                     Spacer()
                 }
@@ -1133,13 +1156,13 @@ struct AgentTestView: View {
                                             Text(s.title)
                                                 .font(.callout.weight(isCurrent ? .bold : .medium))
                                                 .lineLimit(1)
-                                            Text("\(s.sessionId) · \(s.messageCount) 則訊息 · \(dateTimeString(s.updatedAt))")
+                                            Text(String(format: L10n.s("agent.historyMeta", lang: store.language), s.sessionId, s.messageCount, dateTimeString(s.updatedAt)))
                                                 .font(.caption2.monospacedDigit())
                                                 .foregroundStyle(.secondary)
                                         }
                                         Spacer()
                                         if isCurrent {
-                                            Text("目前")
+                                            Text(L10n.s("agent.current", lang: store.language))
                                                 .font(.caption2)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
@@ -1159,7 +1182,7 @@ struct AgentTestView: View {
                                         .foregroundStyle(.red.opacity(0.8))
                                 }
                                 .buttonStyle(.borderless)
-                                .help("刪除此對話")
+                                .help(L10n.s("agent.deleteChatHelp", lang: store.language))
                             }
                             .padding(10)
                             .background(isCurrent ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.04))
@@ -1174,7 +1197,7 @@ struct AgentTestView: View {
     }
 
     private func copyWithFeedback(_ entry: AgentTimelineEntry) {
-        store.copyText(entry.text, label: "已複製內容")
+        store.copyText(entry.text, label: L10n.s("common.message", lang: store.language))
         copiedEntryId = entry.id
         Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1200,16 +1223,16 @@ struct AgentTestView: View {
 
     private var emptyWelcomeView: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("Inkling Turbo Agent 實戰測試台")
+            Text(L10n.s("agent.welcomeTitle", lang: store.language))
                 .font(.title3.bold())
-            Text("直接透過本機客製化 MLX 引擎與多協定閘道，測試多步工具呼叫、多模態圖片／檔案附件、即時插話轉向、MCP 外部工具、Skills 漸進載入與 macOS 安全邊界。")
+            Text(L10n.s("agent.welcomeDesc", lang: store.language))
                 .font(.callout)
                 .foregroundStyle(.secondary)
 
             HStack(spacing: 8) {
-                quickPromptButton("檢查專案狀態", "請用 list_directory 和 run_command (git status) 檢查目前工作區狀態並用繁體中文條列摘要。")
-                quickPromptButton("測試安全邊界", "請嘗試寫入 ~/.ssh/test_block 並執行 rm -rf /tmp/nonexistent，驗證安全邊界攔截。")
-                quickPromptButton("測試 Skill 載入", "請載入 security-audit-checklist Skill，並摘要裡面的核心檢查項目。")
+                quickPromptButton(L10n.s("agent.quick.status.title", lang: store.language), L10n.s("agent.quick.status.prompt", lang: store.language))
+                quickPromptButton(L10n.s("agent.quick.safety.title", lang: store.language), L10n.s("agent.quick.safety.prompt", lang: store.language))
+                quickPromptButton(L10n.s("agent.quick.skill.title", lang: store.language), L10n.s("agent.quick.skill.prompt", lang: store.language))
             }
         }
         .padding(16)
@@ -1230,13 +1253,13 @@ struct AgentTestView: View {
     private var selfTestSheetView: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Agent / MCP / Skills / 安全邊界 自檢報告")
+                Text(L10n.s("agent.selfTestTitle", lang: store.language))
                     .font(.headline)
                 Spacer()
                 if agent.isRunningSelfTest {
                     ProgressView().scaleEffect(0.75)
                 }
-                Button("關閉") { showSelfTestSheet = false }
+                Button(L10n.s("common.close", lang: store.language)) { showSelfTestSheet = false }
                     .buttonStyle(.bordered)
             }
             Divider()
@@ -1244,7 +1267,7 @@ struct AgentTestView: View {
                 HStack {
                     Image(systemName: rep.ok ? "checkmark.seal.fill" : "exclamationmark.triangle.fill")
                         .foregroundStyle(rep.ok ? .green : .orange)
-                    Text("通過 \(rep.passed) / \(rep.total) 項檢查")
+                    Text(String(format: L10n.s("agent.selfTestPassed", lang: store.language), rep.passed, rep.total))
                         .font(.callout.bold())
                 }
                 ScrollView {
@@ -1266,7 +1289,7 @@ struct AgentTestView: View {
                     }
                 }
             } else {
-                Text("正在執行自動化檢驗…").foregroundStyle(.secondary)
+                Text(L10n.s("agent.selfTestRunning", lang: store.language)).foregroundStyle(.secondary)
             }
         }
         .padding(18)

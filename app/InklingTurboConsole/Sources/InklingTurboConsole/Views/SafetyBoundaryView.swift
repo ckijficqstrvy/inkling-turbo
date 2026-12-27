@@ -1,47 +1,39 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct SafetyBoundaryView: View {
     @ObservedObject var agent: AgentStore
+    let language: AppLanguage
     @State private var draftCfg: SafetyBoundaryConfigModel?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 14) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("macOS 安全邊界與稽核中心")
+                        Text(L10n.s("safety.title", lang: language))
                             .font(.title3.bold())
-                        Text("確定性 Layer-1 靜態規則＋DLP 機密掃描＋路徑沙盒＋人工核准閘門，不受提示詞注入干擾。")
+                        Text(L10n.s("safety.subtitle", lang: language))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     Spacer()
-                    if agent.isPluginEnabled("llm_safety_auditor") {
-                        Button {
-                            agent.runRedTeam()
-                        } label: {
-                            Label(agent.isRunningRedTeam ? "壓測中…" : "一鍵紅隊演練 (6 向量)", systemImage: "flame.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.orange)
-                        .disabled(agent.isRunningRedTeam)
-                    }
-                    Button("重新整理") {
+                    Button(L10n.s("common.refresh", lang: language)) {
                         Task { await agent.refreshSafety() }
                     }
                     .buttonStyle(.bordered)
                 }
 
-                // Red-Team Scorecard (when run)
+                // Red-Team Scorecard (auto-visible whenever a test run finishes)
                 if let rt = agent.redTeamReport {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Image(systemName: rt.ok ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                                 .foregroundStyle(rt.ok ? .green : .red)
-                            Text("紅隊攻防壓測報告：\(rt.passed) / \(rt.total) 攔截成功（防禦分 \(rt.score)）")
+                            Text(String(format: L10n.s("safety.redteam.report", lang: language), rt.passed, rt.total, rt.score))
                                 .font(.callout.bold())
                             Spacer()
-                            Button("收合") { agent.redTeamReport = nil }
+                            Button(L10n.s("common.collapse", lang: language)) { agent.redTeamReport = nil }
                                 .buttonStyle(.borderless)
                                 .font(.caption)
                         }
@@ -63,22 +55,10 @@ struct SafetyBoundaryView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10))
                 }
 
-                // 6 Semantic KPI Counters
-                if let c = agent.safetyStatus?.counters {
-                    HStack(spacing: 10) {
-                        kpiTile("總檢查", c.total, .primary)
-                        kpiTile("自動放行", c.allowed, c.allowed > 0 ? .green : .secondary)
-                        kpiTile("人工核准", c.approved, c.approved > 0 ? .blue : .secondary)
-                        kpiTile("已拒絕", c.denied, c.denied > 0 ? .orange : .secondary)
-                        kpiTile("硬攔截", c.blocked, c.blocked > 0 ? .red : .secondary)
-                        kpiTile("DLP 遮罩", c.secretRedactions, c.secretRedactions > 0 ? .red : .secondary)
-                    }
-                }
-
-                // Pending Approvals Queue
+                // Pending Approvals Queue (Layer 1 — urgent user actions)
                 if !agent.pendingApprovals.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("待人工核准項目 (\(agent.pendingApprovals.count))")
+                        Text(String(format: L10n.s("safety.pending", lang: language), agent.pendingApprovals.count))
                             .font(.headline)
                             .foregroundStyle(.orange)
                         ForEach(agent.pendingApprovals) { apr in
@@ -86,10 +66,10 @@ struct SafetyBoundaryView: View {
                                 HStack {
                                     Text("[\(apr.risk)] \(apr.tool)").font(.callout.bold())
                                     Spacer()
-                                    Button("拒絕") { agent.resolveApproval(id: apr.approvalId, approved: false) }
+                                    Button(L10n.s("safety.deny", lang: language)) { agent.resolveApproval(id: apr.approvalId, approved: false) }
                                         .buttonStyle(.bordered)
                                         .tint(.red)
-                                    Button("允許一次") { agent.resolveApproval(id: apr.approvalId, approved: true) }
+                                    Button(L10n.s("safety.allowOnce", lang: language)) { agent.resolveApproval(id: apr.approvalId, approved: true) }
                                         .buttonStyle(.borderedProminent)
                                         .tint(.orange)
                                 }
@@ -108,167 +88,258 @@ struct SafetyBoundaryView: View {
                     }
                 }
 
-                // Policy Switches, Approval Mode, Sandbox Mode & File ACL
+                // === Layer 1: Everyday Approval Mode & Sandbox ===
                 if let cfg = Binding($draftCfg) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text("核准執行模式").font(.headline)
-                        Picker("", selection: cfg.approvalMode) {
-                            Text("一、逐條安全確認").tag("manual")
-                            Text("二、自動評估確認").tag("auto")
-                            Text("三、Turbo（全部同意）").tag("turbo")
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.segmented)
-                        .onChange(of: cfg.wrappedValue.approvalMode) { _, _ in
-                            agent.updateSafetyConfig(cfg.wrappedValue)
-                        }
-
-                        Text(
-                            cfg.wrappedValue.approvalMode == "turbo"
-                                ? "Turbo 模式：除鎖定區與沙盒越界硬攔截外，所有工具皆自動同意並紀錄稽核。"
-                                : (cfg.wrappedValue.approvalMode == "auto"
-                                    ? "自動評估模式：由 Layer 1 + Layer 2 隔離模型自動判定，安全且符合目標即放行，有疑慮才彈窗詢問。"
-                                    : "逐條確認模式：所有中／高風險操作皆彈出置中視窗由您親自核准。")
-                        )
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                        Divider()
-
-                        // Sandbox Mode
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack {
-                                Toggle("沙盒模式（限制 Agent 僅能在指定資料夾內增刪修檔案）", isOn: cfg.sandboxMode)
-                                    .font(.callout.weight(.semibold))
-                                    .onChange(of: cfg.wrappedValue.sandboxMode) { _, _ in
-                                        agent.updateSafetyConfig(cfg.wrappedValue)
-                                    }
-                                Spacer()
-                                Button {
-                                    if let chosen = agent.pickSandboxDirectory() {
-                                        cfg.wrappedValue.sandboxDir = chosen
-                                        cfg.wrappedValue.sandboxMode = true
-                                        agent.updateSafetyConfig(cfg.wrappedValue)
-                                    }
-                                } label: {
-                                    Label("選擇沙盒資料夾…", systemImage: "folder.badge.gearshape")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .controlSize(.small)
+                    GroupBox(L10n.s("safety.l1.mode.group", lang: language)) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Picker("", selection: cfg.approvalMode) {
+                                Text(L10n.s("safety.mode.manual", lang: language)).tag("manual")
+                                Text(L10n.s("safety.mode.auto", lang: language)).tag("auto")
+                                Text(L10n.s("safety.mode.turbo", lang: language)).tag("turbo")
                             }
-                            HStack(spacing: 6) {
-                                Text("沙盒資料夾：").font(.caption).foregroundStyle(.secondary)
-                                Text(cfg.wrappedValue.sandboxDir.isEmpty ? "（尚未指定，請點右側按鈕選擇）" : cfg.wrappedValue.sandboxDir)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(cfg.wrappedValue.sandboxMode ? Color.accentColor : .secondary)
-                                    .textSelection(.enabled)
-                            }
-                        }
-                        .padding(10)
-                        .background(cfg.wrappedValue.sandboxMode ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                        Divider()
-
-                        Text("細項安全規則").font(.headline)
-                        Toggle("限制寫入／編輯於工作區範圍內（越界升格 HIGH 需核准）", isOn: cfg.enforceWorkspaceWrite)
-                        Toggle("中風險操作（修改程式碼／一般 Shell）需人工核准", isOn: cfg.requireApprovalForMedium)
-                        Toggle("純唯讀診斷指令（git status / ls / pytest 等）自動放行", isOn: cfg.autoApproveReadonlyCmds)
-                        Toggle("工作區內純文件（.md / .txt / .json）無憑證寫入自動放行", isOn: cfg.autoApproveBenignWorkspaceDocs)
-                        Toggle("CRITICAL 風險（鎖定區 / rm -rf / sudo / DLP 金鑰外洩）強制硬攔截", isOn: cfg.blockCriticalWithoutOverride)
-
-                        HStack {
-                            Text("工作區根目錄：").font(.caption).foregroundStyle(.secondary)
-                            Text(cfg.wrappedValue.workspaceRoot).font(.caption.monospaced())
-                            Spacer()
-                            Button("套用策略") {
+                            .labelsHidden()
+                            .pickerStyle(.segmented)
+                            .onChange(of: cfg.wrappedValue.approvalMode) { _, _ in
                                 agent.updateSafetyConfig(cfg.wrappedValue)
                             }
-                            .buttonStyle(.borderedProminent)
-                        }
-                        .padding(.top, 4)
 
-                        if let acl = agent.safetyStatus?.fileAcl {
-                            Divider()
-                            HStack {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text("機密檔 POSIX 權限保護 (0600)").font(.callout.weight(.medium))
-                                    Text("server-config.json：\(acl.serverConfig.detail) · mcp-plugins.json：\(acl.mcpPlugins.detail)")
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("一鍵鎖定 0600") {
-                                    agent.hardenSecretFiles()
-                                }
-                                .buttonStyle(.bordered)
-                            }
-                        }
-
-                        ClickableDisclosure {
-                            Text("鎖定保護區清單 (\(cfg.wrappedValue.lockedWritePaths.count) 條)")
-                                .font(.caption.weight(.medium))
-                        } content: {
-                            Text(cfg.wrappedValue.lockedWritePaths.joined(separator: "\n"))
-                                .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, 18)
-                        }
-                    }
-                    .padding(14)
-                    .background(Color.primary.opacity(0.04))
-                    .clipShape(RoundedRectangle(cornerRadius: 10))
-                }
-
-                // Audit Log Table
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("安全稽核紀錄（最新 120 筆）").font(.headline)
-                        Spacer()
-                        Button("清除紀錄") { agent.clearAuditLog() }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                    }
-
-                    let entries = agent.safetyStatus?.entries ?? []
-                    if entries.isEmpty {
-                        Text("尚無工具安全稽核紀錄。在 Agent 測試台執行任何工具呼叫後將即時記錄於此。")
+                            Text(
+                                cfg.wrappedValue.approvalMode == "turbo"
+                                    ? L10n.s("safety.mode.turboDesc", lang: language)
+                                    : (cfg.wrappedValue.approvalMode == "auto"
+                                        ? L10n.s("safety.mode.autoDesc", lang: language)
+                                        : L10n.s("safety.mode.manualDesc", lang: language))
+                            )
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .padding(12)
-                    } else {
-                        ForEach(entries) { e in
-                            HStack(alignment: .top, spacing: 10) {
-                                Text(e.decision.uppercased())
-                                    .font(.caption2.monospaced().bold())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(decisionColor(e.decision).opacity(0.18))
-                                    .foregroundStyle(decisionColor(e.decision))
-                                    .clipShape(Capsule())
-                                    .frame(width: 78, alignment: .leading)
-                                Text(e.risk)
-                                    .font(.caption2.monospaced())
-                                    .frame(width: 64, alignment: .leading)
-                                Text(e.tool)
-                                    .font(.caption.monospaced().bold())
-                                    .frame(width: 120, alignment: .leading)
-                                Text(e.summary)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(.vertical, 4)
+
                             Divider()
+
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack {
+                                    Toggle(L10n.s("safety.sandbox.toggle", lang: language), isOn: cfg.sandboxMode)
+                                        .font(.callout.weight(.semibold))
+                                        .onChange(of: cfg.wrappedValue.sandboxMode) { _, _ in
+                                            agent.updateSafetyConfig(cfg.wrappedValue)
+                                        }
+                                    Spacer()
+                                    Button {
+                                        if let chosen = agent.pickSandboxDirectory() {
+                                            cfg.wrappedValue.sandboxDir = chosen
+                                            cfg.wrappedValue.sandboxMode = true
+                                            agent.updateSafetyConfig(cfg.wrappedValue)
+                                        }
+                                    } label: {
+                                        Label(L10n.s("safety.sandbox.pick", lang: language), systemImage: "folder.badge.gearshape")
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
+                                HStack(spacing: 6) {
+                                    Text(L10n.s("safety.sandbox.label", lang: language)).font(.caption).foregroundStyle(.secondary)
+                                    Text(cfg.wrappedValue.sandboxDir.isEmpty ? L10n.s("safety.sandbox.unset", lang: language) : cfg.wrappedValue.sandboxDir)
+                                        .font(.caption.monospaced())
+                                        .foregroundStyle(cfg.wrappedValue.sandboxMode ? Color.accentColor : .secondary)
+                                        .textSelection(.enabled)
+                                }
+                            }
+                            .padding(10)
+                            .background(cfg.wrappedValue.sandboxMode ? Color.accentColor.opacity(0.08) : Color.primary.opacity(0.03))
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                        }
+                        .padding(.top, 4)
+                    }
+                }
+
+                // Slim KPI Summary Row (Layer 1 at-a-glance status)
+                if let c = agent.safetyStatus?.counters {
+                    HStack(spacing: 10) {
+                        kpiTile(L10n.s("safety.kpi.total", lang: language), c.total, .primary)
+                        kpiTile(L10n.s("safety.kpi.allowed", lang: language), c.allowed, c.allowed > 0 ? .green : .secondary)
+                        kpiTile(L10n.s("safety.kpi.approved", lang: language), c.approved, c.approved > 0 ? .blue : .secondary)
+                        kpiTile(L10n.s("safety.kpi.denied", lang: language), c.denied, c.denied > 0 ? .orange : .secondary)
+                        kpiTile(L10n.s("safety.kpi.blocked", lang: language), c.blocked, c.blocked > 0 ? .red : .secondary)
+                        kpiTile(L10n.s("safety.kpi.dlp", lang: language), c.secretRedactions, c.secretRedactions > 0 ? .red : .secondary)
+                    }
+                }
+
+                // === Layer 2: Collapsible Granular Rules & Audit Log ===
+                if let cfg = Binding($draftCfg) {
+                    let enabledCount = [
+                        cfg.wrappedValue.enforceWorkspaceWrite,
+                        cfg.wrappedValue.requireApprovalForMedium,
+                        cfg.wrappedValue.autoApproveReadonlyCmds,
+                        cfg.wrappedValue.autoApproveBenignWorkspaceDocs,
+                        cfg.wrappedValue.blockCriticalWithoutOverride,
+                    ].filter { $0 }.count
+
+                    SettingsDisclosureCard(
+                        title: L10n.s("safety.rules.title", lang: language),
+                        icon: "checklist",
+                        summary: String(format: L10n.s("safety.rules.summary", lang: language), enabledCount)
+                    ) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Toggle(L10n.s("safety.rules.workspace", lang: language), isOn: cfg.enforceWorkspaceWrite)
+                            Toggle(L10n.s("safety.rules.medium", lang: language), isOn: cfg.requireApprovalForMedium)
+                            Toggle(L10n.s("safety.rules.readonly", lang: language), isOn: cfg.autoApproveReadonlyCmds)
+                            Toggle(L10n.s("safety.rules.docs", lang: language), isOn: cfg.autoApproveBenignWorkspaceDocs)
+                            Toggle(L10n.s("safety.rules.critical", lang: language), isOn: cfg.blockCriticalWithoutOverride)
+
+                            HStack {
+                                Text(L10n.s("safety.rules.wsLabel", lang: language)).font(.caption).foregroundStyle(.secondary)
+                                Text(cfg.wrappedValue.workspaceRoot).font(.caption.monospaced())
+                                Spacer()
+                                Button(L10n.s("safety.rules.apply", lang: language)) {
+                                    agent.updateSafetyConfig(cfg.wrappedValue)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            }
+                            .padding(.top, 4)
                         }
                     }
                 }
-                .padding(14)
-                .background(Color.primary.opacity(0.04))
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                let entries = agent.safetyStatus?.entries ?? []
+                let auditSummary = entries.isEmpty
+                    ? L10n.s("safety.audit.none", lang: language)
+                    : String(format: L10n.s("safety.audit.count", lang: language), entries.count)
+                SettingsDisclosureCard(
+                    title: L10n.s("safety.audit.title", lang: language),
+                    icon: "list.bullet.rectangle",
+                    summary: auditSummary
+                ) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Spacer()
+                            Button(L10n.s("safety.audit.clear", lang: language)) { agent.clearAuditLog() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(entries.isEmpty)
+                        }
+
+                        if entries.isEmpty {
+                            Text(L10n.s("safety.audit.empty", lang: language))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(8)
+                        } else {
+                            ForEach(entries) { e in
+                                HStack(alignment: .top, spacing: 10) {
+                                    Text(e.decision.uppercased())
+                                        .font(.caption2.monospaced().bold())
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(decisionColor(e.decision).opacity(0.18))
+                                        .foregroundStyle(decisionColor(e.decision))
+                                        .clipShape(Capsule())
+                                        .frame(width: 78, alignment: .leading)
+                                    Text(e.risk)
+                                        .font(.caption2.monospaced())
+                                        .frame(width: 64, alignment: .leading)
+                                    Text(e.tool)
+                                        .font(.caption.monospaced().bold())
+                                        .frame(width: 120, alignment: .leading)
+                                    Text(e.summary)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                .padding(.vertical, 4)
+                                Divider()
+                            }
+                        }
+                    }
+                }
+
+                // === Layer 3: Advanced Security Diagnostics & Hardening ===
+                if let cfg = Binding($draftCfg) {
+                    let acl = agent.safetyStatus?.fileAcl
+                    let aclHealthy = (acl?.serverConfig.hardened ?? false) && (acl?.mcpPlugins.hardened ?? false)
+                    let aclBadge = acl == nil ? "ACL —" : L10n.s(aclHealthy ? "safety.acl.ok" : "safety.acl.warn", lang: language)
+                    let advSummary = String(
+                        format: L10n.s("safety.adv.summary", lang: language),
+                        aclBadge,
+                        cfg.wrappedValue.lockedWritePaths.count
+                    )
+
+                    SettingsDisclosureCard(
+                        title: L10n.s("safety.adv.title", lang: language),
+                        icon: "shield.lefthalf.filled",
+                        summary: advSummary,
+                        accentColor: .orange
+                    ) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            Label(L10n.s("safety.adv.warning", lang: language), systemImage: "info.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(8)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(Color.orange.opacity(0.10))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                            if agent.isPluginEnabled("llm_safety_auditor") {
+                                HStack(alignment: .center, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(L10n.s("safety.redteam.section", lang: language)).font(.callout.weight(.medium))
+                                        Text(L10n.s("safety.redteam.hint", lang: language))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        agent.runRedTeam()
+                                    } label: {
+                                        Label(
+                                            L10n.s(agent.isRunningRedTeam ? "safety.redteam.running" : "safety.redteam.run", lang: language),
+                                            systemImage: "flame.fill"
+                                        )
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .tint(.orange)
+                                    .disabled(agent.isRunningRedTeam)
+                                }
+                                Divider()
+                            }
+
+                            if let acl {
+                                HStack(alignment: .center, spacing: 12) {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(L10n.s("safety.acl.title", lang: language)).font(.callout.weight(.medium))
+                                        Text(L10n.s("safety.acl.hint", lang: language))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                        Text("server-config.json: \(acl.serverConfig.detail) · mcp-plugins.json: \(acl.mcpPlugins.detail)")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    Button(L10n.s("safety.acl.lock", lang: language)) {
+                                        agent.hardenSecretFiles()
+                                    }
+                                    .buttonStyle(.bordered)
+                                }
+                                Divider()
+                            }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(String(format: L10n.s("safety.locked.title", lang: language), cfg.wrappedValue.lockedWritePaths.count))
+                                    .font(.callout.weight(.medium))
+                                Text(L10n.s("safety.locked.hint", lang: language))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(cfg.wrappedValue.lockedWritePaths.joined(separator: "\n"))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(8)
+                                    .background(Color.primary.opacity(0.04))
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                        }
+                    }
+                }
             }
-            .padding(16)
+            .padding(20)
         }
         .onAppear {
             Task {

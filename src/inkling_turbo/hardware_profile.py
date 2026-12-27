@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Hardware auto-detection and dynamic memory/concurrency budget scaling for Apple Silicon.
 
 Automatically scales KV Pool size, MLX buffer cache limit, max batch size, chunked prefill

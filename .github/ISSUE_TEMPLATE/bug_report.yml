@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a crash, accuracy regression, performance issue, or UI bug in Inkling-Turbo.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Concise description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: input
+    id: mac-model
+    attributes:
+      label: Mac Model & Chip
+      placeholder: "e.g., MacBook Pro (M5, 10-core GPU) or Mac Studio (M2 Ultra)"
+    validations:
+      required: true
+  - type: input
+    id: ram
+    attributes:
+      label: Unified Memory (RAM)
+      placeholder: "e.g., 24 GB / 64 GB / 128 GB / 256 GB"
+    validations:
+      required: true
+  - type: input
+    id: macos-version
+    attributes:
+      label: macOS Version
+      placeholder: "e.g., macOS 27.3 / macOS 15.x"
+    validations:
+      required: true
+  - type: input
+    id: mlx-version
+    attributes:
+      label: MLX & Python Version
+      placeholder: "e.g., mlx 0.32.5, mlx-lm 0.32.2, Python 3.12.x"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Serving Mode & Model
+      options:
+        - solo_turbo (mix18 + Draft v4)
+        - solo_turbo (other target/draft model)
+        - multi_user (Paged k8v4)
+        - macOS Console App UI
+        - CLI / Benchmark / Colab script
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps & Logs
+      description: Commands, relevant config flags (redact any API keys!), and error output.
+    validations:
+      required: true

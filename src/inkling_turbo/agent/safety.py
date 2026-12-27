@@ -1,10 +1,12 @@
+# SPDX-License-Identifier: Apache-2.0
 """macOS / Unix Deterministic Safety Boundary & Approval Gate for Inkling Turbo Agent.
 
 Protects the host Mac before executing Agent or MCP tool calls:
 - Layer 1 Deterministic Static Analyzer (<1 ms, immune to Prompt Injection):
   * Universal DLP scan on all tool arguments (blocks/flags API keys, private keys, JWTs).
   * Path sandbox boundary: restricts mutations to workspace_root and blocks locked zones
-    (~/work, ~/dev/chronos, ~/Archive, ~/Backups, ~/Documents/Personal, ~/.ssh, ~/.aws, /System, /etc, etc.).
+    (~/Archive, ~/Backups, ~/Documents/Personal, ~/.ssh, ~/.aws, /System, /etc, etc.),
+    plus any user-configured entries via config/safety.json or INKLING_LOCKED_PATHS.
   * macOS/Unix shell command rules: blocks destructive ops (`rm -rf`, `sudo`, `diskutil`, `launchctl`,
     `curl | sh`, `osascript`, `chmod 777`, `git push --force`, etc.).
   * Read-only fast-path for pure diagnostic commands and benign workspace doc writes.
@@ -37,14 +39,30 @@ DEFAULT_LOCKED_WRITE_PATHS: list[str] = [
     "~/.aws",
     "~/.gnupg",
     "~/.config",
-    "~/work",
-    "~/reflect-workspace",
-    "~/dev/chronos",
     "~/Archive",
     "~/Backups",
     "~/Documents/Personal",
-    "~/Documents/GenOffice",
 ]
+
+
+def _extra_locked_paths_from_env() -> list[str]:
+    """Read optional extra locked directories from INKLING_LOCKED_PATHS (comma or ':' separated)."""
+    raw = os.environ.get("INKLING_LOCKED_PATHS", "").strip()
+    if not raw:
+        return []
+    parts = [p.strip() for p in re.split(r"[,:" + re.escape(os.pathsep) + r"]", raw) if p.strip()]
+    return parts
+
+
+def _merge_locked_paths(base: list[str], extra: list[str]) -> list[str]:
+    seen: set[str] = set()
+    merged: list[str] = []
+    for item in (*base, *extra):
+        norm = str(item).strip()
+        if norm and norm not in seen:
+            seen.add(norm)
+            merged.append(norm)
+    return merged
 
 DEFAULT_SENSITIVE_READ_PATTERNS: tuple[str, ...] = (
     "/.ssh/",
@@ -199,7 +217,9 @@ class SafetyBoundaryConfig:
     auto_approve_readonly_cmds: bool = True
     auto_approve_benign_workspace_docs: bool = True
     block_critical_without_override: bool = True
-    locked_write_paths: list[str] = field(default_factory=lambda: list(DEFAULT_LOCKED_WRITE_PATHS))
+    locked_write_paths: list[str] = field(
+        default_factory=lambda: _merge_locked_paths(DEFAULT_LOCKED_WRITE_PATHS, _extra_locked_paths_from_env())
+    )
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -223,7 +243,10 @@ class SafetyBoundaryConfig:
             auto_approve_readonly_cmds=bool(data.get("auto_approve_readonly_cmds", True)),
             auto_approve_benign_workspace_docs=bool(data.get("auto_approve_benign_workspace_docs", True)),
             block_critical_without_override=bool(data.get("block_critical_without_override", True)),
-            locked_write_paths=[str(p) for p in locked if str(p).strip()],
+            locked_write_paths=_merge_locked_paths(
+                [str(p) for p in locked if str(p).strip()],
+                _extra_locked_paths_from_env(),
+            ),
         )
 
 

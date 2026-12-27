@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Three-stage Google Colab (G4 96GB / A100 / L4) DFlash 2 zh-TW distillation orchestrator.
 
 Stages:

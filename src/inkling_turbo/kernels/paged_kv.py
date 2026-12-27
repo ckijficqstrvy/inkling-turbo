@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Zero-copy batched & 64-token paged Metal 4 kernels for continuous batching.
 
 All in-place pool-write kernels run strictly serialized on the single GPU scheduler

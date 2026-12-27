@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Inkling-2-Mini channel parser, tool dialect, thinking normalization, and SSRF sanitization."""
 
 from __future__ import annotations
@@ -155,7 +156,7 @@ def _budget_to_effort(tokens: Any) -> Optional[str]:
 def extract_request_thinking(
     req_obj: dict[str, Any], header_effort: Optional[str] = None
 ) -> tuple[str | float | None, Optional[int]]:
-    """Extract (explicit_effort, explicit_budget_tokens) across OpenAI/Anthropic/Ollama/Magpie."""
+    """Extract (explicit_effort, explicit_budget_tokens) across OpenAI/Anthropic/Ollama-compatible clients (including Magpie)."""
     if not isinstance(req_obj, dict):
         eff = normalize_thinking_level(header_effort, None) if header_effort else None
         return eff, None

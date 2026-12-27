@@ -1,17 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
 import SwiftUI
 
 struct ObservabilityView: View {
     @ObservedObject var store: ConsoleStore
     @State private var selectedReqId: String?
+    private var lang: AppLanguage { store.language }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("可觀測性與即時遙測")
+                        Text(L10n.s("obs.title", lang: lang))
                             .font(.title2.bold())
-                        Text("即時監控 Metal 4 顯存、Prefill / Decode 吞吐量、DFlash 2 接受率與跨協定呼叫追蹤")
+                        Text(L10n.s("obs.subtitle", lang: lang))
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -22,7 +24,7 @@ struct ObservabilityView: View {
                             await store.refreshRequests()
                         }
                     } label: {
-                        Label("立即更新", systemImage: "arrow.clockwise")
+                        Label(L10n.s("obs.refreshNow", lang: lang), systemImage: "arrow.clockwise")
                     }
                     .buttonStyle(.bordered)
                 }
@@ -60,58 +62,58 @@ struct ObservabilityView: View {
         let activeMetal = h?.activeMetalGib ?? 0.0
         let peakMetal = h?.peakMetalGib ?? 0.0
 
-        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 205), spacing: 12)], spacing: 12) {
+        return LazyVGrid(columns: [GridItem(.adaptive(minimum: 220), spacing: 12)], spacing: 12) {
             kpiCard(
-                title: "引擎相位與即時活動",
+                title: L10n.s("obs.phase.title", lang: lang),
                 value: phaseTitle(eng: eng, health: h),
                 sub: h?.activeRequest != nil
-                    ? "生成中 \(h!.activeRequest!.generatedTokens) tok (\(h!.activeRequest!.id))"
-                    : "累計請求 \(st?.totalRequests ?? 0) · 錯誤 \(st?.errorCount ?? 0)",
+                    ? String(format: L10n.s("obs.phase.gen", lang: lang), h!.activeRequest!.generatedTokens, h!.activeRequest!.id)
+                    : String(format: L10n.s("obs.phase.total", lang: lang), st?.totalRequests ?? 0, st?.errorCount ?? 0),
                 tint: (h?.busy ?? false) ? .orange : (eng?.state == "running" ? .green : .secondary)
             )
             kpiCard(
-                title: "Metal 4 GPU 記憶體",
+                title: L10n.s("obs.mem.title", lang: lang),
                 value: String(format: "%.2f GiB", activeMetal),
                 sub: (h?.visionGib ?? 0.0) > 0.0
-                    ? String(format: "峰值 %.2f GiB · 權重 %.2f+%.2f+%.2f GiB", peakMetal, h?.weightsGib ?? 0.0, h?.draftGib ?? 0.0, h?.visionGib ?? 0.0)
-                    : String(format: "峰值 %.2f GiB · 權重 %.2f+%.2f GiB", peakMetal, h?.weightsGib ?? 0.0, h?.draftGib ?? 0.0),
+                    ? String(format: L10n.s("obs.mem.subVision", lang: lang), peakMetal, h?.weightsGib ?? 0.0, h?.draftGib ?? 0.0, h?.visionGib ?? 0.0)
+                    : String(format: L10n.s("obs.mem.sub", lang: lang), peakMetal, h?.weightsGib ?? 0.0, h?.draftGib ?? 0.0),
                 tint: activeMetal > totalRam * 0.78 ? .orange : .blue
             )
             kpiCard(
-                title: "系統統一記憶體 / 負載",
+                title: L10n.s("obs.sys.title", lang: lang),
                 value: String(format: "%.1f%%", hw?.ramPct ?? 0.0),
                 sub: String(format: "%.1f / %.0f GiB · Load %.2f", hw?.ramUsedGb ?? 0.0, totalRam, hw?.load1m ?? 0.0),
                 tint: (hw?.ramPct ?? 0) > 85 ? .red : .teal
             )
             kpiCard(
-                title: "Decode 出字速度",
+                title: L10n.s("obs.decode.title", lang: lang),
                 value: String(format: "%.1f tok/s", st?.lastDecodeTps ?? 0.0),
-                sub: String(format: "平均 %.1f tok/s · 總生成 %d tok", st?.avgDecodeTps ?? 0.0, st?.totalCompletionTokens ?? 0),
+                sub: String(format: L10n.s("obs.decode.sub", lang: lang), st?.avgDecodeTps ?? 0.0, st?.totalCompletionTokens ?? 0),
                 tint: .green
             )
             kpiCard(
-                title: "Prefill 與首字延遲",
+                title: L10n.s("obs.prefill.title", lang: lang),
                 value: String(format: "%.1f p/s", st?.lastPrefillTps ?? 0.0),
-                sub: String(format: "TTFT %.0f ms (均 %.0f ms)", st?.lastTtftMs ?? 0.0, st?.avgTtftMs ?? 0.0),
+                sub: String(format: L10n.s("obs.prefill.sub", lang: lang), st?.lastTtftMs ?? 0.0, st?.avgTtftMs ?? 0.0),
                 tint: .purple
             )
             kpiCard(
-                title: "DFlash 2 平均接受 (τ)",
+                title: L10n.s("obs.draft.title", lang: lang),
                 value: String(format: "%.2f tok/step", st?.avgMeanAcceptLen ?? 0.0),
-                sub: String(format: "最近接受率 %.1f%% · 1-tok退回 %d", (st?.lastAcceptRate ?? 0.0) * 100.0, st?.fallback1TokTokens ?? 0),
+                sub: String(format: L10n.s("obs.draft.sub", lang: lang), (st?.lastAcceptRate ?? 0.0) * 100.0, st?.fallback1TokTokens ?? 0),
                 tint: .indigo
             )
             if let sc = h?.scheduler {
                 let isMulti = (sc.servingMode ?? "solo_turbo") == "multi_user"
                 let utilPct = (sc.kvPoolUtilization ?? 0.0) * 100.0
                 kpiCard(
-                    title: isMulti ? "多人併發排程器（Multi-User）" : "推論排程模式（Solo Turbo）",
+                    title: L10n.s(isMulti ? "obs.sched.multi" : "obs.sched.solo", lang: lang),
                     value: isMulti
                         ? "Batch \(sc.activeBatch ?? 0)/\(sc.maxBatchSize ?? 1) · Q \(sc.queueDepth ?? 0)"
-                        : "單人極速 (B=1)",
+                        : L10n.s("obs.sched.soloVal", lang: lang),
                     sub: isMulti
-                        ? String(format: "KV池 %.0f%% · 去重省 %d · 取消 %d · 搶佔 %d", utilPct, sc.singleFlightSavesTotal ?? 0, sc.cancelledTotal ?? 0, sc.preemptionsTotal ?? 0)
-                        : String(format: "排隊 %d · 取消 %d", sc.queueDepth ?? 0, sc.cancelledTotal ?? 0),
+                        ? String(format: L10n.s("obs.sched.multiSub", lang: lang), utilPct, sc.singleFlightSavesTotal ?? 0, sc.cancelledTotal ?? 0, sc.preemptionsTotal ?? 0)
+                        : String(format: L10n.s("obs.sched.soloSub", lang: lang), sc.queueDepth ?? 0, sc.cancelledTotal ?? 0),
                     tint: isMulti ? .mint : .blue
                 )
             }
@@ -123,26 +125,27 @@ struct ObservabilityView: View {
         let hits = pc?.hits ?? 0
         let totalLookups = hits + (pc?.misses ?? 0)
         let rate = totalLookups > 0 ? (Double(hits) / Double(totalLookups) * 100.0) : 0.0
-        let memText = String(format: "%.2f / %.1f GiB · 省 %d tok", pc?.memoryGib ?? 0.0, pc?.maxGib ?? 2.0, pc?.savedTokens ?? 0)
+        let memText = String(format: L10n.s("obs.prefix.mem", lang: lang), pc?.memoryGib ?? 0.0, pc?.maxGib ?? 2.0, pc?.savedTokens ?? 0)
         return VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Prefix KV 前綴快取").font(.caption).foregroundStyle(.secondary)
+                Text(L10n.s("obs.prefix.title", lang: lang)).font(.caption).foregroundStyle(.secondary)
                 Spacer()
                 if eng?.state == "running" && (pc?.enabled ?? false) {
-                    Button("清除快取") {
+                    Button(L10n.s("obs.prefix.clear", lang: lang)) {
                         store.clearPrefixCache()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                 }
             }
-            Text(String(format: "%.0f%% (%d 命中)", rate, hits))
+            Text(String(format: L10n.s("obs.prefix.rate", lang: lang), rate, hits))
                 .font(.title3.bold().monospacedDigit())
                 .foregroundStyle((pc?.enabled ?? true) ? .cyan : .secondary)
             Text(memText)
                 .font(.caption2.monospacedDigit())
                 .foregroundStyle(.secondary)
-                .lineLimit(1)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -152,8 +155,8 @@ struct ObservabilityView: View {
     }
 
     private func phaseTitle(eng: EngineStatus?, health: EngineHealth?) -> String {
-        guard let eng else { return "未連線" }
-        if eng.state == "stopped" { return "IDLE · 已停止" }
+        guard let eng else { return L10n.s("obs.phase.offline", lang: lang) }
+        if eng.state == "stopped" { return L10n.s("obs.phase.stopped", lang: lang) }
         if eng.state == "starting" { return "LOADING" }
         return (health?.currentPhase ?? "idle").uppercased()
     }
@@ -162,7 +165,11 @@ struct ObservabilityView: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(title).font(.caption).foregroundStyle(.secondary)
             Text(value).font(.title3.bold().monospacedDigit()).foregroundStyle(tint)
-            Text(sub).font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+            Text(sub)
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(12)
@@ -176,14 +183,18 @@ struct ObservabilityView: View {
         let tpsVals = series.map(\.decodeTps)
         let memVals = series.map(\.activeMetalGib)
         return HStack(spacing: 12) {
-            sparklineCard(title: "Decode 吞吐趨勢 (tok/s)", values: tpsVals, color: .green, unit: "tok/s")
-            sparklineCard(title: "Metal Active 記憶體 (GiB)", values: memVals, color: .blue, unit: "GiB")
+            sparklineCard(title: L10n.s("obs.chart.tps", lang: lang), values: tpsVals, color: .green, unit: "tok/s")
+            sparklineCard(title: L10n.s("obs.chart.mem", lang: lang), values: memVals, color: .blue, unit: "GiB")
         }
     }
 
     private func sparklineCard(title: String, values: [Double], color: Color, unit: String) -> some View {
         let latest = values.last ?? 0.0
-        let maxV = max(values.max() ?? 1.0, 0.01)
+        let rawMin = values.min() ?? 0.0
+        let rawMax = values.max() ?? 1.0
+        let span = max(rawMax - rawMin, max(rawMax * 0.12, 0.01))
+        let lo = max(0.0, rawMin - span * 0.15)
+        let hi = max(lo + 0.01, rawMax + span * 0.15)
         return GroupBox {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
@@ -201,7 +212,8 @@ struct ObservabilityView: View {
                     var fill = Path()
                     for (idx, v) in values.enumerated() {
                         let x = w * CGFloat(idx) / CGFloat(values.count - 1)
-                        let y = h - (CGFloat(v / maxV) * (h - 8)) - 4
+                        let norm = (v - lo) / (hi - lo)
+                        let y = h - (CGFloat(max(0.0, min(1.0, norm))) * (h - 8)) - 4
                         if idx == 0 {
                             path.move(to: CGPoint(x: x, y: y))
                             fill.move(to: CGPoint(x: x, y: h))
@@ -222,9 +234,9 @@ struct ObservabilityView: View {
     }
 
     private var requestTraceSection: some View {
-        GroupBox("最近外部請求追蹤（Magpie / OpenAI / Anthropic / Ollama · 最近 100 筆）") {
+        GroupBox(L10n.s("obs.traces.title", lang: lang)) {
             if store.requests.isEmpty {
-                Text("尚無請求紀錄。透過 Agent / Magpie 呼叫 :\(store.status?.gateway.port ?? 11435) 後即會即時顯示於此。")
+                Text(String(format: L10n.s("obs.traces.empty", lang: lang), store.status?.gateway.port ?? 11435))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 70)
@@ -247,7 +259,7 @@ struct ObservabilityView: View {
                                     .foregroundStyle(.secondary)
                                 Spacer()
                                 if let cached = item.cachedPromptTokens, cached > 0 {
-                                    Text("KV命中 \(cached)")
+                                    Text(String(format: L10n.s("obs.traces.kvHit", lang: lang), cached))
                                         .font(.caption2.monospaced().bold())
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 2)
@@ -255,7 +267,7 @@ struct ObservabilityView: View {
                                         .foregroundStyle(.cyan)
                                         .clipShape(Capsule())
                                 }
-                                Text("in \(item.promptTokens) / out \(item.completionTokens)")
+                                Text(String(format: "in %d / out %d", item.promptTokens, item.completionTokens))
                                     .font(.caption.monospacedDigit())
                                 Text(String(format: "%.1f tok/s", item.decodeTps))
                                     .font(.caption.monospacedDigit().bold())

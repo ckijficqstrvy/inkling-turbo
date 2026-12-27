@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """MLX implementation of Inkling-2-Mini (`inkling2_loop`, text-only) with Phase 1 fused Metal 4 kernels."""
 
 from __future__ import annotations

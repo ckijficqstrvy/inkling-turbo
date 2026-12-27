@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import AppKit
 import Foundation
 import SwiftUI
@@ -168,7 +169,7 @@ final class AgentStore: ObservableObject {
             await refreshAgentStatus()
             await refreshContextHUD()
         }
-        flash("已停止舊任務並開啟新對話：\(sessionId)")
+        flash(String(format: L10n.s("as.newSession"), sessionId))
     }
 
     func deleteCurrentSession() {
@@ -178,7 +179,7 @@ final class AgentStore: ObservableObject {
             timeline = []
             todos = []
             await refreshAgentStatus()
-            flash("已清除對話紀錄")
+            flash(L10n.s("as.cleared"))
         }
     }
 
@@ -187,9 +188,9 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/agent/undo"),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
                 if obj["ok"] as? Bool == true {
-                    flash("已復原：\(obj["path"] as? String ?? "")")
+                    flash(String(format: L10n.s("as.undone"), obj["path"] as? String ?? ""))
                 } else {
-                    flash(obj["error"] as? String ?? "無法復原")
+                    flash(obj["error"] as? String ?? L10n.s("as.undoFail"))
                 }
             }
             await refreshAgentStatus()
@@ -204,7 +205,7 @@ final class AgentStore: ObservableObject {
                 todos = []
             }
             await refreshAgentStatus()
-            flash("已刪除對話")
+            flash(L10n.s("as.deleted"))
         }
     }
 
@@ -215,9 +216,9 @@ final class AgentStore: ObservableObject {
         panel.canChooseFiles = true
         if imagesOnly {
             panel.allowedContentTypes = [.png, .jpeg, .webP, .gif]
-            panel.prompt = "加入圖片"
+            panel.prompt = L10n.s("as.pickImage")
         } else {
-            panel.prompt = "加入檔案"
+            panel.prompt = L10n.s("as.pickFile")
         }
         guard panel.runModal() == .OK else { return }
         let imageExts: Set<String> = ["png", "jpg", "jpeg", "webp", "gif"]
@@ -238,7 +239,7 @@ final class AgentStore: ObservableObject {
                     )
                 )
             } else {
-                let text = String(data: data.prefix(262_144), encoding: .utf8) ?? "[二進位檔案，請用工具檢視路徑：\(url.path)]"
+                let text = String(data: data.prefix(262_144), encoding: .utf8) ?? String(format: L10n.s("as.binaryFile"), url.path)
                 pendingAttachments.append(
                     ChatAttachment(
                         kind: "file",
@@ -263,7 +264,7 @@ final class AgentStore: ObservableObject {
         guard !clean.isEmpty || !atts.isEmpty else { return }
         pendingAttachments = []
         queuedPrompts.append(QueuedPromptItem(prompt: clean, attachments: atts))
-        flash("已加入排隊（目前 \(queuedPrompts.count) 筆）")
+        flash(String(format: L10n.s("as.queuedCount"), queuedPrompts.count))
     }
 
     func removeQueuedPrompt(_ id: UUID) {
@@ -275,13 +276,13 @@ final class AgentStore: ObservableObject {
         guard !clean.isEmpty else { return }
         timeline.append(AgentTimelineEntry(role: "steer", text: clean))
         streamRevision &+= 1
-        currentStepText = interruptCurrent ? "強制轉向引導中…" : "已注入引導，等待當前步驟結束…"
+        currentStepText = L10n.s(interruptCurrent ? "as.steerNow" : "as.steerLater")
         Task {
             _ = await postDict(
                 path: "/api/agent/steer",
                 body: ["message": clean, "interrupt_current": interruptCurrent]
             )
-            flash(interruptCurrent ? "已即時插話轉向" : "已注入引導")
+            flash(L10n.s(interruptCurrent ? "as.steeredNow" : "as.steeredLater"))
         }
     }
 
@@ -303,7 +304,7 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/plugins/toggle", body: ["id": id, "enabled": enabled]),
                let resp = try? JSONDecoder().decode(PluginsResponse.self, from: data) {
                 self.plugins = resp.plugins
-                flash(resp.message ?? "已更新外掛狀態")
+                flash(resp.message ?? L10n.s("as.pluginUpdated"))
             }
         }
     }
@@ -340,14 +341,14 @@ final class AgentStore: ObservableObject {
             pendingAttachments.append(
                 ChatAttachment(
                     kind: "image",
-                    name: "截圖-\(DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)).png",
+                    name: String(format: L10n.s("as.screenshotName"), DateFormatter.localizedString(from: Date(), dateStyle: .none, timeStyle: .medium)),
                     path: tmpPath,
                     sizeBytes: data.count,
                     dataUrl: "data:image/png;base64,\(b64)",
                     textContent: nil
                 )
             )
-            flash("已附加互動截圖")
+            flash(L10n.s("as.screenshotAdded"))
         }
     }
 
@@ -364,14 +365,14 @@ final class AgentStore: ObservableObject {
         pendingAttachments.append(
             ChatAttachment(
                 kind: "image",
-                name: "剪貼簿圖片-\(pendingAttachments.count + 1).png",
+                name: String(format: L10n.s("as.clipImageName"), pendingAttachments.count + 1),
                 path: "clipboard",
                 sizeBytes: data.count,
                 dataUrl: "data:image/png;base64,\(b64)",
                 textContent: nil
             )
         )
-        flash("已從剪貼簿貼上圖片附件")
+        flash(L10n.s("as.clipImageAdded"))
         return true
     }
 
@@ -382,13 +383,13 @@ final class AgentStore: ObservableObject {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   obj["ok"] as? Bool == true,
                   let newSid = obj["session_id"] as? String else {
-                flash("分叉對話失敗")
+                flash(L10n.s("as.forkFail"))
                 return
             }
             await refreshAgentStatus()
             await loadSession(newSid)
             await refreshContextHUD()
-            flash("已建立分叉對話：\(newSid)")
+            flash(String(format: L10n.s("as.forked"), newSid))
         }
     }
 
@@ -399,12 +400,12 @@ final class AgentStore: ObservableObject {
             defer { self.isRunningRedTeam = false }
             guard let data = await postDict(path: "/api/safety/redteam", longRunning: true),
                   let rep = try? JSONDecoder().decode(RedTeamReport.self, from: data) else {
-                flash("紅隊壓測失敗")
+                flash(L10n.s("as.rtFail"))
                 return
             }
             self.redTeamReport = rep
             await refreshSafety()
-            flash("紅隊演練完成：\(rep.passed)/\(rep.total) 攔截（\(rep.score) 分）")
+            flash(String(format: L10n.s("as.rtDone"), rep.passed, rep.total, rep.score))
         }
     }
 
@@ -423,23 +424,23 @@ final class AgentStore: ObservableObject {
                 longRunning: true
             )
             guard let data else {
-                let msg = "A/B 競技場請求失敗：\(reqErr ?? "連線中斷或逾時")"
+                let msg = String(format: L10n.s("as.arenaReqFail"), reqErr ?? L10n.s("as.arenaConnDrop"))
                 self.arenaError = msg
                 flash(msg)
                 return
             }
             guard let rep = try? JSONDecoder().decode(ArenaCompareReport.self, from: data) else {
                 let raw = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
-                let msg = "A/B 競技場回應解析失敗：\(raw)"
+                let msg = String(format: L10n.s("as.arenaParseFail"), String(raw))
                 self.arenaError = msg
                 flash(msg)
                 return
             }
             self.arenaReport = rep
             if !rep.ok {
-                self.arenaError = rep.error ?? "對決失敗"
+                self.arenaError = rep.error ?? L10n.s("as.arenaFail")
             }
-            flash(rep.ok ? "A/B 競技場對決完成" : (rep.error ?? "對決失敗"))
+            flash(rep.ok ? L10n.s("as.arenaDone") : (rep.error ?? L10n.s("as.arenaFail")))
         }
     }
 
@@ -453,12 +454,12 @@ final class AgentStore: ObservableObject {
             pendingAttachments = []
         }
 
-        let displayPrompt = clean.isEmpty ? "（已附加 \(atts.count) 個檔案／圖片）" : clean
+        let displayPrompt = clean.isEmpty ? String(format: L10n.s("as.attachedCount"), atts.count) : clean
         timeline.append(AgentTimelineEntry(role: "user", text: displayPrompt, attachments: atts))
         timeline.append(AgentTimelineEntry(role: "assistant", text: "", thinking: "", tools: [], isStreaming: true, streamStartDate: Date()))
         let assistantIdx = timeline.count - 1
         isRunning = true
-        currentStepText = "準備中…"
+        currentStepText = L10n.s("as.preparing")
         stepFirstTokDate = nil
         stepEstTokens = 0
         committedTokens = 0
@@ -484,11 +485,11 @@ final class AgentStore: ObservableObject {
                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   obj["ok"] as? Bool == true,
                   let runId = obj["run_id"] as? String else {
-                var errMsg = "無法啟動 Agent（請確認 Daemon 與引擎已就緒）"
+                var errMsg = L10n.s("as.startFail")
                 if let d = await self.postDict(path: "/api/agent/status"),
                    let st = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                    st["busy"] as? Bool == true {
-                    errMsg = "上一個任務仍在背景執行中，請先按「停止」再重試"
+                    errMsg = L10n.s("as.busyError")
                 }
                 self.finishAssistant(at: assistantIdx, error: errMsg)
                 return
@@ -509,7 +510,7 @@ final class AgentStore: ObservableObject {
                 }
             } catch {
                 if !Task.isCancelled {
-                    self.finishAssistant(at: assistantIdx, error: "串流中斷：\(error.localizedDescription)")
+                    self.finishAssistant(at: assistantIdx, error: String(format: L10n.s("as.streamDrop"), error.localizedDescription))
                 }
             }
 
@@ -539,12 +540,12 @@ final class AgentStore: ObservableObject {
             currentStepText = ""
             if let last = timeline.indices.last {
                 timeline[last].isStreaming = false
-                if !timeline[last].text.contains("中止") {
-                    timeline[last].text += "\n\n[已手動中止生成]"
+                if !timeline[last].text.contains(L10n.s("as.abortedTag")) {
+                    timeline[last].text += "\n\n" + L10n.s("as.abortedTag")
                 }
             }
             await refreshAgentStatus()
-            flash("已硬中斷生成")
+            flash(L10n.s("as.abortedToast"))
         }
     }
 
@@ -585,7 +586,7 @@ final class AgentStore: ObservableObject {
             let maxS = evt["max_steps"] as? Int ?? 20
             stepFirstTokDate = nil
             stepEstTokens = 0
-            currentStepText = "步驟 \(step)/\(maxS) · 模型思考中…"
+            currentStepText = String(format: L10n.s("as.stepThinking"), step, maxS)
         case "step_metrics":
             let stepTps = (evt["decode_tps"] as? Double) ?? Double(evt["decode_tps"] as? Int ?? 0)
             let totalTok = (evt["total_completion_tokens"] as? Int) ?? (committedTokens + Int(stepEstTokens))
@@ -613,7 +614,7 @@ final class AgentStore: ObservableObject {
             if let t = evt["text"] as? String {
                 timeline[assistantIdx].text += t
                 timeline[assistantIdx].streamChunkCount += 1
-                currentStepText = "串流回覆中…"
+                currentStepText = L10n.s("as.streaming")
                 updateLiveMetrics(at: assistantIdx, addedText: t)
                 streamRevision &+= 1
             }
@@ -628,7 +629,7 @@ final class AgentStore: ObservableObject {
                let s = String(data: d, encoding: .utf8) {
                 argsStr = s
             }
-            currentStepText = "執行工具：\(tool)…"
+            currentStepText = String(format: L10n.s("as.runningTool"), tool)
             timeline[assistantIdx].tools.append(
                 AgentToolTrace(tool: tool, argsPreview: argsStr, risk: risk, action: action, summary: summary)
             )
@@ -661,7 +662,7 @@ final class AgentStore: ObservableObject {
                 if !self.pendingApprovals.contains(where: { $0.approvalId == apr.approvalId }) {
                     self.pendingApprovals.append(apr)
                 }
-                currentStepText = "等待安全邊界人工核准…"
+                currentStepText = L10n.s("as.waitingApproval")
             }
         case "done":
             if let m = evt["metrics"] as? [String: Any] {
@@ -680,7 +681,7 @@ final class AgentStore: ObservableObject {
             }
             streamRevision &+= 1
         case "error":
-            let msg = evt["message"] as? String ?? "未知錯誤"
+            let msg = evt["message"] as? String ?? L10n.s("as.unknownError")
             timeline[assistantIdx].text += (timeline[assistantIdx].text.isEmpty ? "" : "\n\n") + "⚠️ \(msg)"
             streamRevision &+= 1
         default:
@@ -751,11 +752,11 @@ final class AgentStore: ObservableObject {
             defer { self.isRunningSelfTest = false }
             guard let data = await postDict(path: "/api/agent/selftest", body: ["include_live_llm": includeLiveLLM]),
                   let rep = try? JSONDecoder().decode(SelfTestReport.self, from: data) else {
-                flash("自檢執行失敗")
+                flash(L10n.s("as.selfTestFail"))
                 return
             }
             self.selfTestReport = rep
-            flash("自檢完成：\(rep.passed)/\(rep.total) 通過")
+            flash(String(format: L10n.s("as.selfTestDone"), rep.passed, rep.total))
         }
     }
 
@@ -775,9 +776,9 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/mcp/toggle", body: ["id": id, "enabled": enabled]),
                let resp = try? JSONDecoder().decode(MCPServersResponse.self, from: data) {
                 self.mcpServers = resp.servers
-                flash(resp.message ?? "已更新 MCP")
+                flash(resp.message ?? L10n.s("as.mcpUpdated"))
             } else {
-                flash("連線逾時或 Daemon 未回應")
+                flash(L10n.s("as.daemonTimeout"))
             }
         }
     }
@@ -790,9 +791,9 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/mcp/probe", body: ["id": id]),
                let resp = try? JSONDecoder().decode(MCPServersResponse.self, from: data) {
                 self.mcpServers = resp.servers
-                flash(resp.message ?? "已完成探索")
+                flash(resp.message ?? L10n.s("as.probeDone"))
             } else {
-                flash("探索連線逾時")
+                flash(L10n.s("as.probeTimeout"))
             }
         }
     }
@@ -813,11 +814,11 @@ final class AgentStore: ObservableObject {
                     if let pdata = await postDict(path: "/api/mcp/probe", body: ["id": id]),
                        let presp = try? JSONDecoder().decode(MCPServersResponse.self, from: pdata) {
                         self.mcpServers = presp.servers
-                        flash(presp.message ?? "金鑰已儲存並完成連線")
+                        flash(presp.message ?? L10n.s("as.keySavedConnected"))
                         return
                     }
                 }
-                flash(cleanKey.isEmpty ? "已清除金鑰" : "API Key 已以 0600 權限儲存")
+                flash(L10n.s(cleanKey.isEmpty ? "as.keyCleared" : "as.keySaved0600"))
             }
         }
     }
@@ -827,7 +828,7 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/mcp/delete", body: ["id": id]),
                let resp = try? JSONDecoder().decode(MCPServersResponse.self, from: data) {
                 self.mcpServers = resp.servers
-                flash(resp.message ?? "已刪除 MCP")
+                flash(resp.message ?? L10n.s("as.mcpDeleted"))
             }
         }
     }
@@ -849,7 +850,7 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/mcp/upsert", body: body),
                let resp = try? JSONDecoder().decode(MCPServersResponse.self, from: data) {
                 self.mcpServers = resp.servers
-                flash(resp.message ?? "已儲存 MCP")
+                flash(resp.message ?? L10n.s("as.mcpSaved"))
             }
         }
     }
@@ -867,7 +868,7 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/skills/toggle", body: ["name": name, "enabled": enabled]),
                let resp = try? JSONDecoder().decode(SkillsResponse.self, from: data) {
                 self.skills = resp.skills
-                flash(resp.message ?? "已更新 Skill")
+                flash(resp.message ?? L10n.s("as.skillUpdated"))
             }
         }
     }
@@ -877,7 +878,7 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/skills/create", body: ["name": name, "description": description, "body": body]),
                let resp = try? JSONDecoder().decode(SkillsResponse.self, from: data) {
                 self.skills = resp.skills
-                flash(resp.message ?? "已建立 Skill")
+                flash(resp.message ?? L10n.s("as.skillCreated"))
             }
         }
     }
@@ -887,16 +888,16 @@ final class AgentStore: ObservableObject {
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = true
         panel.canChooseFiles = true
-        panel.prompt = "匯入 Skill"
-        panel.message = "請選擇包含 SKILL.md 的資料夾，或直接選擇 SKILL.md 檔案"
+        panel.prompt = L10n.s("as.importSkill")
+        panel.message = L10n.s("as.importSkillMsg")
         guard panel.runModal() == .OK, let url = panel.url else { return }
         Task {
             if let data = await postDict(path: "/api/skills/import", body: ["source_path": url.path]),
                let resp = try? JSONDecoder().decode(SkillsResponse.self, from: data) {
                 self.skills = resp.skills
-                flash(resp.message ?? "已匯入 Skill")
+                flash(resp.message ?? L10n.s("as.skillImported"))
             } else {
-                flash("匯入 Skill 失敗，請確認背景服務已連線")
+                flash(L10n.s("as.skillImportFail"))
             }
         }
     }
@@ -906,7 +907,7 @@ final class AgentStore: ObservableObject {
             if let data = await postDict(path: "/api/skills/delete", body: ["name": name]),
                let resp = try? JSONDecoder().decode(SkillsResponse.self, from: data) {
                 self.skills = resp.skills
-                flash(resp.message ?? "已刪除 Skill")
+                flash(resp.message ?? L10n.s("as.skillDeleted"))
             }
         }
     }
@@ -936,7 +937,7 @@ final class AgentStore: ObservableObject {
             ]
             _ = await postDict(path: "/api/safety/config", body: body)
             await refreshSafety()
-            flash("安全邊界規則已生效")
+            flash(L10n.s("as.safetySaved"))
         }
     }
 
@@ -944,8 +945,8 @@ final class AgentStore: ObservableObject {
         Task {
             _ = await postDict(path: "/api/safety/config", body: ["approval_mode": mode])
             await refreshSafety()
-            let label = mode == "turbo" ? "Turbo（全部同意）" : (mode == "auto" ? "自動評估確認" : "逐條安全確認")
-            flash("已切換核准模式：\(label)")
+            let label = L10n.s(mode == "turbo" ? "as.mode.turbo" : (mode == "auto" ? "as.mode.auto" : "as.mode.manual"))
+            flash(String(format: L10n.s("as.modeSwitched"), label))
         }
     }
 
@@ -955,7 +956,7 @@ final class AgentStore: ObservableObject {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.allowsMultipleSelection = false
-        panel.prompt = "選為沙盒目錄"
+        panel.prompt = L10n.s("as.pickSandbox")
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
         return url.path
     }
@@ -965,7 +966,7 @@ final class AgentStore: ObservableObject {
             _ = await postDict(path: "/api/safety/approve", body: ["approval_id": id, "approved": approved])
             self.pendingApprovals.removeAll { $0.approvalId == id }
             await refreshSafety()
-            flash(approved ? "已核准執行一次" : "已拒絕此工具呼叫")
+            flash(L10n.s(approved ? "as.apprApproved" : "as.apprDenied"))
         }
     }
 
@@ -973,7 +974,7 @@ final class AgentStore: ObservableObject {
         Task {
             _ = await postDict(path: "/api/safety/audit/clear")
             await refreshSafety()
-            flash("已清除安全稽核紀錄")
+            flash(L10n.s("as.auditCleared"))
         }
     }
 
@@ -981,7 +982,7 @@ final class AgentStore: ObservableObject {
         Task {
             _ = await postDict(path: "/api/safety/harden")
             await refreshSafety()
-            flash("已鎖定機密設定檔為 0600")
+            flash(L10n.s("as.aclHardened"))
         }
     }
 }

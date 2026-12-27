@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Custom Metal 4 kernels for DFlash 2 top-K logit selection and bilinear path decoding."""
 
 from __future__ import annotations

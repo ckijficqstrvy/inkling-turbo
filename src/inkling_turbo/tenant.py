@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Multi-tenant API key authentication, per-user rate/concurrency limits, and Fair Queueing."""
 
 from __future__ import annotations

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Security DLP, POSIX secret file hardening, SSRF URL guard, and persistent safety audit log."""
 from __future__ import annotations
 

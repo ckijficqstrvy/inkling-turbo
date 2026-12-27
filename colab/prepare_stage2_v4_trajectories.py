@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Build strictly decontaminated Stage 2 Draft v4 bilingual + thinking + agent trajectories on Colab.
 
 Produces ``trajectories_train.jsonl`` (and optional ``trajectories_val.jsonl``) with exact

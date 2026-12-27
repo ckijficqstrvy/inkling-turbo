@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Configuration dataclasses for Inkling-2-Mini (inkling2_loop) and runtime options."""
 
 from __future__ import annotations

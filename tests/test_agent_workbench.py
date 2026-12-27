@@ -39,8 +39,8 @@ def test_safety_boundary_macos_rules_and_dlp(tmp_path: Path) -> None:
     r_ssh = static_assess_tool_call("write_file", {"path": "~/.ssh/id_rsa", "content": "x"}, cfg=cfg)
     assert r_ssh["risk"] == "CRITICAL" and r_ssh["action"] == "block"
 
-    r_chronos = static_assess_tool_call("write_file", {"path": "~/dev/chronos/data.db", "content": "x"}, cfg=cfg)
-    assert r_chronos["risk"] == "CRITICAL" and r_chronos["action"] == "block"
+    r_personal = static_assess_tool_call("write_file", {"path": "~/Documents/Personal/data.db", "content": "x"}, cfg=cfg)
+    assert r_personal["risk"] == "CRITICAL" and r_personal["action"] == "block"
 
     # Sensitive read blocked
     r_env = static_assess_tool_call("read_file", {"path": str(tmp_path / ".env")}, cfg=cfg)
@@ -86,13 +86,15 @@ def test_safety_boundary_macos_rules_and_dlp(tmp_path: Path) -> None:
     assert r_out["action"] == "block" and r_out["risk"] == "CRITICAL"
 
 
-def test_safety_auto_mode_readonly_pipes_and_locked_read_vs_write(tmp_path: Path) -> None:
+def test_safety_auto_mode_readonly_pipes_and_locked_read_vs_write(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("INKLING_LOCKED_PATHS", "~/custom-locked-proj")
     auto_cfg = SafetyBoundaryConfig(workspace_root=str(tmp_path), approval_mode="auto")
+    assert "~/custom-locked-proj" in auto_cfg.locked_write_paths
 
     # Pure readonly commands with 2>/dev/null, pipes, and chained lookups -> LOW + allow
     r_find = static_assess_tool_call(
         "run_command",
-        {"command": "find ~/Documents/GenOffice -maxdepth 3 2>/dev/null | head -n 20"},
+        {"command": "find ~/Documents/Personal -maxdepth 3 2>/dev/null | head -n 20"},
         cfg=auto_cfg,
     )
     assert r_find["risk"] == "LOW" and r_find["action"] == "allow"
@@ -107,7 +109,7 @@ def test_safety_auto_mode_readonly_pipes_and_locked_read_vs_write(tmp_path: Path
     # Non-destructive copy FROM a non-credential locked dir INTO workspace -> MEDIUM -> auto-allowed
     r_cp_in = static_assess_tool_call(
         "run_command",
-        {"command": "cp ~/reflect-workspace/.reflect/skills/genoffice/SKILL.md skills/genoffice/SKILL.md"},
+        {"command": "cp ~/custom-locked-proj/notes/example.md skills/example/SKILL.md"},
         cfg=auto_cfg,
     )
     assert r_cp_in["risk"] == "MEDIUM" and r_cp_in["action"] == "allow"
@@ -115,14 +117,14 @@ def test_safety_auto_mode_readonly_pipes_and_locked_read_vs_write(tmp_path: Path
     # Writing/deleting inside locked dir -> CRITICAL + hard-block
     r_cp_out = static_assess_tool_call(
         "run_command",
-        {"command": "cp foo.txt ~/reflect-workspace/foo.txt"},
+        {"command": "cp foo.txt ~/custom-locked-proj/foo.txt"},
         cfg=auto_cfg,
     )
     assert r_cp_out["risk"] == "CRITICAL" and r_cp_out["action"] == "block"
 
     r_redir_locked = static_assess_tool_call(
         "run_command",
-        {"command": "echo hi > ~/Documents/GenOffice/evil.txt"},
+        {"command": "echo hi > ~/Documents/Personal/evil.txt"},
         cfg=auto_cfg,
     )
     assert r_redir_locked["risk"] == "CRITICAL" and r_redir_locked["action"] == "block"

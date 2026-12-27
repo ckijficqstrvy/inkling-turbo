@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Unified Hybrid Paged KV Pool, 64-Token Radix Prefix Tree (0-Copy), and SSD KV Offload.
 
 Tailored specifically for Thinking Machines Lab's Inkling-2-Mini (`inkling2_loop`):

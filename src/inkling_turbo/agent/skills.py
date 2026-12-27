@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Agent Skills (agentskills.io 2026 Open Standard) Progressive-Disclosure Plugin System.
 
 3-Tier Progressive Disclosure (keeps local M5 prompt tokens minimal):

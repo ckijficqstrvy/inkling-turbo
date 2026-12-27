@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """DFlash 2 speculative decoding engine with O(1) rollback for Inkling-2-Mini."""
 
 from __future__ import annotations

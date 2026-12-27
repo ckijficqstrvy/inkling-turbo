@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """High-concurrency asyncio + h11 HTTP/1.1 multi-protocol LLM Gateway.
 
 Replaces the 32-thread ThreadingHTTPServer bottleneck with a single-loop async server

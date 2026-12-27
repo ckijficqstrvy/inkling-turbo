@@ -16,11 +16,14 @@ Prefill tok/s, and exact Paged KV pool usage across:
 
 from __future__ import annotations
 
+import argparse
 import asyncio
 import json
+import shutil
 import socket
 import statistics
 import sys
+import tempfile
 import time
 import urllib.parse
 from pathlib import Path
@@ -351,7 +354,7 @@ async def _run_long_context_calibration(base_url: str, eng: EngineManager) -> li
     return rows
 
 
-def _boot_and_run(cfg_overrides: dict[str, Any], fn) -> tuple[Any, dict[str, Any]]:
+def _boot_and_run(cfg_overrides: dict[str, Any], fn, logs_dir: Optional[Path] = None) -> tuple[Any, dict[str, Any]]:
     eport, gport = _free_port(), _free_port()
     cfg = {
         **default_server_config(),
@@ -373,7 +376,8 @@ def _boot_and_run(cfg_overrides: dict[str, Any], fn) -> tuple[Any, dict[str, Any
         "idle_unload_min": 0,
         **cfg_overrides,
     }
-    tmp_dir = Path("/Users/ethan/dev/_scratch/20261226-sweep")
+    own_tmp = logs_dir is None
+    tmp_dir = Path(logs_dir) if logs_dir is not None else Path(tempfile.mkdtemp(prefix="inkling-sweep-"))
     tmp_dir.mkdir(parents=True, exist_ok=True)
     pool = _BackendConnPool()
     eng = EngineManager(
@@ -411,9 +415,14 @@ def _boot_and_run(cfg_overrides: dict[str, Any], fn) -> tuple[Any, dict[str, Any
     finally:
         gw.stop()
         eng.stop()
+        if own_tmp:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Multi-user concurrency sweep on Apple Silicon.")
+    parser.add_argument("--logs-dir", type=Path, default=None, help="Optional directory for temporary engine logs.")
+    args = parser.parse_args()
     results: dict[str, Any] = {"model": "models/inkling2-mini-mlx-3a-mix18 (8.94 GiB)"}
 
     # 1. Solo Turbo baseline (N=1 with Draft v4 + 64K)
@@ -421,6 +430,7 @@ def main() -> None:
     solo_res, solo_h = _boot_and_run(
         {"serving_mode": "solo_turbo", "draft_mode": "dflash2"},
         lambda url, eng: asyncio.run(_run_burst(url, 1, max_tokens=96)),
+        logs_dir=args.logs_dir,
     )
     results["solo_turbo_n1"] = {**solo_res, "peak_metal_gib": solo_h["peak_metal_gib"]}
     print(

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Fused Metal kernels for MoE routing, softcapped SwiGLU, and route combination."""
 
 from __future__ import annotations

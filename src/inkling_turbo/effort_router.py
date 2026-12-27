@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Zero-dependency, difficulty-aware reasoning-effort router (Route A).
 
 Selects the lowest sufficient Inkling-2-Mini reasoning effort tier
@@ -42,33 +43,40 @@ _CODE_SYNTAX_RE = re.compile(
 )
 _CODING_VERB_RE = re.compile(
     r"(?i)(?:實作|寫一個|撰寫程式|演算法|動態規劃|拓撲排序|編輯距離|時間複雜度|空間複雜度|重構|除錯|修復\s*bug|單元測試"
+    r"|实现|写一个|编写程序|算法|动态规划|拓扑排序|编辑距离|时间复杂度|空间复杂度|重构|调试|修复\s*bug|单元测试"
     r"|write\s+(?:only\s+)?(?:a\s+)?(?:python|typescript|javascript|rust|go|swift|c\+\+|java|sql|bash|shell)\b"
     r"|implement|refactor|debug|algorithm|dynamic\s+programming|topological|edit\s+distance|lru\s*cache|unit\s*test|regex|sql|optimize)"
 )
 _MATH_LOGIC_RE = re.compile(
     r"(?i)(?:證明|推導|求解|聯立方程式|方程式|不等式|機率|貝氏|期望值|排列組合|排列|組合|排法|排成一列|互不相鄰|幾種.*(?:方法|排法|可能|取法)|極值|最大值|最小值|微積分|微分|積分"
     r"|同餘|餘數|中國剩餘|質數|天平|稱重|秤重|至少需要幾次|最少幾次|邏輯謎題|推理題|真假話|排行|順序推理|謎題|甲.{0,40}乙.{0,40}丙"
+    r"|证明|推导|联立方程|方程|概率|贝叶斯|贝氏|排列组合|组合|几种.*(?:方法|排法|可能|取法)|极值|微积分|积分"
+    r"|同余|余数|中国剩余|质数|称重|至少需要几次|最少几次|逻辑谜题|真假话|顺序推理|谜题"
     r"|prove|theorem|bayes|expected\s+value|combinator|permutation|extrema|calculus|derivative|integral|modular|congruence"
     r"|chinese\s+remainder|probability|puzzle|deduce|contradiction)"
 )
 _MATH_EXPR_RE = re.compile(r"(?:[∑∫√∞≠≤≥≡∈∀∃^]|mod\s+\d|\b\d+\s*[=<>≤≥]\s*[a-zA-Z0-9(]|O\([nmk]\s*(?:log|\*|\^|\)))")
 _DESIGN_ANALYSIS_RE = re.compile(
     r"(?i)(?:架構|系統設計|權衡|優缺點|深入分析|根因|為什麼|規劃|策略|設計方案|比較.*差異|評比|風險評估"
+    r"|架构|系统设计|权衡|优缺点|为什么|规划|设计方案|比较.*差异|评比|风险评估"
     r"|architecture|system\s+design|trade-?off|root\s+cause|strategy|benchmark|comprehensive\s+analysis)"
 )
 _STRICT_CONSTRAINT_RE = re.compile(
-    r"(?i)(?:嚴格|只能|不可包含|不得包含|必須包含|必須使用|恰好|不要超過|限\s*\d+\s*字|輸出\s*json|valid\s+json|json\s*schema|strictly)"
+    r"(?i)(?:嚴格|只能|不可包含|不得包含|必須包含|必須使用|恰好|不要超過|限\s*\d+\s*字|輸出\s*json|valid\s+json|json\s*schema|strictly|严格|必须包含|必须使用|不要超过|输出\s*json)"
 )
 _SIMPLE_EXTRACT_RE = re.compile(
     r"(?i)(?:找出|找到|擷取|抽出|只回答|只需要回答|摘要|總結|翻譯|翻成|潤飾|改寫|校對|錯字"
+    r"|提取|总结|翻译|润色|改写|校对|错字"
     r"|extract|find\s+the|only\s+answer|only\s+output|summarize|summary|translate|proofread|rewrite|polish)"
 )
 _QUICK_OVERRIDE_RE = re.compile(
     r"(?i)(?:快速回答|直接回答|不用思考|免思考|不要思考|簡單答|簡短回答|一句話回答|一言以蔽之"
+    r"|简单答|简短回答|一句话回答"
     r"|quick\s+answer|just\s+answer|no\s+thinking|without\s+thinking|briefly|tl;?dr)"
 )
 _DEEP_OVERRIDE_RE = re.compile(
     r"(?i)(?:仔細想|仔細思考|深入思考|深度思考|慢慢想|一步一步|一步步|詳細推導|完整推導|嚴格證明"
+    r"|仔细想|仔细思考|详细推导|完整推导|严格证明"
     r"|think\s+hard|think\s+carefully|step\s+by\s+step|deep\s+dive|prove\s+rigorously|thoroughly\s+analyze)"
 )
 _MULTI_PART_RE = re.compile(r"(?m)^\s*(?:[1-9][.、）)]|\(\s*[1-9]\s*\))")

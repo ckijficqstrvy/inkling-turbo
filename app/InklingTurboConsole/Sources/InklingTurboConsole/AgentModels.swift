@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 import Foundation
 
 struct AgentSummary: Codable {
@@ -98,7 +99,7 @@ struct PendingApprovalItem: Codable, Identifiable {
         flags = try c.decodeIfPresent([SafetyFlag].self, forKey: .flags) ?? []
         createdAt = try c.decodeIfPresent(Double.self, forKey: .createdAt) ?? 0
         if let rawDict = try? c.decode([String: AnyCodableValue].self, forKey: .args),
-           let data = try? JSONSerialization.data(withJSONObject: rawDict.mapValues { $0.rawValue }, options: [.prettyPrinted, .sortedKeys]),
+           let data = try? JSONSerialization.data(withJSONObject: rawDict.mapValues { $0.rawValue }, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
            let str = String(data: data, encoding: .utf8) {
             argsPreview = str
         } else {

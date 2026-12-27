@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Phase 3B Traditional Chinese + Bilingual DFlash 2 self-distillation (LoRA + BF16 merge)."""
 
 from __future__ import annotations

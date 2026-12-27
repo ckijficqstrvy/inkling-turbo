@@ -1,17 +1,31 @@
+// SPDX-License-Identifier: Apache-2.0
 import AppKit
 import Foundation
 import SwiftUI
 
 enum ConsoleTab: String, CaseIterable, Identifiable {
-    case agent = "Agent 實戰測試"
-    case engine = "引擎與掛載參數"
-    case gateway = "對外閘道與串接"
-    case mcpSkills = "MCP 與 Skills"
-    case safety = "安全邊界與稽核"
-    case observability = "可觀測性儀表板"
-    case logs = "即時終端機日誌"
+    case agent = "agent"
+    case engine = "engine"
+    case gateway = "gateway"
+    case mcpSkills = "mcpSkills"
+    case safety = "safety"
+    case observability = "observability"
+    case logs = "logs"
 
     var id: String { rawValue }
+
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .agent: return L10n.s("tab.agent", lang: lang)
+        case .engine: return L10n.s("tab.engine", lang: lang)
+        case .gateway: return L10n.s("tab.gateway", lang: lang)
+        case .mcpSkills: return L10n.s("tab.mcpSkills", lang: lang)
+        case .safety: return L10n.s("tab.safety", lang: lang)
+        case .observability: return L10n.s("tab.observability", lang: lang)
+        case .logs: return L10n.s("tab.logs", lang: lang)
+        }
+    }
+
     var icon: String {
         switch self {
         case .agent: return "bubble.left.and.text.bubble.right"
@@ -26,11 +40,20 @@ enum ConsoleTab: String, CaseIterable, Identifiable {
 }
 
 enum AppTheme: String, CaseIterable, Identifiable {
-    case system = "系統"
-    case light = "淺色"
-    case dark = "深色"
+    case system = "system"
+    case light = "light"
+    case dark = "dark"
 
     var id: String { rawValue }
+
+    func title(_ lang: AppLanguage) -> String {
+        switch self {
+        case .system: return L10n.s("common.theme.system", lang: lang)
+        case .light: return L10n.s("common.theme.light", lang: lang)
+        case .dark: return L10n.s("common.theme.dark", lang: lang)
+        }
+    }
+
     var colorScheme: ColorScheme? {
         switch self {
         case .system: return nil
@@ -44,6 +67,12 @@ enum AppTheme: String, CaseIterable, Identifiable {
 final class ConsoleStore: ObservableObject {
     @Published var selectedTab: ConsoleTab = .engine
     @Published var theme: AppTheme = .dark
+    @Published var language: AppLanguage = AppLanguage.loadPersisted() {
+        didSet {
+            L10n.current = language
+            language.persist()
+        }
+    }
     @Published var status: DaemonStatusResponse?
     @Published var draftConfig: ServerConfig?
     @Published var hasUnsavedEngineEdits = false
@@ -76,6 +105,7 @@ final class ConsoleStore: ObservableObject {
         cfg.timeoutIntervalForRequest = 4.0
         cfg.timeoutIntervalForResource = 8.0
         self.session = URLSession(configuration: cfg)
+        L10n.current = self.language
     }
 
     static func resolveRepoRoot() -> String {
@@ -135,7 +165,7 @@ final class ConsoleStore: ObservableObject {
                 return
             }
         }
-        errorBanner = "無法啟動背景控制守護程式（請確認 .venv 已安裝 inkling-turbo）。"
+        errorBanner = L10n.s("toast.daemonStartFail", lang: language)
     }
 
     private func launchDetachedDaemon() {
@@ -261,9 +291,9 @@ final class ConsoleStore: ObservableObject {
             let res = await postJSON(path: "/api/start", body: payload)
             if res?.ok == true {
                 hasUnsavedEngineEdits = false
-                showToast("已送出引擎啟動指令")
+                showToast(L10n.s("toast.engineStartSent", lang: language))
             } else {
-                errorBanner = res?.error ?? "啟動失敗"
+                errorBanner = res?.error ?? L10n.s("toast.engineStartFail", lang: language)
             }
             await refreshStatus()
         }
@@ -275,9 +305,9 @@ final class ConsoleStore: ObservableObject {
             defer { isBusyAction = false }
             let res = await postJSON(path: "/api/stop")
             if res?.ok == true {
-                showToast("已停止推論引擎並釋放 Metal 記憶體")
+                showToast(L10n.s("toast.engineStopped", lang: language))
             } else {
-                errorBanner = res?.error ?? "停止失敗"
+                errorBanner = res?.error ?? L10n.s("toast.engineStopFail", lang: language)
             }
             await refreshStatus()
         }
@@ -291,9 +321,9 @@ final class ConsoleStore: ObservableObject {
             let res = await postJSON(path: "/api/restart", body: payload)
             if res?.ok == true {
                 hasUnsavedEngineEdits = false
-                showToast("引擎重啟中…")
+                showToast(L10n.s("toast.engineRestarting", lang: language))
             } else {
-                errorBanner = res?.error ?? "重啟失敗"
+                errorBanner = res?.error ?? L10n.s("toast.engineRestartFail", lang: language)
             }
             await refreshStatus()
         }
@@ -306,9 +336,9 @@ final class ConsoleStore: ObservableObject {
             if res?.ok == true {
                 hasUnsavedEngineEdits = false
                 hasUnsavedGatewayEdits = false
-                showToast("參數已儲存至 server-config.json")
+                showToast(L10n.s("toast.configSaved", lang: language))
             } else {
-                errorBanner = res?.error ?? "儲存失敗"
+                errorBanner = res?.error ?? L10n.s("toast.saveFail", lang: language)
             }
             await refreshStatus()
         }
@@ -321,9 +351,9 @@ final class ConsoleStore: ObservableObject {
             let res = await postJSON(path: "/api/gateway/start", body: payload)
             if res?.ok == true {
                 hasUnsavedGatewayEdits = false
-                showToast("Agent / Magpie 閘道已開啟")
+                showToast(L10n.s("toast.gwStarted", lang: language))
             } else {
-                errorBanner = res?.error ?? "開啟閘道失敗"
+                errorBanner = res?.error ?? L10n.s("toast.gwStartFail", lang: language)
             }
             await refreshStatus()
         }
@@ -333,9 +363,9 @@ final class ConsoleStore: ObservableObject {
         Task {
             let res = await postJSON(path: "/api/gateway/stop")
             if res?.ok == true {
-                showToast("對外閘道已關閉")
+                showToast(L10n.s("toast.gwStopped", lang: language))
             } else {
-                errorBanner = res?.error ?? "關閉閘道失敗"
+                errorBanner = res?.error ?? L10n.s("toast.gwStopFail", lang: language)
             }
             await refreshStatus()
         }
@@ -345,9 +375,9 @@ final class ConsoleStore: ObservableObject {
         Task {
             let res = await postJSON(path: "/api/cache/clear")
             if res?.ok == true {
-                showToast("已清除 Prefix KV 前綴快取並釋放顯存")
+                showToast(L10n.s("toast.cacheCleared", lang: language))
             } else {
-                errorBanner = res?.error ?? "清除快取失敗"
+                errorBanner = res?.error ?? L10n.s("toast.cacheClearFail", lang: language)
             }
             await refreshStatus()
         }
@@ -359,9 +389,9 @@ final class ConsoleStore: ObservableObject {
             let res = await postJSON(path: "/api/gateway/config", body: encodeConfigDict(cfg))
             if res?.ok == true {
                 hasUnsavedGatewayEdits = false
-                showToast("閘道設定已即時生效")
+                showToast(L10n.s("toast.gwApplied", lang: language))
             } else {
-                errorBanner = res?.error ?? "套用設定失敗"
+                errorBanner = res?.error ?? L10n.s("toast.gwApplyFail", lang: language)
             }
             await refreshStatus()
         }
@@ -388,7 +418,7 @@ final class ConsoleStore: ObservableObject {
     func restartDaemon() {
         guard !isBusyAction else { return }
         isBusyAction = true
-        showToast("正在重啟背景服務…")
+        showToast(L10n.s("toast.daemonRestarting", lang: language))
         Task {
             defer { self.isBusyAction = false }
             _ = await postJSON(path: "/api/shutdown", body: ["stop_services": true])
@@ -400,11 +430,11 @@ final class ConsoleStore: ObservableObject {
                 if await self.pingDaemon() {
                     self.daemonConnected = true
                     await self.refreshStatus()
-                    self.showToast("背景服務已重啟完成")
+                    self.showToast(L10n.s("toast.daemonRestarted", lang: self.language))
                     return
                 }
             }
-            self.errorBanner = "重啟背景服務逾時，請檢查 daemon.log。"
+            self.errorBanner = L10n.s("toast.daemonTimeout", lang: self.language)
         }
     }
 
@@ -424,10 +454,42 @@ final class ConsoleStore: ObservableObject {
         }
     }
 
-    func copyText(_ text: String, label: String = "已複製") {
+    func copyText(_ text: String, label: String? = nil) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
-        showToast("\(label)到剪貼簿")
+        let lbl = label ?? L10n.s("common.copied", lang: language)
+        showToast(String(format: L10n.s("common.copiedToClipboard", lang: language), lbl))
+    }
+
+    func applyRecommendedDefaults() {
+        guard var c = draftConfig else { return }
+        c.servingMode = "solo_turbo"
+        c.maxContext = 262144
+        c.draft = "dflash2"
+        c.draftShortlistSize = 65536
+        c.draftMaxCtx = 32768
+        c.denseBits = 4
+        c.headBits = 4
+        c.blockSize = 8
+        c.draftBits = 4
+        c.draftHeadBits = 0
+        c.chunkSize = 2048
+        c.adaptiveDraft = true
+        c.minTauThreshold = 2.3
+        c.adaptiveVerify = "roofline"
+        c.globalKv = "k8v4"
+        c.globalKvSparseBudget = 4096
+        c.prefixCache = true
+        c.prefixCacheMaxGib = 2.0
+        c.swaKvDtype = "bf16"
+        c.moeTopK = 6
+        c.moeCoreK = 4
+        c.varloop = "off"
+        c.fuse = true
+        c.keepAwake = true
+        draftConfig = c
+        hasUnsavedEngineEdits = true
+        showToast(L10n.s("toast.defaultsRestored", lang: language))
     }
 
     func openFolder(_ subpath: String = "") {

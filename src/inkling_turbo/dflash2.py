@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """DFlash 2 parallel block-diffusion draft model for Inkling-2-Mini (MLX / Metal 4)."""
 
 from __future__ import annotations
