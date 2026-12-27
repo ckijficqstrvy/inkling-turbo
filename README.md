@@ -3,14 +3,15 @@
 針對 **Apple Silicon（自 M5 24 GB 實測起跳，可無縫擴展至 M5 Max 128 GB / M5 Ultra 256 GB）· macOS 27.3 · Metal 4 MPP / MLX 0.32.5**，從第一性原理打造的 **Inkling-2-Mini（`inkling2_loop`：26.4B-A3.4B MoE + Looped Transformer）** 專用極速推論引擎、台灣繁體中文投機解碼管線、混合 2/3-bit 量化方案與 **256K 高併發多人服務系統**。
 
 > [!TIP]
-> **最新里程碑總覽（2026-12-26，`origin/main`）**：
+> **最新里程碑總覽（2026-12-27，`origin/main` @ `5c8afd9`）**：
 > - **完整技術論文**：[`docs/PAPER_INKLING_TURBO_2026.md`](docs/PAPER_INKLING_TURBO_2026.md)
 > - **完整專案進度與里程碑總帳**：[`docs/PROGRESS_LEDGER.md`](docs/PROGRESS_LEDGER.md)
 > - **核心實測成就（Apple M5 24 GB）**：
->   - **Route 3A `mix18`（18 層 GPTQ+AWQ 2-bit + 6 核心敏感層 3-bit，權重 `8.94 GiB`）＋零尾數 `uint16_t` `VPT=8` 2-bit Metal 核 ＋ Stage 2 Draft v4（4-bit QAT + 64K 混合雙語短表）**：30 題進階評測 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）@ `59.99 tok/s`**（`k6_core4`），正式預設 `k6_core5` 達 **`10/10`＋`27/30` @ `53.17 tok/s`**。
+>   - **Route 3A `mix18`（18 層 GPTQ+AWQ 2-bit + 6 核心敏感層 3-bit，權重 `8.94 GiB`）＋零尾數 `uint16_t` `VPT=8` 2-bit Metal 核 ＋ Stage 2 Draft v4（4-bit QAT + 64K 混合雙語短表）**：現役預設 **`k6_core4`** 達 30 題 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）@ `59.99 tok/s`**（40 題合計與 `k6_core5` 同為 **`37/40`** 平手，每輪 `77.5 → 71.4 ms`）；`k6_core5`（`10/10`＋`27/30` @ `53.17 tok/s`）可選切回。
+>   - **自動難度思考路由（Route A，`5c8afd9`）**：新增零 MLX [`effort_router.py`](src/inkling_turbo/effort_router.py)（`none`/`low`/`medium`/`high`、工具模式保底 `low`、連敗升級）、跨重啟 JSONL `routed_effort` 回填與 Gateway 512 筆 SHA-256 LRU `StickyEffortCache` 單調保護 Prefix KV Cache；日常短對話 6 題實測 **`1.63×` 提速（`16.95s → 10.39s`，省 54% tokens）**，控制台回覆下方即時顯示思考等級膠囊標籤，並修復 5 處內部 `none` 呼叫遭 `force_reasoning_effort` 覆蓋之自檢 bug。
 >   - **三方同機對照（vs `FermionResearch/Neutrino-2`）**：30 題精度 **`28/30` 平手**、全任務平均解碼快 **`+9.6%`**（繁中／JSON／寫碼快 **`+14%～+35%`**）、長文 Prefill 快近 **2 倍**（`662–707` vs `356–429 tok/s`），且具備 **256K 上下文、多人連續批次閘道與 100% Apache-2.0 無限制授權**。
 >   - **高併發 256K 多人服務引擎**：Hybrid Paged KV Pool（SWA 1024 + FWHT-128 `k8v4` + Quest 4K 稀疏注意力，`3.35 GiB / 位 256K`）＋ 64-tok Radix Prefix Tree 0-Copy 共享 ＋ `AsyncGateway`，實測 M5 24 GB 扛下 **20 人併發（40/40 請求 100% 通過、Peak `12.84 GiB` 零 OOM）**、一般人錯開甜蜜點 **6–8 人**（推演 M5 Max 128 GB **12–15 人**、M5 Ultra 256 GB **20–30 人 @ 44–92 tok/s**）。
->   - **自動化驗證**：`pytest tests/` **`131 passed, 2 skipped, 0 failed`**。
+>   - **自動化驗證**：`pytest tests/` **`136 passed, 2 skipped, 0 failed`**。
 
 ---
 
@@ -360,13 +361,28 @@ open "Inkling Turbo 控制台.app"
 - **零尾數 `uint16_t` `VPT=8` 2-bit Metal 專核（[`src/inkling_turbo/kernels/moe_verify.py`](src/inkling_turbo/kernels/moe_verify.py)）**：
   - 消除舊版 `VPT=16` 在 `K=2304/1152` 尾段的 50–75% SIMD 空轉，將 `gate_up` 提速 **1.37×**、`down_proj` 提速 **1.66×**（單次 48 層驗證省 `33 ms`），並統一 `M=1` 與 `M=8` 路徑達成位元一致。
 
+### 4. Route A 自動難度思考路由、自檢修復與單調 Sticky KV 快取（`5c8afd9`）
+- **零 MLX 難度路由器（[`src/inkling_turbo/effort_router.py`](src/inkling_turbo/effort_router.py)）**：
+  - 將 `dialect.py` 中 `"auto"` / `"adaptive"` / Anthropic `thinking: {"type": "adaptive"}` 正確映至自動路由（不再直接映成 `"high"`），依題型訊號（程式碼／簽名、數學邏輯、排列組合、推理排行、多項限制、長文檢索與明確快答／深思指令）分派 `none` / `low` / `medium` / `high`。
+  - **兩大引擎護欄**：工具／Agent 模式強制保底 `low`（避開 `effort=none + tools` 退化陷阱）；工具連敗 2 次或觸發 `StallWatchdog` 時單調升級（`low → medium → high`）。
+- **單調 Sticky Prefix KV 快取保護**：
+  - 由於 `chat_template.jinja` 將 `Thinking effort level: X` 置於第一個非 `system` 訊息之前，對話中途降檔會讓整段 Prefix KV Cache 失效。
+  - **控制台 Agent**：[`runtime.py`](src/inkling_turbo/agent/runtime.py) 維護會話級 `_session_auto_effort`，並於重啟或 `fork_session` 後從歷史 JSONL 的 `routed_effort` 自動回填，只升不降。
+  - **外部多協定閘道**：[`gateway.py`](src/inkling_turbo/gateway.py) 與 [`async_gateway.py`](src/inkling_turbo/async_gateway.py) 共用 `StickyEffortCache(max_entries=512)`（僅對含至少一則 `assistant` 回覆的完整前序對話 SHA-256 建立索引，不留原始對話、新對話 Turn 1 零碰撞）。
+- **自檢修復與 UI 可觀測性**：
+  - 在 `runtime.py` 5 處內部 `reasoning_effort="none"` 呼叫（`run_self_test`、L2 審查、`delegate_subagent`、歷史壓縮、`repetition_loop` 熔斷恢復）補上 `exact_effort=True`（送出 `X-Inkling-Exact-Effort: 1`），並讓自檢空輸出時回報 `finish_reason` 與 `thinking_chars`。
+  - SwiftUI 控制台（[`GatewayView.swift`](app/InklingTurboConsole/Sources/InklingTurboConsole/Views/GatewayView.swift)、[`AgentTestView.swift`](app/InklingTurboConsole/Sources/InklingTurboConsole/Views/AgentTestView.swift)）新增 `auto（自動路由）` 選項，並於每則助理回覆正下方渲染彩色膠囊標籤（含升級軌跡與判斷原因，重開歷史對話亦保留）。
+- **本機預設與實測**：
+  - 現役本機預設切至 **`mix18 + k6_core4 + default_reasoning_effort=auto + force_reasoning_effort=false`**（40 題合計與 `k6_core5` 同為 `37/40` 平手，每輪 `77.5 → 71.4 ms`；6 題日常短對話 `auto=none` 共 `10.39s / 403t` vs 固定 `low` `16.95s / 877t`，快 **`1.63×`**、省 **54% tokens**）。
+  - *限制備註*：往上升級當輪仍會重算一次 Prefill（訓練模板限制）；且本版為純規則啟發式路由，回覆下方標籤方便觀察是否有語意錯配，累積回饋後再決定是否升級為訓練型 router。
+
 ---
 
 ## 十、多人併發甜蜜點實測、三方對照與未來硬體配比
 
 ### 1. 三方同機同題橫向對照（Apple M5 24 GB，詳見 [`docs/COMPARISON_3WAY_20261226.md`](docs/COMPARISON_3WAY_20261226.md)）
 
-| 實測指標（Apple M5 24 GB） | 舊 `3-bit` + `k5_core3` + Draft v4 | **Route 3A `mix18` + `k6_core4`（極速高分）** | **Route 3A `mix18` + `k6_core5`（正式預設）** | 獨立對照 `Neutrino-2` + `Draft v4` |
+| 實測指標（Apple M5 24 GB） | 舊 `3-bit` + `k5_core3` + Draft v4 | **Route 3A `mix18` + `k6_core4`（現役預設）** | **Route 3A `mix18` + `k6_core5`（10/10 備選）** | 獨立對照 `Neutrino-2` + `Draft v4` |
 |---|---:|---:|---:|---:|
 | 主模型權重體積 | `11.08 GiB` | **`8.94 GiB`** | **`8.94 GiB`** | `4.84 GB`（RSS `5.26 GiB`） |
 | 10 題標準回歸 | `10 / 10` | `9 / 10` | **`10 / 10`** | `10 / 10` |
@@ -421,7 +437,8 @@ inkling-turbo/
 │   ├── async_gateway.py        # 高併發非同步四協定閘道（OpenAI/Anthropic/Ollama/Magpie）與斷線零殭屍取消
 │   ├── tenant.py               # 多租戶公平配額與速率管理
 │   ├── shortlist.py            # 64K 混合實證雙語草稿短表產生與載入器
-│   ├── dialect.py              # Inkling channel/tool 解析器、7 級思考正規化與 SSRF 防護
+│   ├── dialect.py              # Inkling channel/tool 解析器、7 級思考與 auto 正規化、SSRF 防護
+│   ├── effort_router.py        # 零 MLX 自動難度思考路由（Route A）與 SHA-256 LRU StickyEffortCache
 │   ├── engine_server.py        # 獨立 MLX/Metal 推論引擎行程與 /health /metrics 端點
 │   ├── gateway.py              # 零 MLX 閘道控制面、JIT 喚醒與控制守護程式
 │   ├── env.py                  # 集中式 .env 解析與預設參數載入模組
@@ -462,12 +479,12 @@ inkling-turbo/
 │   ├── build_macos_app.sh      # 編譯 Swift 控制台並封裝簽署 Inkling Turbo 控制台.app
 │   ├── distill_dflash2.py      # 本機 MLX DFlash 2 LoRA 自蒸餾管線
 │   └── prepare_dflash2_dataset.py  # 繁中 / Code / Math / JSON 語料清理與去污管線
-└── tests/                      # 21 組單元與整合測試（涵蓋位元等價、分頁 KV、高併發與閘道）
+└── tests/                      # 24 組單元與整合測試（涵蓋位元等價、分頁 KV、高併發、自動路由與閘道）
 ```
 
 ### 3. 執行完整測試套件
 
-最近一次完整實機測試（Apple M5 24 GB · MLX 0.32.5 · Route 3A `mix18`）：**`131 passed, 2 skipped, 0 failed`**（2 項 skipped 為本機精簡 `.venv` 未安裝 PyTorch 時自動跳過的 PyTorch 對照測試）：
+最近一次完整實機測試（Apple M5 24 GB · MLX 0.32.5 · Route 3A `mix18` + Route A `effort_router`）：**`136 passed, 2 skipped, 0 failed`**（2 項 skipped 為本機精簡 `.venv` 未安裝 PyTorch 時自動跳過的 PyTorch 對照測試）：
 
 ```bash
 .venv/bin/pytest tests/ -q

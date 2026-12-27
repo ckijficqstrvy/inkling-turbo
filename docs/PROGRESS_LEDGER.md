@@ -1,9 +1,9 @@
 # Inkling-Turbo 專案進度與里程碑總帳（Progress Ledger）
 
-- **最後更新**：2026-12-26
+- **最後更新**：2026-12-27
 - **倉庫分支**：`main`（`https://github.com/ckijficqstrvy/inkling-turbo.git`）
 - **實測基準機**：Apple M5 24 GB Unified Memory（`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5）
-- **目前狀態**：**量產就緒（Production-Ready on Route 3A `mix18` + Draft v4 + 256K Multi-User Engine）**
+- **目前狀態**：**量產就緒（Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K Multi-User Engine）**
 
 ---
 
@@ -11,12 +11,13 @@
 
 | 項目 | 現行配置／版本 | 驗證狀態 |
 |---|---|---|
-| **現役主模型** | `models/inkling2-mini-mlx-3a-mix18`（18 層 GPTQ+AWQ 2-bit + 6 核心敏感層 3-bit，`8.94 GiB`） | `10/10` + `27/30`（`k6_core5` 預設）；`28/30`（`k6_core4`） |
+| **現役主模型** | `models/inkling2-mini-mlx-3a-mix18`（18 層 GPTQ+AWQ 2-bit + 6 核心敏感層 3-bit，`8.94 GiB`） | 預設 **`k6_core4`**（`9/10` + `28/30` @ `59.99 tok/s`）；可選 `k6_core5`（`10/10` + `27/30` @ `53.17 tok/s`），40 題合計同為 `37/40` |
+| **預設思考路由** | `default_reasoning_effort=auto`、`force_reasoning_effort=false`（[`effort_router.py`](../src/inkling_turbo/effort_router.py)） | 工具保底 `low`、連敗升級、JSONL 回填＋512 筆 SHA-256 LRU `StickyEffortCache`、UI 回覆膠囊標籤 |
 | **原版 3-bit 備份** | `models/VisualInference--Inkling-2-Mini-MLX-3bit`（`11.08 GiB`） | 完整保留供回歸與對照 |
 | **現役草稿模型** | `models/inkling2-dflash2-zhtw`（Stage 2 Draft v4，4-bit STE QAT，SHA256 `08008414905fb13d`） | `+6.63%` 溫控 A/B 勝過 v3，Greedy 位元等價 |
 | **草稿詞表短表** | `shortlist_empirical.npy`（`65,536` 混合實證雙語短表，驗證端仍為完整 200,058） | 0.00% 精度損失 |
 | **服務雙模式** | `solo_turbo`（單人極速＋Draft v4）／ `multi_user`（連續批次＋Hybrid Paged KV＋Radix 0-Copy） | 整合於 `/Applications/Inkling Turbo 控制台.app` |
-| **自動化回歸** | `.venv/bin/pytest tests/ -q` | **`131 passed, 2 skipped, 0 failed`** |
+| **自動化回歸** | `.venv/bin/pytest tests/ -q` | **`136 passed, 2 skipped, 0 failed`** |
 | **雲端 Colab 帳本** | **0 台運行中 Runtime**（已全數 `delete_runtime`） | 累計耗約 `~7.1 / 100 CU`（Draft v4 `~6.0` + 3A `~1.1`） |
 
 ---
@@ -37,6 +38,7 @@
 | **併發甜蜜點** | `b28714e` → `af79a01` 併發與配比掃描 | `B=1..8` 逐槽拐點、`N=4..20` 交錯負載、23K KV 校準、單 GPU 閉環模擬 | M5 甜蜜點 **6–8 人**；Max 128G **12–15 人**；Ultra 256G **20–30 人** | **完成** |
 | **Route 3B** | 2.0–2.2 bpw Trellis/QTIP + 自寫 LUT 核 | 評估報告已定案 | 實證非 NAX LUT 核會讓 256K Prefill 慢近 2 倍，對 Max/Ultra 多人屬負優化 | **理性擱置** |
 | **文件與論文** | 完整技術論文 + 文件補齊 | `README.md`、`docs/PROGRESS_LEDGER.md`、`docs/PAPER_INKLING_TURBO_2026.md` + Reports 副本 | 全專案數據、公式、圖表與原始檔對齊一致 | **完成** |
+| **Auto Router** | `5c8afd9` 自動難度路由與 Sticky KV | Route A `effort_router.py`、`exact_effort=True` 自檢修復、`StickyEffortCache`＋JSONL 回填、UI 膠囊標籤、預設切 `k6_core4`＋`auto` | 日常 6 題 **`1.63×`（省 54% tokens）**、`40` 題 **`37/40`** 平手、`pytest 136 passed` | **完成** |
 
 ---
 
@@ -48,6 +50,8 @@
    - *依據*：實測 `B=8` 在 128 專家 MoE 上造成專家聯集翻倍，總吞吐停滯但每人速度腰斬（`12.7 → 6.4 tok/s`）。鎖定 `B=4`（或 Ultra `B=6`）搭配 `k6_core4`（比 `k6_core5` 多 `+19%～+28.5%` 多人吞吐，30 題 `28/30` 最高），可確保每位正在輸出的用戶穩拿高速串流。
 3. **決策 D3 — 15 人 × 256K 採購優先選 M5 Ultra 256 GB（而非 96 GB）**：
    - *依據*：每位 256K 用戶精確耗用 `3.35 GiB`（15 人零共享需 `50.2 GiB` KV + `8.94 GiB` 權重）。96 GB 機型在預設 wired 上限（`~71 GiB`）下幾乎無空間留給跨輪 Radix Prefix Cache；256 GB 則多出 `125 GiB` 專存 35–40 份完整 256K 專案快取，且一般辦公 15 人錯開使用可穩飆 `62–92 tok/s`、`TTFT p95 ≤ 0.16s`。
+4. **決策 D4 — 現役本機預設改用 `k6_core4` + `default_reasoning_effort=auto` + `force_reasoning_effort=false`（暫不重訓 Draft v4）**：
+   - *依據*：40 題實測 `k6_core4`（`9/10` + `28/30`）與 `k6_core5`（`10/10` + `27/30`）同為 **`37/40` 平手**，每輪耗時自 `77.5 → 71.4 ms`；`mix18 + k6_core4` 的 `τ` 已 ≥ 舊 3-bit，因此單靠重訓 Draft v4 對 `mix18` 收益有限（預估僅 `+5%～+10%`），優先以路線 A 自動路由省下簡單題思考 token（日常 6 題快 **`1.63×`**、省 **54% tokens**）並搭配單調 sticky（JSONL 回填＋SHA-256 LRU）保護 Prefix KV Cache。
 
 ---
 
