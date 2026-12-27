@@ -3,7 +3,7 @@
 [English](../en/PAPER_INKLING_TURBO_2026.md) | **繁體中文** | [简体中文](../zh-CN/PAPER_INKLING_TURBO_2026.md)
 
 
-**作者**：[Author Name / Organization]  
+**作者**：Ethan (ckijficqstrvy)  
 **日期**：2026-12-26  
 **程式碼與實測歸檔**：`inkling-turbo`（`main` 分支，Apache-2.0 授權）  
 **測試基準平台**：Apple M5 24 GB Unified Memory（`153 GB/s` · macOS 27.3 · Metal 4 MPP · MLX 0.32.5）

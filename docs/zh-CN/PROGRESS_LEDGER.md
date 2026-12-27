@@ -3,7 +3,7 @@
 [English](../en/PROGRESS_LEDGER.md) | [繁體中文](../zh-TW/PROGRESS_LEDGER.md) | **简体中文**
 
 - **最后更新**：2026-12-27
-- **仓库分支**：`main`（`https://github.com/<YOUR_ORG>/inkling-turbo.git`）
+- **仓库分支**：`main`（`https://github.com/ckijficqstrvy/inkling-turbo.git`）
 - **实测基准机**：Apple M5 24 GB 统一内存（`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5）
 - **当前状态**：**生产就绪（Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K 多人引擎）**
 

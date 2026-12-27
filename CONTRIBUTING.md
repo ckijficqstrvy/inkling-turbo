@@ -12,7 +12,7 @@ Thank you for your interest in contributing to **Inkling-Turbo**!
 ## Development Setup
 
 ```bash
-git clone https://github.com/<YOUR_ORG>/inkling-turbo.git
+git clone https://github.com/ckijficqstrvy/inkling-turbo.git
 cd inkling-turbo
 uv venv --python 3.12
 uv pip install -e ".[dev]"

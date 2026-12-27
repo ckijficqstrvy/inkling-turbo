@@ -56,10 +56,10 @@ scripts = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/<YOUR_ORG>/inkling-turbo"
-Repository = "https://github.com/<YOUR_ORG>/inkling-turbo"
-Issues = "https://github.com/<YOUR_ORG>/inkling-turbo/issues"
-Documentation = "https://github.com/<YOUR_ORG>/inkling-turbo/tree/main/docs"
+Homepage = "https://github.com/ckijficqstrvy/inkling-turbo"
+Repository = "https://github.com/ckijficqstrvy/inkling-turbo"
+Issues = "https://github.com/ckijficqstrvy/inkling-turbo/issues"
+Documentation = "https://github.com/ckijficqstrvy/inkling-turbo/tree/main/docs"
 
 [project.scripts]
 inkling-turbo = "inkling_turbo.cli:main"

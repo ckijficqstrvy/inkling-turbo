@@ -2,7 +2,7 @@
 
 **English** | [繁體中文](../zh-TW/PAPER_INKLING_TURBO_2026.md) | [简体中文](../zh-CN/PAPER_INKLING_TURBO_2026.md)
 
-**Author:** [Author Name / Organization]  
+**Author:** Ethan (ckijficqstrvy)  
 **Date:** 2026-12-26  
 **Code & Artifacts:** `inkling-turbo` (`main`, Apache-2.0)  
 **Benchmark Platform:** Apple M5 24 GB Unified Memory (`153 GB/s` · macOS 27.3 · Metal 4 MPP · MLX 0.32.5)

@@ -15,7 +15,7 @@ language:
 
 # Inkling-2-Mini DFlash 2 `zh-TW` v4 + 64K Bilingual Shortlist (Draft Model Card)
 
-> **Status:** Local draft only — **not yet published to Hugging Face.** Replace `<YOUR_HF_ORG>` and author placeholders before release.
+> **Status:** Local draft only — **not yet published to Hugging Face.** Author: Ethan (`ckijficqstrvy`).
 
 ## Summary (English)
 

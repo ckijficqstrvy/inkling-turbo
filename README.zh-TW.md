@@ -113,7 +113,7 @@ flowchart TD
 ### 1. 環境安裝（Apple Silicon macOS + `uv`）
 
 ```bash
-git clone https://github.com/<YOUR_ORG>/inkling-turbo.git
+git clone https://github.com/ckijficqstrvy/inkling-turbo.git
 cd inkling-turbo
 uv venv --python 3.12
 uv pip install -e ".[dev]"

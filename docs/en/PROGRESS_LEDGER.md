@@ -3,7 +3,7 @@
 **English** | [繁體中文](../zh-TW/PROGRESS_LEDGER.md) | [简体中文](../zh-CN/PROGRESS_LEDGER.md)
 
 - **Last Updated:** 2026-12-27
-- **Repository Branch:** `main` (`https://github.com/<YOUR_ORG>/inkling-turbo.git`)
+- **Repository Branch:** `main` (`https://github.com/ckijficqstrvy/inkling-turbo.git`)
 - **Reference Hardware:** Apple M5 24 GB Unified Memory (`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5)
 - **Status:** **Production Ready (Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K Multi-User Engine)**
 

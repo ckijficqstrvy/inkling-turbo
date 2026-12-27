@@ -16,7 +16,7 @@ language:
 
 # Inkling-2-Mini MLX Route 3A `mix18` (Draft Model Card)
 
-> **Status:** Local draft only — **not yet published to Hugging Face.** Replace `<YOUR_HF_ORG>` and author placeholders before release.
+> **Status:** Local draft only — **not yet published to Hugging Face.** Author: Ethan (`ckijficqstrvy`).
 
 ## Summary (English)
 

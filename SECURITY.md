@@ -8,7 +8,7 @@ Only the latest release / `main` branch of Inkling-Turbo receives security fixes
 
 Please **do not** open a public GitHub issue for suspected security vulnerabilities.
 
-Instead, report vulnerabilities privately via GitHub Security Advisories (once the repository is public) or by contacting the maintainer at `[SECURITY_CONTACT_EMAIL]`.
+Instead, report vulnerabilities privately via [GitHub Security Advisories](https://github.com/ckijficqstrvy/inkling-turbo/security/advisories/new).
 
 Include:
 - Affected component (e.g., `gateway.py`, `async_gateway.py`, `agent/safety.py`, `agent/mcp.py`, `InklingTurboConsole`)
