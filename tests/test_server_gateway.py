@@ -436,26 +436,57 @@ def test_gateway_four_protocols_magpie_auth_and_observability(tmp_path: Path) ->
         st, txt = _http_call(gw_port, "POST", "/api/chat", {"model": "inkling-2-mini:latest", "messages": [{"role": "user", "content": "hi"}], "stream": False}, headers=auth_h)
         assert st == 200 and json.loads(txt)["done"] is True
 
-        # 6. Prometheus & Observability Control API
+        # 6. Prometheus & Observability Control API (token-protected)
         st, txt = _http_call(gw_port, "GET", "/metrics")
         assert st == 200 and "inkling_gateway_up 1" in txt
 
-        st, txt = _http_call(ctrl_port, "GET", "/api/status")
+        # Control ping is public; status/requests/POST require per-launch Bearer token
+        st, txt = _http_call(ctrl_port, "GET", "/api/ping")
+        assert st == 200 and json.loads(txt)["ok"] is True
+        st, _ = _http_call(ctrl_port, "GET", "/api/status")
+        assert st == 401
+
+        ctrl_auth = {"Authorization": f"Bearer {ctrl.control_token}"}
+        ctrl_post = {"X-Inkling-GUI": "1", **ctrl_auth}
+
+        ctrl.write_state_file()
+        assert (ctrl.state_file.stat().st_mode & 0o077) == 0
+        assert json.loads(ctrl.state_file.read_text(encoding="utf-8"))["control_token"] == ctrl.control_token
+
+        st, txt = _http_call(ctrl_port, "GET", "/api/status", headers=ctrl_auth)
         assert st == 200 and json.loads(txt)["config"]["max_context"] == 65536
-        st, txt = _http_call(ctrl_port, "GET", "/api/requests")
+        st, txt = _http_call(ctrl_port, "GET", "/api/requests", headers=ctrl_auth)
         assert st == 200
         reqs_json = json.loads(txt)["requests"]
         assert len(reqs_json) >= 4
         assert any(r.get("cached_prompt_tokens") == 8 for r in reqs_json)
 
-        st, txt = _http_call(ctrl_port, "POST", "/api/cache/clear", {}, headers={"X-Inkling-GUI": "1"})
+        st, txt = _http_call(ctrl_port, "POST", "/api/cache/clear", {}, headers=ctrl_post)
         assert st == 200 and json.loads(txt).get("ok") is True
 
-        # Control CSRF defense: POST without X-Inkling-GUI must 403
-        st, _ = _http_call(ctrl_port, "POST", "/api/config", {"max_context": 16384})
+        # Control CSRF & auth defense: missing X-Inkling-GUI -> 403; missing Bearer token -> 401
+        st, _ = _http_call(ctrl_port, "POST", "/api/config", {"max_context": 16384}, headers=ctrl_auth)
         assert st == 403
-        st, txt = _http_call(ctrl_port, "POST", "/api/config", {"max_context": 16384}, headers={"X-Inkling-GUI": "1"})
+        st, _ = _http_call(ctrl_port, "POST", "/api/config", {"max_context": 16384}, headers={"X-Inkling-GUI": "1"})
+        assert st == 401
+        st, txt = _http_call(ctrl_port, "POST", "/api/config", {"max_context": 16384}, headers=ctrl_post)
         assert st == 200 and json.loads(txt)["config"]["max_context"] == 16384
+
+        # CORS hardening: authenticated gateway emits CORS; unauthenticated omits ACAO by default
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+        conn.request("OPTIONS", "/v1/models", headers={"Origin": "https://evil.example"})
+        r_auth_cors = conn.getresponse()
+        r_auth_cors.read()
+        assert r_auth_cors.getheader("Access-Control-Allow-Origin") == "*"
+        conn.close()
+
+        ctrl.save_config({"api_key": "", "api_keys": [], "cors_allowed_origins": []})
+        conn = http.client.HTTPConnection("127.0.0.1", gw_port, timeout=5.0)
+        conn.request("OPTIONS", "/v1/models", headers={"Origin": "https://evil.example"})
+        r_noauth_cors = conn.getresponse()
+        r_noauth_cors.read()
+        assert r_noauth_cors.getheader("Access-Control-Allow-Origin") is None
+        conn.close()
 
         # 7. Real chat_template rendering with sanitized Ollama-style images
         clean_ol = sanitize_messages_for_template(

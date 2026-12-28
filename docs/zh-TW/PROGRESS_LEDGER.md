@@ -3,7 +3,7 @@
 [English](../en/PROGRESS_LEDGER.md) | **繁體中文** | [简体中文](../zh-CN/PROGRESS_LEDGER.md)
 
 
-- **最後更新**：2026-12-27
+- **最後更新**：2026-12-28（`v0.1.1`）
 - **倉庫分支**：`main`（`https://github.com/ckijficqstrvy/inkling-turbo.git`）
 - **實測基準機**：Apple M5 24 GB Unified Memory（`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5）
 - **目前狀態**：**量產就緒（Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K Multi-User Engine）**
@@ -42,6 +42,7 @@
 | **Route 3B** | 2.0–2.2 bpw Trellis/QTIP + 自寫 LUT 核 | 評估報告已定案 | 實證非 NAX LUT 核會讓 256K Prefill 慢近 2 倍，對 Max/Ultra 多人屬負優化 | **理性擱置** |
 | **文件與論文** | 完整技術論文 + 文件補齊 | `README.md`、`docs/zh-TW/PROGRESS_LEDGER.md`、`docs/zh-TW/PAPER_INKLING_TURBO_2026.md` | 全專案數據、公式、圖表與原始檔對齊一致 | **完成** |
 | **Auto Router** | `5c8afd9` 自動難度路由與 Sticky KV | Route A `effort_router.py`、`exact_effort=True` 自檢修復、`StickyEffortCache`＋JSONL 回填、UI 膠囊標籤、預設切 `k6_core4`＋`auto` | 日常 6 題 **`1.63×`（省 54% tokens）**、`40` 題 **`37/40`** 平手、`pytest 136 passed` | **完成** |
+| **安全加固 `v0.1.1`** | `v0.1.1` 安全加固與授權合規 | `:18088` `0600` 隨機 Bearer Token（Python＋SwiftUI）、SSRF 轉址／CGNAT／IPv6 與 MCP 協定防護、`safety.py` 補漏（`pytest`/`find`/`sed`/`search_text`/`$HOME`）、無金鑰 CORS 收斂、`0700` KV Offload、Vision 50MP 防炸彈、Colab 安全載入、移除第三方 `genoffice` skill | 安全與閘道測試 `22 passed`、Vision／Colab `7 passed`、macOS 控制台重編簽署通過 | **完成** |
 
 ---
 

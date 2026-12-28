@@ -71,8 +71,8 @@ def test_safety_boundary_macos_rules_and_dlp(tmp_path: Path) -> None:
     assert r_dlp["risk"] == "CRITICAL" and r_dlp["action"] == "block" and r_dlp["secret_hits"] >= 1
 
     # Redaction strips secrets cleanly
-    redacted = redact_secrets(f"token=ink-VnsFDyWsJv3F2dGKt5ktptb4Wpzk key={secret_str}")
-    assert "VnsFDyWsJv3F2dGKt5ktptb4Wpzk" not in redacted
+    redacted = redact_secrets(f"token=ink-TEST000000000000000000000000 key={secret_str}")
+    assert "TEST000000000000000000000000" not in redacted
     assert "sk-ant-1234567890" not in redacted
     assert len(detect_secrets(redacted)) == 0
 
@@ -434,19 +434,28 @@ def test_daemon_agent_e2e_sse_and_approval_gate(tmp_path: Path) -> None:
 
     try:
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        auth_hdr = {"Authorization": f"Bearer {ctrl.control_token}"}
+
+        # Unauthenticated control API access must be rejected (401)
+        try:
+            opener.open(f"http://127.0.0.1:{ctrl_port}/api/agent/status", timeout=5)
+            raise AssertionError("Expected HTTP 401 without control token")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
 
         def post_api(path: str, body: dict[str, Any]) -> dict[str, Any]:
             req = urllib.request.Request(
                 f"http://127.0.0.1:{ctrl_port}{path}",
                 data=json.dumps(body).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Inkling-GUI": "1"},
+                headers={"Content-Type": "application/json", "X-Inkling-GUI": "1", **auth_hdr},
                 method="POST",
             )
             with opener.open(req, timeout=10) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
         def get_api(path: str) -> dict[str, Any]:
-            with opener.open(f"http://127.0.0.1:{ctrl_port}{path}", timeout=10) as resp:
+            req = urllib.request.Request(f"http://127.0.0.1:{ctrl_port}{path}", headers=auth_hdr)
+            with opener.open(req, timeout=10) as resp:
                 return json.loads(resp.read().decode("utf-8"))
 
         # 1. Self-test endpoint
@@ -460,7 +469,8 @@ def test_daemon_agent_e2e_sse_and_approval_gate(tmp_path: Path) -> None:
 
         # 3. Consume SSE events & approve the MEDIUM write_file when approval_request arrives
         events: list[dict[str, Any]] = []
-        with opener.open(f"http://127.0.0.1:{ctrl_port}/api/agent/events?run_id={run_id}", timeout=15) as resp:
+        sse_req = urllib.request.Request(f"http://127.0.0.1:{ctrl_port}/api/agent/events?run_id={run_id}", headers=auth_hdr)
+        with opener.open(sse_req, timeout=15) as resp:
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line.startswith("data:"):
@@ -605,3 +615,102 @@ def test_internal_none_effort_sends_exact_header_and_selftest_empty_detail(tmp_p
         srv.server_close()
         ctrl.agent.mcp.close_all()
         ctrl.pool.close_all()
+
+
+def test_security_hardening_regressions(tmp_path: Path, monkeypatch) -> None:
+    from inkling_turbo.agent.mcp import MCPServerClient
+    from inkling_turbo.agent.security import _SafePublicRedirectHandler, is_public_http_url
+
+    cfg = SafetyBoundaryConfig(workspace_root=str(tmp_path), approval_mode="manual")
+
+    # 1. pytest executes arbitrary code (conftest.py/tests) -> must NOT be auto-allowed as LOW readonly
+    r_pytest = static_assess_tool_call("run_command", {"command": "pytest -q"}, cfg=cfg)
+    assert r_pytest["risk"] != "LOW" and r_pytest["action"] == "approve"
+    r_vpytest = static_assess_tool_call("run_command", {"command": ".venv/bin/pytest tests/"}, cfg=cfg)
+    assert r_vpytest["risk"] != "LOW" and r_vpytest["action"] == "approve"
+
+    # 2. find mutating/exec flags and sed file-write flags must NOT be auto-allowed as LOW readonly
+    for dangerous_ro in (
+        "find . -execdir sh -c id \\;",
+        "find . -okdir rm {} \\;",
+        "find . -fprintf /tmp/leak.txt %p",
+        "sed -n '1w /tmp/leak.txt' README.md",
+    ):
+        res = static_assess_tool_call("run_command", {"command": dangerous_ro}, cfg=cfg)
+        assert res["risk"] != "LOW" and res["action"] != "allow", f"Expected non-LOW for {dangerous_ro}: {res}"
+
+    # 3. search_text and list_directory must block sensitive credential zones & sandbox escape
+    for tool in ("search_text", "list_directory"):
+        r_ssh = static_assess_tool_call(tool, {"path": "~/.ssh", "query": "."}, cfg=cfg)
+        assert r_ssh["risk"] == "CRITICAL" and r_ssh["action"] == "block"
+        r_env = static_assess_tool_call(tool, {"path": str(tmp_path / ".env"), "query": "."}, cfg=cfg)
+        assert r_env["risk"] == "CRITICAL" and r_env["action"] == "block"
+
+    sb_dir = tmp_path / "sb"
+    sb_dir.mkdir()
+    sb_cfg = SafetyBoundaryConfig(workspace_root=str(tmp_path), approval_mode="turbo", sandbox_mode=True, sandbox_dir=str(sb_dir))
+    r_sb_escape = static_assess_tool_call("search_text", {"path": str(tmp_path), "query": "x"}, cfg=sb_cfg)
+    assert r_sb_escape["risk"] == "CRITICAL" and r_sb_escape["action"] == "block"
+
+    # 4. Shell locked-zone check catches $HOME expansion
+    r_home_ssh = static_assess_tool_call("run_command", {"command": "cat $HOME/.ssh/id_ed25519"}, cfg=cfg)
+    assert r_home_ssh["risk"] == "CRITICAL" and r_home_ssh["action"] == "block"
+
+    # 5. SSRF guard blocks CGNAT (Tailscale 100.64/10), IPv4-mapped IPv6, and redirect to loopback
+    ok_cg, _ = is_public_http_url("http://100.64.0.1:11436/v1/models")
+    assert ok_cg is False
+    ok_v6, _ = is_public_http_url("http://[::ffff:127.0.0.1]:18088/api/status")
+    assert ok_v6 is False
+
+    rh = _SafePublicRedirectHandler(max_redirects=5)
+    dummy_req = urllib.request.Request("https://example.com/start")
+    try:
+        rh.redirect_request(dummy_req, None, 302, "Found", {}, "http://127.0.0.1:18088/api/status")
+        raise AssertionError("Expected SSRF redirect rejection")
+    except ValueError as exc:
+        assert "SSRF" in str(exc)
+
+    # 6. MCP HTTP transport rejects non-http(s) schemes like file://
+    mcp_cli = MCPServerClient({"id": "bad", "name": "Bad", "transport": "streamable_http", "url": "file:///etc/passwd"})
+    try:
+        mcp_cli._rpc_http("tools/list", {})
+        raise AssertionError("Expected MCP file:// rejection")
+    except RuntimeError as exc:
+        assert "http/https" in str(exc)
+
+    # 7. Secure disk KV offload dir is 0700 and refuses symlinks (zero-MLX, runs on CPU CI)
+    from inkling_turbo.agent.security import resolve_secure_kv_offload_dir
+
+    custom_dir = tmp_path / "kv_offload_private"
+    monkeypatch.setenv("INKLING_KV_OFFLOAD_DIR", str(custom_dir))
+    resolved = resolve_secure_kv_offload_dir()
+    assert resolved == custom_dir
+    assert (resolved.stat().st_mode & 0o077) == 0
+
+    sym_dir = tmp_path / "kv_symlink"
+    sym_dir.symlink_to(custom_dir)
+    monkeypatch.setenv("INKLING_KV_OFFLOAD_DIR", str(sym_dir))
+    try:
+        resolve_secure_kv_offload_dir()
+        raise AssertionError("Expected symlink rejection")
+    except RuntimeError as exc:
+        assert "symlink" in str(exc).lower()
+
+    # 8. Vision MAX_IMAGE_PIXELS guard rejects decompression-bomb dimensions (if Pillow & MLX available)
+    try:
+        from PIL import Image
+        import io
+        import inkling_turbo.vision as vis_mod
+
+        assert vis_mod.MAX_IMAGE_PIXELS == 50_000_000
+        monkeypatch.setattr(vis_mod, "MAX_IMAGE_PIXELS", 16)
+        buf = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(buf, format="PNG")
+        try:
+            vis_mod.decode_image_bytes(buf.getvalue())
+            raise AssertionError("Expected pixel limit rejection")
+        except ValueError as exc:
+            assert "exceed safety limit" in str(exc)
+    except ImportError:
+        pass
+

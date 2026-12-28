@@ -39,7 +39,7 @@ from .safety import (
     save_safety_config,
     static_assess_tool_call,
 )
-from .security import SecurityAuditLog, check_secret_file_posix, is_public_http_url, redact_secrets
+from .security import SecurityAuditLog, check_secret_file_posix, is_public_http_url, redact_secrets, safe_urlopen_public
 from .skills import SKILL_TOOLS_SCHEMA, SkillsManager
 
 DEFAULT_MAX_AGENT_STEPS = 20
@@ -934,12 +934,12 @@ class AgentService:
 
         if tool_name == "web_fetch":
             url = str(args.get("url") or "").strip()
-            ok, reason = is_public_http_url(url)
-            if not ok:
-                return {"ok": False, "error": reason}
             req = urllib.request.Request(url, headers={"User-Agent": "InklingTurboAgent/1.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                raw = resp.read(65536).decode("utf-8", errors="replace")
+            try:
+                with safe_urlopen_public(req, timeout=15, max_redirects=5) as resp:
+                    raw = resp.read(65536).decode("utf-8", errors="replace")
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
             clean = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>|<[^>]+>", " ", raw)
             clean = re.sub(r"\s+", " ", clean).strip()
             return {"ok": True, "url": url, "text": redact_secrets(clean[:8000], extra)}

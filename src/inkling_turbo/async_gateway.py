@@ -39,15 +39,34 @@ def _header_get(headers: list[tuple[bytes, bytes]], name: str) -> str:
     return ""
 
 
-def _cors_headers_list() -> list[tuple[str, str]]:
-    return [
-        ("Access-Control-Allow-Origin", "*"),
+def _cors_headers_list(cfg: Optional[dict[str, Any]] = None, req_origin: str = "") -> list[tuple[str, str]]:
+    allow_origin = ""
+    if cfg is None:
+        allow_origin = ""
+    else:
+        allowed = cfg.get("cors_allowed_origins")
+        if isinstance(allowed, list) and allowed:
+            if "*" in allowed:
+                allow_origin = "*"
+            elif req_origin and req_origin in allowed:
+                allow_origin = req_origin
+        else:
+            has_auth = bool(str(cfg.get("api_key") or "").strip()) or bool(cfg.get("api_keys"))
+            if has_auth:
+                allow_origin = "*"
+    if not allow_origin:
+        return []
+    hdrs = [
+        ("Access-Control-Allow-Origin", allow_origin),
         ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
         (
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization, x-api-key, anthropic-version, X-Thinking-Level, X-User-Id",
         ),
     ]
+    if allow_origin != "*":
+        hdrs.append(("Vary", "Origin"))
+    return hdrs
 
 
 class _AsyncBackendStream:
@@ -400,9 +419,10 @@ class AsyncGatewayServer:
         *,
         code: int = 200,
         extra_headers: Optional[list[tuple[str, str]]] = None,
+        req_origin: str = "",
     ) -> bool:
         headers = [
-            *_cors_headers_list(),
+            *_cors_headers_list(self.mgr.get_config(), req_origin),
             ("Content-Type", content_type),
             ("Content-Length", str(len(body))),
             ("Date", email.utils.formatdate(usegmt=True)),
@@ -801,7 +821,8 @@ class AsyncGatewayServer:
         headers = list(req_ev.headers)
 
         if method == "OPTIONS":
-            hdrs = [*_cors_headers_list(), ("Content-Length", "0")]
+            req_origin = _header_get(headers, "Origin").strip()
+            hdrs = [*_cors_headers_list(self.mgr.get_config(), req_origin), ("Content-Length", "0")]
             writer.write(conn.send(h11.Response(status_code=204, headers=hdrs)))
             writer.write(conn.send(h11.EndOfMessage()))
             await writer.drain()
@@ -1015,10 +1036,14 @@ class AsyncGatewayServer:
             self.tenant_guard.release(tenant)
 
     async def _open_stream(
-        self, conn: h11.Connection, writer: asyncio.StreamWriter, content_type: str
+        self,
+        conn: h11.Connection,
+        writer: asyncio.StreamWriter,
+        content_type: str,
+        req_origin: str = "",
     ) -> None:
         hdrs = [
-            *_cors_headers_list(),
+            *_cors_headers_list(self.mgr.get_config(), req_origin),
             ("Content-Type", content_type),
             ("Cache-Control", "no-cache"),
             ("Transfer-Encoding", "chunked"),

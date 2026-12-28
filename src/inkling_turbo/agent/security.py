@@ -11,6 +11,7 @@ import stat
 import threading
 import time
 import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,24 @@ def check_secret_file_posix(path: Path) -> dict[str, Any]:
         return {"hardened": False, "mode": "", "detail": str(exc)}
 
 
+_CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
+
+
+def _is_non_public_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
+        return True
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
 def is_public_http_url(url: str) -> tuple[bool, str]:
     """Verify URL is http(s) and does not resolve to loopback, link-local, or private RFC1918/CGNAT ranges."""
     try:
@@ -142,22 +161,72 @@ def is_public_http_url(url: str) -> tuple[bool, str]:
         infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
     except Exception as exc:
         return False, f"DNS 解析失敗：{exc}"
+    if not infos:
+        return False, "DNS 解析結果為空"
     for info in infos:
         ip_str = info[4][0]
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
-        if (
-            ip.is_private
-            or ip.is_loopback
-            or ip.is_link_local
-            or ip.is_multicast
-            or ip.is_reserved
-            or ip.is_unspecified
-        ):
+        if _is_non_public_ip(ip):
             return False, f"SSRF 防護：禁止連線至私有／內網 IP ({ip_str})"
     return True, "ok"
+
+
+class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Re-validates every HTTP redirect target against SSRF public-IP rules."""
+
+    def __init__(self, max_redirects: int = 5) -> None:
+        super().__init__()
+        self.max_redirects = max(0, int(max_redirects))
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        self._hops += 1
+        if self._hops > self.max_redirects:
+            raise ValueError(f"SSRF 防護：超過最大轉址次數上限 ({self.max_redirects})")
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl or "").strip())
+        ok, reason = is_public_http_url(resolved)
+        if not ok:
+            raise ValueError(f"SSRF 防護攔截轉址目標：{reason}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
+def safe_urlopen_public(
+    req: urllib.request.Request,
+    *,
+    timeout: float = 15.0,
+    max_redirects: int = 5,
+):
+    """Open an HTTP(S) request while enforcing public-IP SSRF validation on the initial URL and all redirects."""
+    ok, reason = is_public_http_url(req.full_url)
+    if not ok:
+        raise ValueError(reason)
+    opener = urllib.request.build_opener(_SafePublicRedirectHandler(max_redirects=max_redirects))
+    return opener.open(req, timeout=timeout)
+
+
+def resolve_secure_kv_offload_dir() -> Path:
+    """Return a private 0700 user-owned directory for disk KV offload (never a shared /tmp path)."""
+    import sys
+
+    env_dir = os.environ.get("INKLING_KV_OFFLOAD_DIR", "").strip()
+    if env_dir:
+        base = Path(os.path.expanduser(env_dir))
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Caches" / "inkling-turbo" / "kv-offload"
+    else:
+        xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+        base = (Path(os.path.expanduser(xdg)) if xdg else Path.home() / ".cache") / "inkling-turbo" / "kv-offload"
+    if base.is_symlink():
+        raise RuntimeError(f"Refusing symlinked KV offload directory: {base}")
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(base, 0o700)
+    st = base.stat()
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise RuntimeError(f"KV offload directory not owned by current user: {base}")
+    return base
 
 
 class SecurityAuditLog:

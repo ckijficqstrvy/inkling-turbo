@@ -96,8 +96,53 @@ final class ConsoleStore: ObservableObject {
     let controlPort: Int = 18088
     let repoRoot: String
 
+    private var controlToken: String?
     private var pollTask: Task<Void, Never>?
     private let session: URLSession
+
+    static func loadControlToken(repoRoot: String) -> String? {
+        let stateURL = URL(fileURLWithPath: repoRoot).appendingPathComponent("logs/daemon.state.json")
+        guard let data = try? Data(contentsOf: stateURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let tok = obj["control_token"] as? String,
+              !tok.isEmpty else {
+            return nil
+        }
+        return tok
+    }
+
+    private func currentControlToken(forceReload: Bool = false) -> String? {
+        if forceReload || controlToken == nil || controlToken?.isEmpty == true {
+            controlToken = ConsoleStore.loadControlToken(repoRoot: repoRoot)
+        }
+        return controlToken
+    }
+
+    private func authorizedData(
+        url: URL,
+        method: String = "GET",
+        body: Data? = nil,
+        guiHeader: Bool = false
+    ) async throws -> (Data, URLResponse) {
+        func buildReq(forceReload: Bool) -> URLRequest {
+            var req = URLRequest(url: url)
+            req.httpMethod = method
+            if guiHeader {
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("1", forHTTPHeaderField: "X-Inkling-GUI")
+            }
+            if let tok = currentControlToken(forceReload: forceReload) {
+                req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+            }
+            req.httpBody = body
+            return req
+        }
+        let (data, resp) = try await session.data(for: buildReq(forceReload: false))
+        if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+            return try await session.data(for: buildReq(forceReload: true))
+        }
+        return (data, resp)
+    }
 
     init() {
         self.repoRoot = ConsoleStore.resolveRepoRoot()
@@ -221,7 +266,7 @@ final class ConsoleStore: ObservableObject {
     func refreshStatus() async {
         guard let url = URL(string: "http://127.0.0.1:\(controlPort)/api/status") else { return }
         do {
-            let (data, resp) = try await session.data(from: url)
+            let (data, resp) = try await authorizedData(url: url)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
             let decoded = try JSONDecoder().decode(DaemonStatusResponse.self, from: data)
             self.status = decoded
@@ -238,7 +283,8 @@ final class ConsoleStore: ObservableObject {
     func refreshRequests() async {
         guard let url = URL(string: "http://127.0.0.1:\(controlPort)/api/requests") else { return }
         do {
-            let (data, _) = try await session.data(from: url)
+            let (data, resp) = try await authorizedData(url: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
             let decoded = try JSONDecoder().decode(RequestsResponse.self, from: data)
             self.requests = decoded.requests
         } catch {}
@@ -253,7 +299,8 @@ final class ConsoleStore: ObservableObject {
         ]
         guard let url = comps?.url else { return }
         do {
-            let (data, _) = try await session.data(from: url)
+            let (data, resp) = try await authorizedData(url: url)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
             let decoded = try JSONDecoder().decode(LogsResponse.self, from: data)
             self.logLines = decoded.lines
         } catch {}
@@ -261,13 +308,9 @@ final class ConsoleStore: ObservableObject {
 
     private func postJSON(path: String, body: [String: Any] = [:]) async -> ActionResponse? {
         guard let url = URL(string: "http://127.0.0.1:\(controlPort)\(path)") else { return nil }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("1", forHTTPHeaderField: "X-Inkling-GUI")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        let rawBody = try? JSONSerialization.data(withJSONObject: body)
         do {
-            let (data, _) = try await session.data(for: req)
+            let (data, _) = try await authorizedData(url: url, method: "POST", body: rawBody, guiHeader: true)
             return try? JSONDecoder().decode(ActionResponse.self, from: data)
         } catch {
             return ActionResponse(ok: false, error: error.localizedDescription)

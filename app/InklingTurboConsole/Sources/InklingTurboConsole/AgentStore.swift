@@ -49,6 +49,8 @@ final class AgentStore: ObservableObject {
     private var streamTask: Task<Void, Never>?
     private let session: URLSession
     private let streamSession: URLSession
+    private let repoRoot: String = ConsoleStore.resolveRepoRoot()
+    private var controlToken: String?
 
     // Per-step live decode speed tracking (excludes prefill & external tool wait time)
     private var stepFirstTokDate: Date?
@@ -77,16 +79,38 @@ final class AgentStore: ObservableObject {
         return data
     }
 
-    private func postDictResult(path: String, body: [String: Any] = [:], longRunning: Bool = false) async -> (Data?, String?) {
+    private func currentControlToken(forceReload: Bool = false) -> String? {
+        if forceReload || controlToken == nil || controlToken?.isEmpty == true {
+            controlToken = ConsoleStore.loadControlToken(repoRoot: repoRoot)
+        }
+        return controlToken
+    }
+
+    private func authorizedRequest(path: String, method: String = "GET", forceReload: Bool = false) -> URLRequest {
         var req = URLRequest(url: baseURL(path))
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("1", forHTTPHeaderField: "X-Inkling-GUI")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        req.timeoutInterval = longRunning ? 300.0 : 10.0
+        req.httpMethod = method
+        if let tok = currentControlToken(forceReload: forceReload) {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        return req
+    }
+
+    private func postDictResult(path: String, body: [String: Any] = [:], longRunning: Bool = false) async -> (Data?, String?) {
+        let rawBody = try? JSONSerialization.data(withJSONObject: body)
+        func buildReq(forceReload: Bool) -> URLRequest {
+            var req = authorizedRequest(path: path, method: "POST", forceReload: forceReload)
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("1", forHTTPHeaderField: "X-Inkling-GUI")
+            req.httpBody = rawBody
+            req.timeoutInterval = longRunning ? 300.0 : 10.0
+            return req
+        }
         do {
             let activeSession = longRunning ? streamSession : session
-            let (data, resp) = try await activeSession.data(for: req)
+            var (data, resp) = try await activeSession.data(for: buildReq(forceReload: false))
+            if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+                (data, resp) = try await activeSession.data(for: buildReq(forceReload: true))
+            }
             if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
                 let preview = String(data: data, encoding: .utf8)?.prefix(200) ?? ""
                 return (nil, "HTTP \(http.statusCode) \(preview)")
@@ -99,7 +123,13 @@ final class AgentStore: ObservableObject {
 
     private func getData(path: String) async -> Data? {
         do {
-            let (data, _) = try await session.data(from: baseURL(path))
+            var (data, resp) = try await session.data(for: authorizedRequest(path: path, forceReload: false))
+            if let http = resp as? HTTPURLResponse, http.statusCode == 401 {
+                (data, resp) = try await session.data(for: authorizedRequest(path: path, forceReload: true))
+            }
+            if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+                return nil
+            }
             return data
         } catch {
             return nil
@@ -495,9 +525,9 @@ final class AgentStore: ObservableObject {
                 return
             }
 
-            let url = self.baseURL("/api/agent/events?run_id=\(runId)")
+            let sseReq = self.authorizedRequest(path: "/api/agent/events?run_id=\(runId)", forceReload: false)
             do {
-                let (bytes, _) = try await self.streamSession.bytes(from: url)
+                let (bytes, _) = try await self.streamSession.bytes(for: sseReq)
                 for try await line in bytes.lines {
                     if Task.isCancelled { break }
                     guard line.hasPrefix("data:") else { continue }

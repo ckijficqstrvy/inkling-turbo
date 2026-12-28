@@ -120,14 +120,17 @@ def stage_generate(args: argparse.Namespace) -> None:
 
         if llm is None:
             print(f"[generate] Booting vLLM teacher {args.teacher_repo}...", flush=True)
-            llm = LLM(
-                model=args.teacher_repo,
-                dtype="bfloat16",
-                max_model_len=args.vllm_max_model_len,
-                gpu_memory_utilization=args.vllm_mem_util,
-                trust_remote_code=True,
-                limit_mm_per_prompt={"image": 0},
-            )
+            llm_kwargs: dict[str, Any] = {
+                "model": args.teacher_repo,
+                "dtype": "bfloat16",
+                "max_model_len": args.vllm_max_model_len,
+                "gpu_memory_utilization": args.vllm_mem_util,
+                "trust_remote_code": bool(args.trust_remote_code),
+                "limit_mm_per_prompt": {"image": 0},
+            }
+            if args.teacher_revision:
+                llm_kwargs["revision"] = args.teacher_revision
+            llm = LLM(**llm_kwargs)
 
         # Group by (temperature, reasoning_effort) inside chunks for optimal vLLM throughput
         thought_token_id = tokenizer.token_to_id(THOUGHT_TAG)
@@ -889,7 +892,15 @@ def stage_train(args: argparse.Namespace) -> None:
     best_score = -1.0
     ckpt_path = out_dir / "latest_trainer.pt"
     if ckpt_path.exists() and not args.no_resume:
-        ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
+        try:
+            ckpt = torch.load(ckpt_path, map_location=device, weights_only=True)
+        except Exception as exc:
+            if not args.allow_unsafe_resume:
+                raise RuntimeError(
+                    f"Safe torch.load(weights_only=True) failed for {ckpt_path}: {exc}. "
+                    "Only pass --allow-unsafe-resume if you fully trust this local checkpoint file."
+                ) from exc
+            ckpt = torch.load(ckpt_path, map_location=device, weights_only=False)
         draft.load_state_dict(ckpt["model"])
         optimizer.load_state_dict(ckpt["optimizer"])
         scheduler.load_state_dict(ckpt["scheduler"])
@@ -1067,6 +1078,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Colab DFlash 2 zh-TW Distillation Pipeline")
     parser.add_argument("--stage", required=True, choices=["generate", "extract", "train", "all"])
     parser.add_argument("--teacher-repo", default="thinkingmachines/Inkling-2-Mini")
+    parser.add_argument("--teacher-revision", default="", help="Optional pinned Hugging Face commit SHA for --teacher-repo")
+    parser.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Allow executing custom remote modeling code from --teacher-repo (enable only for trusted repos)",
+    )
+    parser.add_argument(
+        "--allow-unsafe-resume",
+        action="store_true",
+        help="Allow pickle fallback (weights_only=False) when resuming trusted local latest_trainer.pt checkpoints",
+    )
     parser.add_argument("--draft-repo", default="incoai/Inkling-2-Mini-DFlash2")
     parser.add_argument("--train-prompts", type=Path, default=Path("data/dflash2_zhtw/train_prompts.jsonl"))
     parser.add_argument("--val-prompts", type=Path, default=Path("data/dflash2_zhtw/val_prompts.jsonl"))

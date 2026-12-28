@@ -16,6 +16,7 @@ import os
 import platform
 import queue
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -96,6 +97,7 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "gateway_port": 11435,
         "api_key": "",
         "api_keys": [],
+        "cors_allowed_origins": [],
         "per_user_max_concurrent": 0,
         "per_user_rpm": 0,
         "auto_wake": True,
@@ -172,6 +174,10 @@ def normalize_server_config(raw: dict[str, Any], settings: Optional[Settings] = 
     merged["api_key"] = str(merged.get("api_key") or "").strip()
     raw_keys = merged.get("api_keys")
     merged["api_keys"] = raw_keys if isinstance(raw_keys, list) else []
+    raw_cors = merged.get("cors_allowed_origins")
+    merged["cors_allowed_origins"] = (
+        [str(x).strip() for x in raw_cors if str(x).strip()] if isinstance(raw_cors, list) else []
+    )
     merged["per_user_max_concurrent"] = max(0, min(64, int(merged.get("per_user_max_concurrent") or 0)))
     merged["per_user_rpm"] = max(0, min(10000, int(merged.get("per_user_rpm") or 0)))
     merged["auto_wake"] = bool(merged.get("auto_wake", True))
@@ -1198,12 +1204,28 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         pass
 
     def _cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Authorization, x-api-key, anthropic-version, X-Thinking-Level",
-        )
+        cfg = self.mgr.get_config()
+        req_origin = str(self.headers.get("Origin") or "").strip()
+        allowed = cfg.get("cors_allowed_origins")
+        allow_origin = ""
+        if isinstance(allowed, list) and allowed:
+            if "*" in allowed:
+                allow_origin = "*"
+            elif req_origin and req_origin in allowed:
+                allow_origin = req_origin
+        else:
+            has_auth = bool(str(cfg.get("api_key") or "").strip()) or bool(cfg.get("api_keys"))
+            if has_auth:
+                allow_origin = "*"
+        if allow_origin:
+            self.send_header("Access-Control-Allow-Origin", allow_origin)
+            if allow_origin != "*":
+                self.send_header("Vary", "Origin")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Content-Type, Authorization, x-api-key, anthropic-version, X-Thinking-Level",
+            )
 
     def _send_raw_bytes(self, body: bytes, content_type: str, code: int = 200) -> None:
         self.send_response(code)
@@ -2175,6 +2197,7 @@ class ControlDaemonState:
         self.daemon_log = self.logs_dir / "daemon.log"
         self.state_file = self.logs_dir / "daemon.state.json"
         self.control_port = control_port
+        self.control_token: str = secrets.token_urlsafe(32)
 
         self._cfg_lock = threading.Lock()
         self._config = load_server_config(self.config_file, settings=self.settings)
@@ -2206,6 +2229,25 @@ class ControlDaemonState:
             ensure_engine_ready=_ensure_agent_backend,
         )
         self._shutdown_cb: Optional[Callable[[bool], None]] = None
+
+    def write_state_file(self) -> None:
+        """Persist daemon metadata & random control_token with strict 0600 permissions."""
+        payload = json.dumps(
+            {
+                "pid": os.getpid(),
+                "control_port": self.control_port,
+                "started_at": time.time(),
+                "control_token": self.control_token,
+            },
+            indent=2,
+        ).encode("utf-8")
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.state_file), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        harden_secret_file_posix(self.state_file)
 
     def get_config(self) -> dict[str, Any]:
         with self._cfg_lock:
@@ -2265,6 +2307,16 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
         host = str(self.headers.get("Host") or "").split(":", 1)[0].strip().lower()
         return host in ("127.0.0.1", "localhost", "")
 
+    def _auth_ok(self) -> bool:
+        expected = getattr(self.ctrl, "control_token", "")
+        if not expected:
+            return False
+        auth = str(self.headers.get("Authorization") or "")
+        tok = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        if not tok:
+            tok = str(self.headers.get("X-Inkling-Control-Token") or "").strip()
+        return bool(tok) and hmac.compare_digest(tok.encode("utf-8"), expected.encode("utf-8"))
+
     def _send_json(self, obj: Any, code: int = 200) -> None:
         body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self.send_response(code)
@@ -2288,6 +2340,8 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         if path == "/api/ping":
             return self._send_json({"ok": True, "pid": os.getpid()})
+        if not self._auth_ok():
+            return self._send_json({"error": "unauthorized"}, code=401)
         if path == "/api/status":
             return self._send_json(self.ctrl.full_status())
         if path == "/api/requests":
@@ -2296,7 +2350,11 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
             return self._send_json({"requests": items, "total": self.ctrl.gateway._total_requests})
         if path == "/api/logs":
             src = (qs.get("source") or ["all"])[0]
-            lines = max(20, min(10000, int((qs.get("lines") or ["1000"])[0])))
+            try:
+                raw_lines = int((qs.get("lines") or ["1000"])[0])
+            except ValueError:
+                raw_lines = 1000
+            lines = max(20, min(10000, raw_lines))
             q = (qs.get("q") or [""])[0]
             if src == "engine":
                 return self._send_json({"source": src, "path": str(self.ctrl.engine.log_file), "lines": _tail_lines(self.ctrl.engine.log_file, lines, q)})
@@ -2373,6 +2431,8 @@ class _ControlHTTPHandler(BaseHTTPRequestHandler):
             return self._send_json({"error": "forbidden_host"}, code=403)
         if self.headers.get("X-Inkling-GUI") != "1":
             return self._send_json({"error": "missing_gui_header"}, code=403)
+        if not self._auth_ok():
+            return self._send_json({"error": "unauthorized"}, code=401)
         path = urllib.parse.urlparse(self.path).path
         try:
             body = self._read_json()
@@ -2532,10 +2592,7 @@ def run_daemon(
 
     CtrlHandler.ctrl = ctrl
     httpd = ThreadingHTTPServer(("127.0.0.1", int(control_port)), CtrlHandler)
-    ctrl.state_file.write_text(
-        json.dumps({"pid": os.getpid(), "control_port": control_port, "started_at": time.time()}, indent=2),
-        encoding="utf-8",
-    )
+    ctrl.write_state_file()
 
     def _shutdown(stop_services: bool) -> None:
         time.sleep(0.15)

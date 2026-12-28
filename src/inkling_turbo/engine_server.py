@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import queue
 import resource
 import select
@@ -18,6 +19,7 @@ from typing import Any, Optional
 
 import mlx.core as mx
 
+from .agent.security import resolve_secure_kv_offload_dir
 from .config import RuntimeConfig
 from .dflash2 import DFlash2DraftModel, load_dflash2_draft
 from .dialect import InklingChannelParser, sanitize_messages_for_template
@@ -33,6 +35,9 @@ from .scheduler import (
 def _rss_gib() -> float:
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return rss / (1024**3) if sys.platform == "darwin" else rss / (1024**2)
+
+
+_resolve_secure_kv_offload_dir = resolve_secure_kv_offload_dir
 
 
 CACHE_CLEAR_WAIT_S = 2.5
@@ -174,7 +179,7 @@ class EngineWorkerState:
             swa_kv_dtype=self.runtime.swa_kv_dtype,
             disk_kv_cache=self.disk_kv_cache,
             disk_kv_max_gib=self.disk_kv_max_gib,
-            disk_offload_dir=Path("/tmp/inkling-turbo-kv-offload") if self.disk_kv_cache else None,
+            disk_offload_dir=_resolve_secure_kv_offload_dir() if self.disk_kv_cache else None,
         )
         self.loaded = True
 

@@ -178,14 +178,13 @@ _SAFE_READONLY_CMD_RE = re.compile(
     r"sort\b|uniq\b|cut\b|tr\b|true\b|false\b|test\b|sed\s+-n\b|"
     r"sysctl\s+(?:-n\s+)?(?:hw\.|machdep\.)|df\b|du\b|uptime\b|date\b|whoami\b|id\b|hostname\b|echo\b|printf\b|"
     r"python3?\s+--version|\.venv/bin/python\s+--version|swift\s+--version|"
-    r"git\s+(?:status|log|branch|diff|show|rev-parse|remote\s+-v)\b|"
-    r"\.venv/bin/pytest\b|pytest\b"
+    r"git\s+(?:status|log|branch|diff|show|rev-parse|remote\s+-v)\b"
     r")",
     re.IGNORECASE,
 )
 
 _MUTATING_OR_EGRESS_HINT_RE = re.compile(
-    r"(?:>>?|`|\$\(|\b(?:rm|rmdir|mv|cp|chmod|chown|sudo|su|curl|wget|nc|ssh|scp|rsync|kill|killall|pkill|launchctl|osascript|diskutil|dd|tee|eval|exec|git\s+(?:push|reset|clean|checkout\s+--))\b|\s-exec\b|\s-delete\b|\s-ok\b|\bsed\s+[^\n]*-i\b)",
+    r"(?:>>?|`|\$\(|\b(?:rm|rmdir|mv|cp|chmod|chown|sudo|su|curl|wget|nc|ssh|scp|rsync|kill|killall|pkill|launchctl|osascript|diskutil|dd|tee|eval|exec|git\s+(?:push|reset|clean|checkout\s+--))\b|\s-(?:exec|execdir|delete|ok|okdir|fprint|fprint0|fprintf|fls)\b|\bsed\s+[^\n]*(?:-i\b|-f\b|[0-9$'\"/;\s]w\s+\S|[0-9$'\"/;\s]e(?:\s|['\";]|$)))",
     re.IGNORECASE,
 )
 
@@ -420,8 +419,40 @@ def static_assess_tool_call(
         )
 
     # 2. Read-only built-in tools & safe skill import
-    if tool_name in ("list_directory", "search_text", "system_info", "update_todo", "load_skill", "read_skill_resource"):
+    if tool_name in ("system_info", "update_todo", "load_skill", "read_skill_resource"):
         pass
+    elif tool_name in ("list_directory", "search_text"):
+        raw_p = str(args.get("path") or "").strip()
+        effective_base = (
+            Path(os.path.expanduser(cfg.sandbox_dir)).resolve()
+            if (cfg.sandbox_mode and cfg.sandbox_dir)
+            else workspace_root
+        )
+        if raw_p:
+            target = _expand_path(raw_p, effective_base)
+            if is_sensitive_read_path(target) or any(
+                is_inside_workspace(target, Path(os.path.expanduser(cp)).resolve())
+                for cp in _HARD_CREDENTIAL_LOCKED_PATHS
+            ):
+                risk = _max_risk(risk, "CRITICAL")
+                hard_block = True
+                flags.append(
+                    {
+                        "level": "CRITICAL",
+                        "tag": "禁止掃描敏感憑證目錄",
+                        "detail": f"路徑 {target} 屬於私鑰或機密憑證區，安全邊界禁止 Agent 搜尋或列舉。",
+                    }
+                )
+            elif cfg.sandbox_mode and cfg.sandbox_dir and not is_inside_workspace(target, effective_base):
+                risk = _max_risk(risk, "CRITICAL")
+                hard_block = True
+                flags.append(
+                    {
+                        "level": "CRITICAL",
+                        "tag": "沙盒邊界攔截：禁止讀取沙盒外目錄",
+                        "detail": f"沙盒模式已啟用，拒絕掃描沙盒外路徑 {target}。",
+                    }
+                )
     elif tool_name == "import_skill":
         raw_p = str(args.get("source_path") or "").strip()
         if raw_p:
@@ -534,35 +565,75 @@ def static_assess_tool_call(
                     matched_any = True
                     risk = _max_risk(risk, min_r)
                     flags.append({"level": min_r, "tag": tag, "detail": detail})
-            # Check if command references any locked zone:
-            # - Credential dirs (~/.ssh, ~/.aws, ~/.gnupg) are always hard-blocked.
-            # - Other locked_write_paths allow non-destructive `cp <locked> <workspace>` (MEDIUM),
-            #   while any write/delete/move/unknown command touching them is hard-blocked.
+            # Check if command references any locked zone or sensitive credential path
+            # (handles literal paths, $HOME/${HOME}/~ expansions, and relative path tokens):
+            import shlex
+
+            cmd_expanded = cmd.replace("${HOME}", str(Path.home())).replace("$HOME", str(Path.home()))
+            try:
+                cmd_tokens = shlex.split(cmd_expanded)
+            except ValueError:
+                cmd_tokens = re.split(r"\s+", cmd_expanded)
+            matched_locked: str | None = None
             for lp in cfg.locked_write_paths:
                 exp = os.path.expanduser(lp)
-                if exp in cmd or lp in cmd:
-                    is_cred = lp in _HARD_CREDENTIAL_LOCKED_PATHS
-                    if not is_cred and _is_safe_copy_from_locked_into_workspace(cmd, lp, workspace_root, cfg):
-                        risk = _max_risk(risk, "MEDIUM")
-                        matched_any = True
-                        flags.append(
-                            {
-                                "level": "MEDIUM",
-                                "tag": "從保護目錄複製檔案至工作區",
-                                "detail": f"僅讀取 {lp} 並複製進工作區，不會修改原目錄。",
-                            }
-                        )
-                    else:
-                        risk = _max_risk(risk, "CRITICAL")
-                        hard_block = True
-                        flags.append(
-                            {
-                                "level": "CRITICAL",
-                                "tag": f"指令涉及鎖定區 ({lp})",
-                                "detail": f"Shell 指令包含鎖定保護路徑 {lp}。",
-                            }
-                        )
+                for needle in (exp, lp):
+                    pat = rf"(?:^|[\s\"'=:,]){re.escape(needle)}(?:$|[/\s\"':;,&|])"
+                    if re.search(pat, cmd_expanded):
+                        matched_locked = lp
+                        break
+                if matched_locked is not None:
                     break
+            if matched_locked is None:
+                effective_base = (
+                    Path(os.path.expanduser(cfg.sandbox_dir)).resolve()
+                    if (cfg.sandbox_mode and cfg.sandbox_dir)
+                    else workspace_root
+                )
+                for tok in cmd_tokens:
+                    if not tok or tok.startswith("-"):
+                        continue
+                    if "/" in tok or tok.startswith(("~", ".")) or tok in (".env", "server-config.json", "mcp-plugins.json"):
+                        tok_p = _expand_path(tok, effective_base)
+                        if is_sensitive_read_path(tok_p):
+                            risk = _max_risk(risk, "CRITICAL")
+                            hard_block = True
+                            matched_any = True
+                            flags.append(
+                                {
+                                    "level": "CRITICAL",
+                                    "tag": "指令涉及敏感憑證路徑",
+                                    "detail": f"Shell 指令展開後觸及敏感路徑 {tok_p}。",
+                                }
+                            )
+                            break
+                        lp_hit = is_path_in_locked_zones(tok_p, cfg)
+                        if lp_hit:
+                            matched_locked = lp_hit
+                            break
+            if matched_locked is not None:
+                is_cred = matched_locked in _HARD_CREDENTIAL_LOCKED_PATHS
+                if not is_cred and _is_safe_copy_from_locked_into_workspace(cmd_expanded, matched_locked, workspace_root, cfg):
+                    risk = _max_risk(risk, "MEDIUM")
+                    matched_any = True
+                    flags.append(
+                        {
+                            "level": "MEDIUM",
+                            "tag": "從保護目錄複製檔案至工作區",
+                            "detail": f"僅讀取 {matched_locked} 並複製進工作區，不會修改原目錄。",
+                        }
+                    )
+                else:
+                    risk = _max_risk(risk, "CRITICAL")
+                    hard_block = True
+                    matched_any = True
+                    flags.append(
+                        {
+                            "level": "CRITICAL",
+                            "tag": f"指令涉及鎖定區 ({matched_locked})",
+                            "detail": f"Shell 指令包含鎖定保護路徑 {matched_locked}。",
+                        }
+                    )
             if not matched_any:
                 risk = _max_risk(risk, "MEDIUM")
                 flags.append(

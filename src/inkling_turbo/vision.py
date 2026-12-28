@@ -17,6 +17,8 @@ import numpy as np
 
 from .config import VisionConfig
 
+MAX_IMAGE_PIXELS = 50_000_000  # 50 MP decompression-bomb guard (~200 MB RGBA cap)
+
 try:
     from PIL import Image, ImageOps
 
@@ -119,6 +121,8 @@ def _decode_image_imageio_macos(raw: bytes) -> np.ndarray:
         h = int(cg.CGImageGetHeight(img))
         if w <= 0 or h <= 0:
             raise ValueError(f"Invalid decoded image size: {w}x{h}")
+        if w * h > MAX_IMAGE_PIXELS:
+            raise ValueError(f"Image dimensions {w}x{h} exceed safety limit ({MAX_IMAGE_PIXELS} pixels)")
         rgba = np.empty((h, w, 4), dtype=np.uint8)
         cs = cg.CGColorSpaceCreateDeviceRGB()
         # kCGImageAlphaLast | kCGBitmapByteOrder32Big = 3
@@ -143,6 +147,11 @@ def decode_image_bytes(raw: bytes) -> np.ndarray:
     """Decode encoded image bytes into uint8 `(H, W, 3)` RGB or `(H, W, 4)` RGBA ndarray."""
     if _HAS_PIL and Image is not None and ImageOps is not None:
         with Image.open(io.BytesIO(raw)) as im:
+            w, h = im.size
+            if w <= 0 or h <= 0:
+                raise ValueError(f"Invalid decoded image size: {w}x{h}")
+            if w * h > MAX_IMAGE_PIXELS:
+                raise ValueError(f"Image dimensions {w}x{h} exceed safety limit ({MAX_IMAGE_PIXELS} pixels)")
             im = ImageOps.exif_transpose(im)
             has_alpha = bool(
                 getattr(im, "has_transparency_data", False)

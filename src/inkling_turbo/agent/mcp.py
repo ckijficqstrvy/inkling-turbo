@@ -184,6 +184,25 @@ def _parse_sse_jsonrpc(raw_text: str) -> dict[str, Any]:
     return last_obj or {}
 
 
+class _HttpOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Restricts MCP Streamable HTTP redirects strictly to http/https schemes."""
+
+    def __init__(self, max_redirects: int = 5) -> None:
+        super().__init__()
+        self.max_redirects = max(0, int(max_redirects))
+        self._hops = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        self._hops += 1
+        if self._hops > self.max_redirects:
+            raise RuntimeError(f"MCP HTTP 轉址次數超過上限 ({self.max_redirects})")
+        resolved = urllib.parse.urljoin(req.full_url, str(newurl or "").strip())
+        scheme = urllib.parse.urlparse(resolved).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise RuntimeError(f"MCP HTTP 拒絕非 http/https 轉址協定：{scheme}")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 class MCPServerClient:
     """Single MCP server connection supporting Streamable HTTP and POSIX Stdio JSON-RPC."""
 
@@ -211,6 +230,9 @@ class MCPServerClient:
         url = str(self.cfg.get("url") or "").strip()
         if not url:
             raise RuntimeError("MCP Streamable HTTP 缺少 URL")
+        scheme = urllib.parse.urlparse(url).scheme.lower()
+        if scheme not in ("http", "https"):
+            raise RuntimeError(f"MCP Streamable HTTP 僅允許 http/https，拒絕協定：{scheme}")
         api_key = str(self.cfg.get("api_key") or "").strip()
         qparam = str(self.cfg.get("api_key_query_param") or "").strip()
         if api_key and qparam:
@@ -242,8 +264,9 @@ class MCPServerClient:
             headers=headers,
             method="POST",
         )
+        opener = urllib.request.build_opener(_HttpOnlyRedirectHandler(max_redirects=5))
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_s) as resp:
+            with opener.open(req, timeout=self.timeout_s) as resp:
                 sid = resp.headers.get("Mcp-Session-Id")
                 if sid:
                     self.session_id = sid

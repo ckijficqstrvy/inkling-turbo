@@ -2,7 +2,7 @@
 
 **English** | [繁體中文](../zh-TW/PROGRESS_LEDGER.md) | [简体中文](../zh-CN/PROGRESS_LEDGER.md)
 
-- **Last Updated:** 2026-12-27
+- **Last Updated:** 2026-12-28 (`v0.1.1`)
 - **Repository Branch:** `main` (`https://github.com/ckijficqstrvy/inkling-turbo.git`)
 - **Reference Hardware:** Apple M5 24 GB Unified Memory (`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5)
 - **Status:** **Production Ready (Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K Multi-User Engine)**
@@ -41,6 +41,7 @@
 | **Route 3B** | 2.0–2.2 bpw Trellis/QTIP + Custom LUT Kernel | Evaluation complete | Non-NAX LUT slows 256K Prefill by ~2× — negative ROI for Max/Ultra multi-user | **Deferred** |
 | **Docs & Paper** | Full Technical Paper & Ledger | `README.md`, `PROGRESS_LEDGER.md`, `PAPER_INKLING_TURBO_2026.md` | All metrics, formulas, diagrams & raw JSON aligned | **Done** |
 | **Auto Router** | `5c8afd9` Auto Effort Routing & Sticky KV | Route A `effort_router.py`, `exact_effort=True` self-test fix, `StickyEffortCache` + JSONL backfill, UI pill, `k6_core4` + `auto` defaults | 6 everyday chats **`1.63×` (-54% tokens)**, 40-item **`37/40`** tie | **Done** |
+| **Security `v0.1.1`** | `v0.1.1` Security Hardening & Compliance | `:18088` `0600` Bearer Token (Python + SwiftUI), SSRF redirect/CGNAT/IPv6 + MCP HTTP guard, `safety.py` fixes (`pytest`/`find`/`sed`/`search_text`/`$HOME`), no-auth CORS lock, `0700` KV offload, Vision 50MP guard, Colab safe load, removed third-party `genoffice` skill | Security & gateway suite `22 passed`, Vision/Colab `7 passed`, macOS Console rebuilt & signed | **Done** |
 
 ---
 
