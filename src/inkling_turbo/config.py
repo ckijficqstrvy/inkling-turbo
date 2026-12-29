@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 
@@ -66,7 +66,7 @@ class TextConfig:
     def __post_init__(self) -> None:
         if isinstance(self.loop_config, dict):
             self.loop_config = LoopConfig(**self.loop_config)
-        if self.loop_config is None and self.model_type == "inkling2_loop_text":
+        if self.loop_config is None and self.model_type in ("inkling2_loop_text", "inkling2_loop"):
             self.loop_config = LoopConfig()
 
     @property
@@ -195,6 +195,8 @@ class RuntimeConfig:
     moe_pass3_top_k: Optional[int] = None
     moe_top_p: Optional[float] = None
     moe_min_k: int = 2
+    dynamic_moe_core_k: bool = True
+    moe_high_effort_core_k: Optional[int] = None
     varloop_mode: str = "off"
     varloop_cos_thresh: float = 0.72
     varloop_pass3_k: int = 0
@@ -205,3 +207,39 @@ class RuntimeConfig:
     global_kv_sparse_budget: int = 0
     swa_kv_dtype: str = "bf16"
     profile: bool = False
+
+    def for_reasoning_effort(self, reasoning_effort: str | float | None) -> "RuntimeConfig":
+        """Return an effort-adapted RuntimeConfig with 3-tier MoE core escalation:
+        - `none / minimal / low / medium` (< 0.75): keep base `moe_core_top_k` (e.g. 4, max speed)
+        - `high` (0.75..0.94): step up to `moe_high_effort_core_k` or `min(top_k, core_k + 1)` (e.g. 5)
+        - `xhigh / max` (>= 0.95): step up to full native `moe_top_k` (e.g. 6, lossless precision)
+        """
+        if not self.dynamic_moe_core_k or self.moe_core_top_k is None:
+            return self
+        tier = "base"
+        if isinstance(reasoning_effort, (int, float)):
+            val = float(reasoning_effort)
+            if val >= 0.95:
+                tier = "xhigh"
+            elif val >= 0.75:
+                tier = "high"
+        elif isinstance(reasoning_effort, str):
+            norm = reasoning_effort.strip().lower()
+            if norm in ("xhigh", "max"):
+                tier = "xhigh"
+            elif norm == "high":
+                tier = "high"
+        if tier == "base":
+            return self
+        if tier == "xhigh":
+            target_k = int(self.moe_top_k)
+        else:
+            target_k = (
+                int(self.moe_high_effort_core_k)
+                if self.moe_high_effort_core_k is not None
+                else min(int(self.moe_top_k), int(self.moe_core_top_k) + 1)
+            )
+            target_k = max(int(self.moe_core_top_k), min(int(self.moe_top_k), target_k))
+        if target_k == self.moe_core_top_k:
+            return self
+        return replace(self, moe_core_top_k=target_k)

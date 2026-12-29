@@ -52,18 +52,25 @@ for (px, name) in sizes {
     NSGraphicsContext.saveGraphicsState()
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let rect = NSRect(x: 0, y: 0, width: px, height: px)
-    let pad = CGFloat(px) * 0.06
+    let pad = CGFloat(px) * 0.055
     let bgRect = rect.insetBy(dx: pad, dy: pad)
-    let path = NSBezierPath(roundedRect: bgRect, xRadius: CGFloat(px) * 0.22, yRadius: CGFloat(px) * 0.22)
+    let radius = CGFloat(px) * 0.225
+    let path = NSBezierPath(roundedRect: bgRect, xRadius: radius, yRadius: radius)
+    // Sleek v0.2.0 deep midnight-obsidian -> electric cobalt -> cyan gradient
     let grad = NSGradient(colors: [
-        NSColor(calibratedRed: 0.08, green: 0.14, blue: 0.28, alpha: 1.0),
-        NSColor(calibratedRed: 0.05, green: 0.42, blue: 0.72, alpha: 1.0),
+        NSColor(calibratedRed: 0.045, green: 0.075, blue: 0.165, alpha: 1.0),
+        NSColor(calibratedRed: 0.055, green: 0.365, blue: 0.785, alpha: 1.0),
+        NSColor(calibratedRed: 0.020, green: 0.745, blue: 0.725, alpha: 1.0),
     ])!
-    grad.draw(in: path, angle: -45)
+    grad.draw(in: path, angle: -42)
+    // Subtle inner rim highlight
+    let rimPath = NSBezierPath(roundedRect: bgRect.insetBy(dx: max(1, CGFloat(px) * 0.012), dy: max(1, CGFloat(px) * 0.012)), xRadius: radius * 0.94, yRadius: radius * 0.94)
+    NSColor(calibratedWhite: 1.0, alpha: 0.22).setStroke()
+    rimPath.lineWidth = max(1, CGFloat(px) * 0.014)
+    rimPath.stroke()
     if let sym = NSImage(systemSymbolName: "bolt.fill", accessibilityDescription: nil) {
-        let cfg = NSImage.SymbolConfiguration(pointSize: CGFloat(px) * 0.52, weight: .bold)
+        let cfg = NSImage.SymbolConfiguration(pointSize: CGFloat(px) * 0.50, weight: .bold)
         let styled = sym.withSymbolConfiguration(cfg) ?? sym
-        NSColor.white.set()
         let sSize = styled.size
         let target = NSRect(
             x: (CGFloat(px) - sSize.width) / 2.0,
@@ -71,7 +78,14 @@ for (px, name) in sizes {
             width: sSize.width,
             height: sSize.height
         )
-        styled.draw(in: target, from: .zero, operation: .sourceOver, fraction: 0.96)
+        // Render crisp white tinted bolt emblem
+        let tinted = NSImage(size: sSize)
+        tinted.lockFocus()
+        styled.draw(in: NSRect(origin: .zero, size: sSize), from: .zero, operation: .sourceOver, fraction: 1.0)
+        NSColor.white.set()
+        NSRect(origin: .zero, size: sSize).fill(using: .sourceAtop)
+        tinted.unlockFocus()
+        tinted.draw(in: target, from: .zero, operation: .sourceOver, fraction: 0.98)
     }
     NSGraphicsContext.restoreGraphicsState()
     if let png = rep.representation(using: .png, properties: [:]) {
@@ -110,9 +124,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>0.2.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>

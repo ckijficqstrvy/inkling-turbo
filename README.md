@@ -9,11 +9,14 @@
 A specialized **Apple Silicon Metal/MLX inference engine**, bilingual **mixed 2/3-bit quantization pipeline**, **Traditional Chinese lossless speculative decoding suite**, **256K multi-user continuous batching gateway**, and **native SwiftUI macOS console** built from first principles for **Inkling-2-Mini (`inkling2_loop`: 26.4B-A3.4B Looped MoE)**.
 
 > [!TIP]
-> **Key Highlights (Verified on Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5)**
-> - **Route 3A `mix18` (8.94 GiB) + Zero-Tail `VPT=8` 2-bit Metal Kernel + Draft v4 (4-bit QAT + 64K Bilingual Shortlist):** Active default **`k6_core4`** hits **`28/30` (93.3%)** on the extended accuracy suite (**Taiwan Traditional Chinese `4/4` with zero Simplified Chinese leakage**, Coding `6/6`, Math `6/6`, Long Context `4/4`) at **`59.99 tok/s`** mean decode (`k6_core5` option hits `10/10` standard + `27/30` extended at `53.17 tok/s`; both tie at `37/40`).
-> - **Automatic Difficulty Effort Router (Route A):** Zero-MLX [`effort_router.py`](src/inkling_turbo/effort_router.py) routes `none` / `low` / `medium` / `high` across English, Traditional Chinese, and Simplified Chinese prompts with a tool-mode `low` floor, failure escalation, and monotonic SHA-256 LRU `StickyEffortCache` — **`1.63×` faster** (`16.95s → 10.39s`, **-54% tokens**) on everyday short chats.
+> **Key Highlights (`v0.2.0` · Verified on Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5)**
+> - **Unified Auto-Turbo `v0.2.0` (Grouped 2-bit `VPT=8` + `multi_user` Low-Concurrency Draft v4 + Adaptive SWA `INT8`):** Solo `multi_user` jumps to **`63.84 tok/s`** mean (**Python `85.01 tok/s`**, zh-TW `45.46 tok/s`, JSON `61.07 tok/s`, Peak **`11.68 GiB`**) and seamlessly transitions into continuous batching when additional users join; Route 3A `mix18` (`8.94 GiB`) hits **`28/30` (93.3%)** extended accuracy (**Taiwan Traditional Chinese `4/4` with zero Simplified Chinese leakage**, Coding `6/6`, Math `6/6`, Long Context `4/4`).
+> - **3-Layer Zero-Friction Auto-Intelligence (Default `default_reasoning_effort=auto`):**
+>   1. **1-Token Model Self-Router ([`self_router.py`](src/inkling_turbo/self_router.py)):** Zero-extra-RAM 5-class (`none/low/medium/high/xhigh`) semantic router with a `50 MiB` lossless FP16 prefix cache (`~123–185 ms`, `0.01 ms` cached) — hits **`24/24` (100%)** across 8 domains at **`75.1 tok/s`** mean decode (`18/20` vs regex `5/20` on unseen zero-magic-word blind tests).
+>   2. **Dynamic 3-Tier MoE Core Escalation (`k4 → k5 → k6`):** Automatically runs `K_core=4` on routine turns, steps up to `K_core=5` on `high`, and native lossless `K_core=6` on `xhigh`/`max` — zero restarts, zero extra RAM.
+>   3. **Live `UncertaintyEscalator` ([`uncertainty.py`](src/inkling_turbo/uncertainty.py)):** Watches real target-logit confidence (`~0.03 ms/step`) to escalate `K` mid-request on genuine hesitation with `0%` false triggers on simple prompts.
 > - **Clean-Room 3-Way Comparison (vs `FermionResearch/Neutrino-2`):** Ties **`28/30`** accuracy, runs **`+9.6%` faster** mean decode (`+14%` to `+35%` faster on zh-TW/JSON/Python), and delivers **`~2×` faster long-context Prefill** (`662–707` vs `356–429 tok/s`), while offering **256K context, multi-user batching, and 100% Apache-2.0 licensing**.
-> - **256K Multi-User Serving:** Hybrid Paged KV Pool (SWA 1024 + FWHT-128 `k8v4` + Quest 4K sparse, **`3.35 GiB` per 256K active user**) + 64-tok 0-Copy Radix Prefix Tree. One M5 24 GB handles **20 concurrent agents (40/40 `200 OK`, Peak `12.84 GiB`, zero OOM)**, with an interactive sweet spot of **6–8 users** (calibrated projections: **12–15 users** on M5 Max 128 GB, **20–30 users @ 44–92 tok/s** on M5 Ultra 256 GB).
+> - **Redesigned Native macOS 14+ SwiftUI Console (`v0.2.0`):** Unified Obsidian/Pearl design system, `.hiddenTitleBar`, **`⌘K` Command Palette**, one-click Hardware Autopilot, live **`GPU K=4/5/6`** & mid-escalation badges on every reply, 3-ring telemetry hero, and 2×2 one-click client setup cards.
 
 ---
 
@@ -33,12 +36,11 @@ A specialized **Apple Silicon Metal/MLX inference engine**, bilingual **mixed 2/
 
 ## Model Scope & Known Limitations
 
-- **Specialized Model Scope:** Inkling-Turbo is built specifically for **`thinkingmachines/Inkling-2-Mini` (`inkling2_loop`)** — 24 physical layers expanded to 48 logical visits (6 Prelude + 12 × 3 Recurrent Core + 6 Coda), 128 routed experts, 40 SWA (`W=1024`) + 8 Global visits, 4-tap `sconv`, and `attn_res`. It is **not** a general-purpose multi-model inference engine.
+- **Primary Model & Pluggable Backends (`v0.2.0`):** Inkling-Turbo is tuned first for **`thinkingmachines/Inkling-2-Mini` (`inkling2_loop`)** — 24 physical layers expanded to 48 logical visits (6 Prelude + 12 × 3 Recurrent Core + 6 Coda), 128 routed experts, 40 SWA (`W=1024`) + 8 Global visits, 4-tap `sconv`, and `attn_res` — and includes a pluggable [`ModelBackend`](src/inkling_turbo/backends/) layer with native MLX implementations for **`Qwen3-MoE`** (`<think>` parser) and **`gpt-oss`** (Harmony parser).
 - **Known Limitations:**
-  1. **MLX internal header dependency:** Custom NAX Metal kernels reference MLX internal headers (such as `steel/gemm/nax.h`). Major MLX upgrades may require updating kernel bindings.
-  2. **No `B=6..16` Grouped GEMM yet:** Multi-user MoE decoding currently dispatches per-pair `gather_qmv` kernels rather than merging shared-expert weights across simultaneous slots. Adding Metal 4 NAX 2-bit Grouped GEMM is the top roadmap item for M5 Max/Ultra.
-  3. **Heuristic Auto Effort Router:** `effort_router.py` uses fast deterministic rules rather than a learned classifier. Edge-case prompts may occasionally over- or under-allocate reasoning effort (each reply displays a pill badge in the console for transparency).
-  4. **Sticky effort upgrade cost:** Because `chat_template.jinja` places `Thinking effort level:` before the first non-system turn, escalating effort mid-conversation recomputes one prefill pass.
+  1. **MLX internal header dependency:** Custom NAX Metal kernels probe MLX internal headers (`probe_nax_headers()`) and fall back cleanly when unavailable, though major MLX upgrades may require updating NAX bindings.
+  2. **Tree speculative verify is opt-in:** While `L<=8` Top-2 tree verification (`tree_spec.py`) raises `τ` by `+10%–19%` with exact fp16 parity, unfused tree attention currently trails fused Metal linear verify by ~12% on M5, so linear Draft v4 remains default until custom fused Metal tree kernels are added.
+  3. **Sticky effort upgrade cost:** Because `chat_template.jinja` places `Thinking effort level:` before the first non-system turn, escalating effort mid-conversation recomputes one prefill pass (mitigated by short-followup hysteresis in `effort_router.py`).
 
 ---
 

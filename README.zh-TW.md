@@ -9,11 +9,14 @@
 專為 **Apple Silicon 統一記憶體架構** 與 **Inkling-2-Mini（`inkling2_loop`：26.4B-A3.4B 循環式稀疏 MoE）** 從第一性原理打造的極速 Metal/MLX 推論引擎、雙語混合 2/3-bit 量化管線、台灣繁體中文無損投機解碼、**256K 高併發多人服務系統**與原生 SwiftUI macOS 控制台。
 
 > [!TIP]
-> **核心實測亮點（Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5）**
-> - **Route 3A `mix18`（`8.94 GiB`）＋ 零尾數 `uint16_t` `VPT=8` 2-bit Metal 核 ＋ Stage 2 Draft v4（4-bit QAT + 64K 雙語短表）**：現役預設 **`k6_core4`** 於 30 題進階評測達成 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體字、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）@ `59.99 tok/s`**（可選 `k6_core5` 達成標準 `10/10`＋進階 `27/30` @ `53.17 tok/s`，兩者 40 題合計同為 `37/40`）。
-> - **自動難度思考路由（Route A）**：零 MLX 相依的 [`effort_router.py`](src/inkling_turbo/effort_router.py) 支援英／繁中／簡中訊號分派 `none` / `low` / `medium` / `high`（工具模式保底 `low`、連敗升級、單調 SHA-256 LRU `StickyEffortCache` 保護 Prefix KV 快取）；日常短對話 6 題實測 **`1.63×` 加速**（`16.95s → 10.39s`，省 **54% tokens**）。
-> - **三方同機對照（vs `FermionResearch/Neutrino-2`）**：30 題精度 **`28/30` 平手**、全任務平均解碼快 **`+9.6%`**（繁中／JSON／寫碼快 **`+14%～+35%`**）、長文 Prefill 快近 **2 倍**（`662–707` vs `356–429 tok/s`），且具備 **256K 上下文、多人連續批次閘道與 100% Apache-2.0 無限制授權**。
-> - **256K 高併發多人服務**：Hybrid Paged KV 池（SWA 1024 + FWHT-128 `k8v4` + Quest 4K 稀疏注意力，**每位 256K 活躍用戶僅佔 `3.35 GiB`**）＋ 64-tok 0-Copy Radix Prefix Tree。單台 M5 24 GB 實測通過 **20 人併發（40/40 `200 OK`、Peak `12.84 GiB` 零 OOM）**，一般錯開甜蜜點 **6–8 人**（校準推演：M5 Max 128 GB **12–15 人**、M5 Ultra 256 GB **20–30 人 @ 44–92 tok/s**）。
+> **核心實測亮點（`v0.2.0` · Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5）**
+> - **v0.2.0 全自動混合引擎（分組 2-bit `VPT=8` 核 ＋ `multi_user` 低併發 Draft v4 ＋ 自適應 SWA `INT8`）**：`multi_user` 單人實測飆升至 **`63.84 tok/s`**（**Python `85.01 tok/s`**、繁中 `45.46 tok/s`、JSON `61.07 tok/s`，Peak **`11.68 GiB`**），多人進入無縫切入連續批次；Route 3A `mix18`（`8.94 GiB`）於 30 題進階評測達 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體字、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）**。
+> - **三層零介入智慧自動調度（預設 `default_reasoning_effort=auto`）**：
+>   1. **1-Token 模型語義自評（[`self_router.py`](src/inkling_turbo/self_router.py)）**：零額外顯存 5 檔（`none/low/medium/high/xhigh`）自評＋`50 MiB` 無損 FP16 前綴快取（`~123–185 ms`，快取命中 `0.01 ms`），8 大領域 24 題全新盲測 **`24/24`（100%）@ `75.1 tok/s`**（20 題無咒語盲測 **`18/20` vs Regex `5/20`**）。
+>   2. **動態三段 MoE 核心精度（`k4 → k5 → k6`）**：免重啟、零額外顯存依單題自動切換（一般題 `K=4` 極速、`high` 升 `K=5`、`xhigh/max` 升原生無損 `K=6`）。
+>   3. **零關鍵字即時不確定度兜底（[`uncertainty.py`](src/inkling_turbo/uncertainty.py)）**：每步以目標 Logit 信心度（`~0.03 ms`）偵測模型持續猶豫並於生成中途自動補升 `K`（簡單題誤觸率 `0%`）。
+> - **三方同機對照（vs `FermionResearch/Neutrino-2`）**：30 題精度 **`28/30` 平手**、全任務平均解碼快 **`+9.6%`**（繁中／JSON／寫碼快 **`+14%～+35%`**）、長文 Prefill 快近 **2 倍**（`662–707` vs `356–429 tok/s`），且具備 **256K 上下文、多人連續批次閘道與 100% Apache-2.0 授權**。
+> - **全新原生 macOS 14+ SwiftUI 控制台（`v0.2.0`）**：統一 Obsidian/Pearl 設計系統、無邊框視窗、**`⌘K` 指令面板**、一鍵硬體全自動調校、每則回覆即時顯示 **`GPU K=4/5/6`** 與中途升檔徽章、三環即時遙測儀表板與 2×2 一鍵客戶端串接。
 
 ---
 
@@ -33,12 +36,11 @@
 
 ## 模型範圍與已知限制
 
-- **專精模型範圍**：Inkling-Turbo 專為 **`thinkingmachines/Inkling-2-Mini`（`inkling2_loop`）** 設計（實體 24 層展開為 48 邏輯層訪問：6 Prelude + 12 × 3 循環核心 + 6 Coda，128 路由專家，40 次 SWA `W=1024` + 8 次全域注意力），**並非**通用多模型推論引擎。
+- **主力模型與多模型後端（`v0.2.0`）**：Inkling-Turbo 核心專為 **`thinkingmachines/Inkling-2-Mini`（`inkling2_loop`）** 深度最佳化（48 邏輯層、128 路由專家、40 次 SWA + 8 次全域注意力），並透過可擴充 [`ModelBackend`](src/inkling_turbo/backends/) 抽象層原生支援 **`Qwen3-MoE`**（`<think>` 通道解析）與 **`gpt-oss`**（Harmony 通道解析）。
 - **已知限制**：
-  1. **MLX 內部標頭依賴**：客製 NAX Metal 核引用了 MLX 內部標頭（如 `steel/gemm/nax.h`），未來 MLX 大版本升級時可能需同步調整。
-  2. **尚未實作 `B=6..16` Grouped GEMM**：多人模式目前仍採逐對 `gather_qmv`，尚未將多位用戶路由至同一專家的權重合併讀取；此為 M5 Max / Ultra 最高報酬的下一步最佳化項目。
-  3. **啟發式 Auto Effort Router**：[`effort_router.py`](src/inkling_turbo/effort_router.py) 目前以規則式判斷，少數語意邊界題目可能誤判；控制台每則回覆下方均顯示思考等級膠囊標籤以利觀察。
-  4. **單調升級 Prefill 成本**：因 `chat_template.jinja` 將 `Thinking effort level:` 置於首則非系統訊息前，對話中途往上升級時當輪需重算一次 Prefill。
+  1. **MLX 內部標頭依賴**：客製 NAX Metal 核已具備啟動自動探測（`probe_nax_headers()`）與無縫降級機制，但未來 MLX 大版本升級時仍可能需同步微調 NAX 綁定。
+  2. **Tree 樹狀投機驗證預設關閉（選用）**：`L≤8` 分支樹驗證雖於繁中/難題拉高 `τ` `+10%～19%` 且 FP16 等價，但未融合樹狀注意力於 M5 上比融合線性核慢約 12%，故預設維持最快融合線性 Draft v4。
+  3. **單調升級 Prefill 成本**：因 `chat_template.jinja` 將 `Thinking effort level:` 置於首則非系統訊息前，對話中途升級思考層級時當輪需重算一次 Prefill（已加入短追問遲滯保護減少不必要重算）。
 
 ---
 

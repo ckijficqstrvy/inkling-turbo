@@ -422,6 +422,9 @@ struct AgentReplyMetrics: Equatable {
     var completionTokens: Int = 0
     var durationS: Double = 0
     var steps: Int = 1
+    var baseCoreK: Int? = nil
+    var finalCoreK: Int? = nil
+    var kEscalations: Int = 0
 }
 
 struct FeaturePluginItem: Codable, Identifiable {

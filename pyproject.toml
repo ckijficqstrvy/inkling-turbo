@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "inkling-turbo"
-version = "0.1.1"
+version = "0.2.0"
 description = "Dedicated Apple Silicon Metal/MLX inference engine and 256K multi-user gateway for Inkling-2-Mini (inkling2_loop)"
 readme = "README.md"
 license = { text = "Apache-2.0" }

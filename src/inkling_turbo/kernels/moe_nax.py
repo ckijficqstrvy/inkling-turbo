@@ -24,7 +24,7 @@ import logging
 import math
 import threading
 from pathlib import Path
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
 import mlx.core as mx
 
@@ -53,6 +53,38 @@ _MLX_UTILS_HEADERS = (
 )
 
 _MLX_MM_HEADERS = ("mlx/backend/metal/kernels/steel/gemm/nax.h",)
+
+_NAX_PROBE_LOCK = threading.Lock()
+_NAX_PROBE_STATE: Optional[dict[str, Any]] = None
+
+
+def probe_nax_headers() -> dict[str, Any]:
+    """Check MLX internal NAX header presence and return structured diagnostics (cached)."""
+    global _NAX_PROBE_STATE
+    if _NAX_PROBE_STATE is not None:
+        return dict(_NAX_PROBE_STATE)
+    with _NAX_PROBE_LOCK:
+        if _NAX_PROBE_STATE is not None:
+            return dict(_NAX_PROBE_STATE)
+        root = Path(mx.__file__).parent / "include"
+        missing = [p for p in _MLX_MM_HEADERS if not (root / p).is_file()]
+        ok = bool(root.is_dir() and not missing and nax_available())
+        reason = "ok"
+        if not root.is_dir():
+            reason = f"MLX include dir missing ({root}); falling back to standard MLX kernels"
+        elif missing:
+            reason = f"MLX internal NAX headers missing ({missing}); falling back to standard MLX kernels"
+        elif not nax_available():
+            reason = "Metal 4 NAX tensor unit probe unavailable on this GPU/MLX version; falling back cleanly"
+        if not ok:
+            logger.warning("[moe_nax] %s (mlx=%s)", reason, getattr(mx, "__version__", "unknown"))
+        _NAX_PROBE_STATE = {
+            "ok": ok,
+            "mlx_version": getattr(mx, "__version__", "unknown"),
+            "missing_headers": missing,
+            "reason": reason,
+        }
+        return dict(_NAX_PROBE_STATE)
 
 
 def _read_mlx_headers(paths: tuple[str, ...]) -> Optional[str]:
@@ -1068,7 +1100,7 @@ def supports(
     bits: int,
     row_map: Optional[mx.array] = None,
 ) -> bool:
-    if not nax_available():
+    if not nax_available() or not probe_nax_headers()["ok"]:
         return False
     if x.dtype not in (mx.bfloat16, mx.float16):
         return False

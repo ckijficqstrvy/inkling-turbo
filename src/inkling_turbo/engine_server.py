@@ -139,7 +139,7 @@ class EngineWorkerState:
         self.vision_gib = self.bundle.vision_gb
         self.load_time_s = self.bundle.load_time_s
         self.draft: Optional[DFlash2DraftModel] = None
-        if draft_mode == "dflash2" and self.serving_mode == "solo_turbo":
+        if draft_mode == "dflash2":
             self.draft, d_load, d_gib = load_dflash2_draft(draft_model_id, draft_bits=draft_bits)
             if self.draft_shortlist_size > 0 and hasattr(self.draft, "apply_shortlist"):
                 self.draft.apply_shortlist(
@@ -149,17 +149,18 @@ class EngineWorkerState:
                 )
             self.draft_load_time_s = d_load
             self.draft_gib = d_gib
-        elif draft_mode == "dflash2" and self.serving_mode == "multi_user":
-            print(
-                "[engine] multi_user mode active: skipping DFlash 2 draft load to dedicate memory to Hybrid Paged KV Pool",
-                flush=True,
-            )
+            if self.serving_mode == "multi_user":
+                print(
+                    f"[engine] multi_user low-concurrency speculative fast-path enabled (draft={d_gib:.2f} GiB)",
+                    flush=True,
+                )
 
         self.scheduler = ContinuousBatchingScheduler(
             self.bundle,
             runtime=self.runtime,
             serving_mode=self.serving_mode,
             draft=self.draft,
+            draft_gib=self.draft_gib,
             draft_head_bits=self.draft_head_bits,
             block_size=self.block_size,
             adaptive_draft=self.adaptive_draft,
@@ -194,7 +195,7 @@ class EngineWorkerState:
             "swa_kv_dtype": self.scheduler.swa_kv_dtype,
             "disk_kv_cache": self.disk_kv_cache,
             "disk_kv_max_gib": self.disk_kv_max_gib,
-            "draft": self.draft_mode if self.serving_mode == "solo_turbo" else "off",
+            "draft": self.draft_mode if self.draft is not None else "off",
             "draft_model": self.draft_model_id,
             "draft_shortlist_size": self.draft_shortlist_size,
             "draft_max_ctx": self.draft_max_ctx,
@@ -492,6 +493,26 @@ class _EngineHandler(BaseHTTPRequestHandler):
                 self._send_json(400, {"error": str(exc)})
             return
 
+        if path == "/internal/classify_effort":
+            try:
+                payload = self._read_json_body()
+                sched = getattr(self.state, "scheduler", None)
+                if sched is None:
+                    self._send_json(503, {"error": "scheduler_unavailable"})
+                    return
+                res = sched.classify_effort(
+                    payload.get("messages"),
+                    has_tools=bool(payload.get("has_tools", False)),
+                    mode=str(payload.get("mode") or "plain"),
+                    sticky_effort=payload.get("sticky_effort"),
+                    failure_count=int(payload.get("failure_count") or 0),
+                    timeout_s=float(payload.get("timeout_s") or 0.6),
+                )
+                self._send_json(200, res.to_dict())
+            except Exception as exc:
+                self._send_json(400, {"error": str(exc)})
+            return
+
         if path == "/internal/generate":
             self._handle_generate()
             return
@@ -740,6 +761,7 @@ class _EngineHandler(BaseHTTPRequestHandler):
                 "decode_tps": round(final_res.decode_tps, 2) if final_res else 0.0,
                 "peak_metal_gib": round(final_res.peak_metal_gib, 3) if final_res else 0.0,
                 "spec_stats": final_res.spec_stats if final_res else None,
+                "uncertainty_stats": final_res.uncertainty_stats if final_res else None,
             }
 
             if final_res is not None:

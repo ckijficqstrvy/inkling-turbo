@@ -6,10 +6,13 @@ from __future__ import annotations
 import base64
 import ctypes
 import ctypes.util
+import hashlib
 import io
 import math
+import threading
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -522,6 +525,59 @@ class Inkling2VisionEncoderLayer(nn.Module):
         return x + self.lambda_2.astype(mlp_res.dtype) * mlp_res
 
 
+class VisionEmbeddingCache:
+    """Thread-safe SHA-256 LRU cache avoiding redundant 23-layer Vision Tower passes across multi-turn chats."""
+
+    def __init__(self, max_entries: int = 16, max_bytes: int = 128 * 1024 * 1024) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._max_bytes = max(1024 * 1024, int(max_bytes))
+        self._lock = threading.Lock()
+        self._entries: OrderedDict[str, tuple[mx.array, int]] = OrderedDict()
+        self._total_bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    @staticmethod
+    def make_key(pixel_values: mx.array, image_grid_thw: np.ndarray) -> str:
+        mx.eval(pixel_values)
+        pv_np = np.asarray(pixel_values.astype(mx.float32))
+        grid_np = np.asarray(image_grid_thw, dtype=np.int32)
+        h = hashlib.sha256()
+        h.update(str(pv_np.shape).encode("ascii"))
+        h.update(grid_np.tobytes())
+        h.update(pv_np.tobytes())
+        return h.hexdigest()
+
+    def get(self, key: str) -> Optional[mx.array]:
+        with self._lock:
+            item = self._entries.get(key)
+            if item is None:
+                self.misses += 1
+                return None
+            self.hits += 1
+            self._entries.move_to_end(key)
+            return item[0]
+
+    def put(self, key: str, embeds: mx.array) -> None:
+        nbytes = int(embeds.nbytes)
+        if nbytes > self._max_bytes:
+            return
+        with self._lock:
+            old = self._entries.pop(key, None)
+            if old is not None:
+                self._total_bytes -= old[1]
+            self._entries[key] = (embeds, nbytes)
+            self._total_bytes += nbytes
+            while len(self._entries) > self._max_entries or self._total_bytes > self._max_bytes:
+                _, (_, ev_bytes) = self._entries.popitem(last=False)
+                self._total_bytes -= ev_bytes
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+
 class Inkling2VisionModel(nn.Module):
     """MLX implementation of Inkling2VisionModel matching `vision_tower.*` safetensors layout."""
 
@@ -536,9 +592,23 @@ class Inkling2VisionModel(nn.Module):
         self.proj_out = nn.Linear(
             config.projection_hidden_dim, config.text_hidden_size, bias=config.projector_bias
         )
+        self._embed_cache = VisionEmbeddingCache()
 
-    def __call__(self, pixel_values: mx.array, image_grid_thw: np.ndarray) -> mx.array:
+    def __call__(
+        self,
+        pixel_values: mx.array,
+        image_grid_thw: np.ndarray,
+        *,
+        use_cache: bool = False,
+    ) -> mx.array:
         """Encode preprocessed image patches into LM space embeddings `(total_lm_tokens, text_hidden_size)`."""
+        cache_key: Optional[str] = None
+        if use_cache:
+            cache_key = VisionEmbeddingCache.make_key(pixel_values, image_grid_thw)
+            cached = self._embed_cache.get(cache_key)
+            if cached is not None:
+                return cached
+
         merge = self.config.adapter_merge_size
         patch_grid_thw = np.asarray(image_grid_thw, dtype=np.int32) * np.array([[1, merge, merge]], dtype=np.int32)
         counts = (patch_grid_thw[:, 0] * patch_grid_thw[:, 1] * patch_grid_thw[:, 2]).tolist()
@@ -564,7 +634,11 @@ class Inkling2VisionModel(nn.Module):
             pos += ln
         patch_states = mx.concatenate(patch_chunks, axis=0)
         merged = patch_states.reshape(-1, (merge**2) * self.config.hidden_size)
-        return self.proj_out(nn.gelu(self.proj_in(merged)))
+        out = self.proj_out(nn.gelu(self.proj_in(merged)))
+        if use_cache and cache_key is not None:
+            mx.eval(out)
+            self._embed_cache.put(cache_key, out)
+        return out
 
 
 def build_chunk_inputs_embeds(

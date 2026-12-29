@@ -645,6 +645,41 @@ class DFlash2DraftModel(nn.Module):
             shortlist_ids=self.shortlist_ids,
         )
 
+    def propose_tree(
+        self,
+        anchor_token: int,
+        target_hidden: mx.array,
+        cache: list[Any],
+        temperature: float,
+        *,
+        max_nodes: int = 8,
+        branch_conf_thresh: float = 0.72,
+        min_alt_prob: float = 0.15,
+    ):
+        """Propose a compact L<=max_nodes Top-2 branching SpeculativeTree from DFlash 2."""
+        from .tree_spec import build_speculative_tree
+
+        bs = max(2, min(int(max_nodes), int(self.config.block_size)))
+        mask_id = int(self.config.mask_token_id)
+        block = mx.array([[int(anchor_token)] + [mask_id] * (bs - 1)], dtype=mx.int32)
+        _, indices, probs = self.propose(
+            block,
+            target_hidden,
+            cache,
+            temperature,
+            logits_start=1,
+            return_greedy_probs=True,
+        )
+        assert probs is not None
+        return build_speculative_tree(
+            int(anchor_token),
+            indices,
+            probs,
+            max_nodes=max_nodes,
+            branch_conf_thresh=branch_conf_thresh,
+            min_alt_prob=min_alt_prob,
+        )
+
 
 def trim_draft_cache(cache: list[Any], num_tokens: int) -> None:
     if num_tokens <= 0:

@@ -511,7 +511,9 @@ class AsyncGatewayServer:
             forced = cfg["default_reasoning_effort"]
             if forced == "auto":
                 sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
-                eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+                eff_routed, _ = self.mgr.engine.classify_effort_auto(
+                    messages, has_tools=has_tools, sticky_effort=sticky
+                )
                 return eff_routed
             return forced
         hdr = _header_get(headers, "X-Thinking-Level") or None
@@ -519,7 +521,9 @@ class AsyncGatewayServer:
         resolved = eff if eff is not None else cfg["default_reasoning_effort"]
         if resolved == "auto":
             sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
-            eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+            eff_routed, _ = self.mgr.engine.classify_effort_auto(
+                messages, has_tools=has_tools, sticky_effort=sticky
+            )
             return eff_routed
         if has_tools and str(resolved).strip().lower() in ("none", "0", "0.0", "off"):
             return "low"
@@ -1177,14 +1181,22 @@ class AsyncGatewayServer:
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
             if et == "done":
+                u_stats = ev.get("uncertainty_stats")
+                usage_obj: dict[str, Any] = {
+                    "prompt_tokens": ev.get("prompt_tokens", 0),
+                    "completion_tokens": ev.get("completion_tokens", 0),
+                    "total_tokens": ev.get("prompt_tokens", 0) + ev.get("completion_tokens", 0),
+                }
+                if isinstance(u_stats, dict):
+                    usage_obj["inkling_k"] = {
+                        "base_k": u_stats.get("base_k"),
+                        "final_k": u_stats.get("final_k"),
+                        "escalations": u_stats.get("escalations", 0),
+                    }
                 return await _sse_obj({
                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": ev.get("finish_reason", "stop")}],
-                    **({"usage": {
-                        "prompt_tokens": ev.get("prompt_tokens", 0),
-                        "completion_tokens": ev.get("completion_tokens", 0),
-                        "total_tokens": ev.get("prompt_tokens", 0) + ev.get("completion_tokens", 0),
-                    }} if include_usage else {}),
+                    **({"usage": usage_obj} if include_usage else {}),
                 })
             return True
 

@@ -1667,6 +1667,18 @@ def nax_available() -> bool:
             )
             mx.eval(out)
             _KERNELS["nax_ok"] = True
-        except Exception:
+            _KERNELS["nax_error"] = None
+        except Exception as exc:
             _KERNELS["nax_ok"] = False
+            _KERNELS["nax_error"] = f"{type(exc).__name__}: {exc}"
     return bool(_KERNELS["nax_ok"]) and mx.default_device() == mx.gpu
+
+
+def nax_probe_status() -> dict[str, Any]:
+    """Return cached Metal 4 NAX probe result and any fallback diagnostic message."""
+    ok = nax_available()
+    return {
+        "nax_available": ok,
+        "mlx_version": getattr(mx, "__version__", "unknown"),
+        "error": _KERNELS.get("nax_error"),
+    }

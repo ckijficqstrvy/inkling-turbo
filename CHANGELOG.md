@@ -4,6 +4,29 @@ All notable changes to **Inkling-Turbo** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-30 (Unified Auto-Turbo Engine, 3-Layer Auto Routing & Redesigned Console)
+
+### Added
+- **Multi-Row Grouped 2-bit `VPT=8` MoE Metal Kernel (`kernels/moe_verify.py`, `model.py`):** Compile-time unrolled `M=1..4` `gather_qmm_grouped_b2` and `gather_qmm_grouped_softcapped_swiglu_b2` with L2 expert chunk grouping (`48 <= pairs < 512`), delivering **`1.05×–1.17×`** speedup on M5 Zipfian MoE routing with bit-exact parity (`tests/test_grouped_b2_moe.py`, 52/52 passed).
+- **`multi_user` Low-Concurrency Paged Speculative Decoding (`paged_cache.py`, `kernels/paged_kv.py`, `scheduler.py`, `engine_server.py`):** Added atomic `build_verify_context` / `commit_paged_verify`, `force_start` post-wrap SWA ring extraction, 4-tap conv verify rollback hooks, and `B=1` Prompt Lookup + Draft v4 in `multi_user` mode — boosting solo `multi_user` speed from `~26.5–38.5 tok/s` to **`63.84 tok/s`** mean (**Python `85.01 tok/s`**, zh-TW `45.46 tok/s`, JSON `61.07 tok/s`, Peak `11.68 GiB`) while seamlessly transitioning to continuous batching when additional users arrive.
+- **3-Layer Zero-Friction Auto-Intelligence:**
+  1. **1-Token Model Self-Router (`self_router.py`, `/internal/classify_effort`):** Zero-extra-RAM 5-class (`none/low/medium/high/xhigh`) semantic difficulty classifier running a single forward pass on the already-loaded target model with a compact exact-FP16 system-prompt prefix cache (`50.16 MiB`, cutting classification latency `366.8 ms → 185.1 ms`, short prompts `123 ms`, `0.01 ms` on LRU hit). Achieved **`18/20 (90%)`** vs regex `5/20 (25%)` on unseen zero-magic-word blind tests and **`24/24 (100%)`** across 8 domains at **`75.1 tok/s`** mean decode.
+  2. **Dynamic 3-Tier MoE Core Escalation (`config.py`, `scheduler.py`):** Live zero-restart `moe_core_top_k` adaptation per request (`none/low/medium → K=4`, `high → K=5`, `xhigh/max → K=6` native lossless), taking the batch maximum in mixed-effort multi-user batches.
+  3. **Keyword-Free Live `UncertaintyEscalator` (`uncertainty.py`, `scheduler.py`):** Computes exact target-logit confidence `p1 = exp(max(z) - logsumexp(z))` (~0.03 ms, zero extra passes) and monotonically escalates `K=4 → 5 → 6` mid-request on sustained hesitation (`0/10` false escalations on trivial traps).
+- **Adaptive SWA `INT8` KV Pool (`hardware_profile.py`, `scheduler.py`):** Defaults `multi_user` SWA KV cache to `int8` on `<= 32 GB` Macs (`320 → 160 MiB` SWA pool, zero throughput regression).
+- **Pluggable `ModelBackend` Multi-Model Abstraction (`src/inkling_turbo/backends/`, `loader.py`):** Added `Inkling2LoopBackend`, `Qwen3MoEForCausalLM` + `ThinkTagChannelParser`, `GptOssForCausalLM` + `HarmonyChannelParser`, and `BackendRegistry` with auto-dispatch (`tests/test_model_backends.py`).
+- **Opt-In `L<=8` Tree Speculative Decoding Primitives (`tree_spec.py`, `dflash2.py`, `cache.py`, `model.py`, `speculative.py`):** Exact Top-2 branching tree verification, `tree_short_conv`, `banded_additive_mask_tree`, and lossless SpecInfer rejection sampling (verified `argmax_equal=True` in fp16; kept `adaptive_tree=False` by default because fused Metal linear verify remains ~12% faster on M5 until custom fused Metal tree kernels are added).
+- **Workflow Hardening (`effort_router.py`, `vision.py`, `kernels/moe_nax.py`, `kernels/attention.py`):** Short-followup KV-preserving hysteresis, SHA-256 LRU `VisionEmbeddingCache`, and clean `probe_nax_headers()` / `nax_probe_status()` diagnostics.
+- **Native SwiftUI macOS Console v0.2.0 Redesign (`app/InklingTurboConsole/`):**
+  - New unified `DesignSystem.swift` (Obsidian/Pearl surfaces, Cyan–Cobalt gradient, `SurfaceCard`, `MetricRingGauge`, `LivePulseDot`, `PageHeaderBar`) and `.hiddenTitleBar` window chrome with upgraded v0.2.0 AppIcon (`scripts/build_macos_app.sh`).
+  - Raycast-style **`⌘K` Command Palette** (`CommandPaletteView.swift`) and `⌘1–⌘7` / `⇧⌘O` / `⌘N` shortcuts.
+  - **Zero-Friction Hardware Autopilot** replacing redundant legacy presets (automatically selects `multi_user` + Draft v4 + SWA `int8` on `>= 24 GB` Macs or compact `solo_turbo` on `<= 18 GB` Macs).
+  - Real-time **`GPU K=4 / K=5 / K=6`** and mid-request **`GPU K4→K5`** escalation badges in `AgentTestView`, upgraded 3-ring telemetry hero + smooth gradient sparklines in `ObservabilityView`, 2×2 one-click client connect cards in `GatewayView`, and severity-filtered obsidian terminal in `LogsView`.
+
+### Changed
+- **Default reasoning effort switched to `"auto"`** (`gateway.py`, `agent/runtime.py`) so all clients benefit out of the box from 1-Token Self-Routing + dynamic `K=4/5/6` while preserving fast `none` routing for simple prompts.
+- Bumped package and macOS Console bundle versions to `0.2.0` (`pyproject.toml`, `src/inkling_turbo/__init__.py`, `scripts/build_macos_app.sh`).
+
 ## [0.1.1] - 2026-12-28 (Security Hardening & Compliance)
 
 ### Security

@@ -449,6 +449,523 @@ def _b2_gs64_vpt8_kernel():
     )
 
 
+_RANK_AND_CHUNK_SOURCE = r"""
+    const uint lid = thread_index_in_simdgroup;
+    threadgroup uint32_t s_rhs[1024];
+    threadgroup uint32_t s_ord[1024];
+
+    for (uint p = lid; p < N_PAIRS; p += 32u) {
+      s_rhs[p] = rhs[p];
+      chunk_starts[p] = 0u;
+      chunk_lens[p] = 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint p = lid; p < N_PAIRS; p += 32u) {
+      const uint e = s_rhs[p];
+      uint rank = 0u;
+      for (uint q = 0u; q < N_PAIRS; ++q) {
+        const uint f = s_rhs[q];
+        rank += (f < e || (f == e && q < p)) ? 1u : 0u;
+      }
+      s_ord[rank] = p;
+      order[rank] = p;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (lid == 0u) {
+      uint c = 0u;
+      uint i = 0u;
+      while (i < N_PAIRS) {
+        const uint e = s_rhs[s_ord[i]];
+        uint j = i + 1u;
+        const uint lim = min(uint(N_PAIRS), i + uint(MAX_GROUP));
+        while (j < lim && s_rhs[s_ord[j]] == e) {
+          ++j;
+        }
+        chunk_starts[c] = i;
+        chunk_lens[c] = j - i;
+        ++c;
+        i = j;
+      }
+    }
+"""
+
+
+@cache
+def _rank_and_chunk_kernel():
+    return mx.fast.metal_kernel(
+        name="inkling_turbo_moe_verify_rank_and_chunk",
+        input_names=["rhs"],
+        output_names=["order", "chunk_starts", "chunk_lens"],
+        source=_RANK_AND_CHUNK_SOURCE,
+    )
+
+
+def pair_order_and_chunks(
+    rhs: mx.array, max_group: int = 4
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Return ``(order, chunk_starts, chunk_lens)`` grouping same-expert pairs up to ``max_group``."""
+    pairs = int(rhs.shape[0])
+    if pairs > MAX_PAIRS:
+        raise ValueError(f"pair_order_and_chunks supports at most {MAX_PAIRS} pairs, got {pairs}")
+    return _rank_and_chunk_kernel()(
+        inputs=[rhs.astype(mx.uint32)],
+        template=[("N_PAIRS", pairs), ("MAX_GROUP", int(max_group))],
+        grid=(32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(pairs,), (pairs,), (pairs,)],
+        output_dtypes=[mx.uint32, mx.uint32, mx.uint32],
+    )
+
+
+_B2_GS64_VPT8_GROUPED_HEADER = r"""
+using namespace metal;
+
+template <typename T, int K_SIZE, int N_SIZE, int LHS_DIV, int M>
+inline void run_grouped_b2(
+    const device T* x,
+    const device uint8_t* ws,
+    const device T* sc,
+    const device T* bs,
+    device T* y,
+    const thread uint* ps,
+    const uint simd_lid,
+    const int out_row) {
+  constexpr int in_vec_size_w = K_SIZE / 4;
+  constexpr int in_vec_size_g = K_SIZE / 64;
+  const device T* xp[M];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    xp[m] = x + size_t(ps[m] / LHS_DIV) * K_SIZE + int(simd_lid) * 8;
+  }
+  float res[M][4];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) res[m][r] = 0.0f;
+  }
+
+  int k = 0;
+  for (; k + 256 <= K_SIZE; k += 256) {
+    float4 xlo[M], xhi[M];
+    float xsum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const device T* xm = xp[m];
+      float x0 = float(xm[0]), x1 = float(xm[1]), x2 = float(xm[2]), x3 = float(xm[3]);
+      float x4 = float(xm[4]), x5 = float(xm[5]), x6 = float(xm[6]), x7 = float(xm[7]);
+      xsum[m] = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      xlo[m] = float4(x0, x1 * 0.25f, x2 * 0.0625f, x3 * 0.015625f);
+      xhi[m] = float4(x4, x5 * 0.25f, x6 * 0.0625f, x7 * 0.015625f);
+      xp[m] = xm + 256;
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      uint16_t pk = *(const device uint16_t*)(ws + r * in_vec_size_w);
+      uint lo = pk & 0xffu, hi = pk >> 8u;
+      float4 wlo = float4(lo & 0x03u, lo & 0x0cu, lo & 0x30u, lo & 0xc0u);
+      float4 whi = float4(hi & 0x03u, hi & 0x0cu, hi & 0x30u, hi & 0xc0u);
+      float s = float(sc[r * in_vec_size_g]);
+      float b = float(bs[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        res[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+    ws += 64; sc += 4; bs += 4;
+  }
+  if (k < K_SIZE && int(simd_lid) * 8 < (K_SIZE - k)) {
+    float4 xlo[M], xhi[M];
+    float xsum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const device T* xm = xp[m];
+      float x0 = float(xm[0]), x1 = float(xm[1]), x2 = float(xm[2]), x3 = float(xm[3]);
+      float x4 = float(xm[4]), x5 = float(xm[5]), x6 = float(xm[6]), x7 = float(xm[7]);
+      xsum[m] = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      xlo[m] = float4(x0, x1 * 0.25f, x2 * 0.0625f, x3 * 0.015625f);
+      xhi[m] = float4(x4, x5 * 0.25f, x6 * 0.0625f, x7 * 0.015625f);
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      uint16_t pk = *(const device uint16_t*)(ws + r * in_vec_size_w);
+      uint lo = pk & 0xffu, hi = pk >> 8u;
+      float4 wlo = float4(lo & 0x03u, lo & 0x0cu, lo & 0x30u, lo & 0xc0u);
+      float4 whi = float4(hi & 0x03u, hi & 0x0cu, hi & 0x30u, hi & 0xc0u);
+      float s = float(sc[r * in_vec_size_g]);
+      float b = float(bs[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        res[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+  }
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      float v = simd_sum(res[m][r]);
+      if (simd_lid == 0) {
+        y[size_t(ps[m]) * N_SIZE + out_row + r] = static_cast<T>(v);
+      }
+    }
+  }
+}
+
+template <typename T, int K_SIZE, int INTER, int LHS_DIV, int M>
+inline void run_grouped_b2_swiglu(
+    const device T* x,
+    const device uint8_t* wg,
+    const device uint8_t* wu,
+    const device T* scg,
+    const device T* scu,
+    const device T* bsg,
+    const device T* bsu,
+    device T* y,
+    const thread uint* ps,
+    const uint simd_lid,
+    const int out_col,
+    const float gcap,
+    const float ucap) {
+  constexpr int in_vec_size_w = K_SIZE / 4;
+  constexpr int in_vec_size_g = K_SIZE / 64;
+  const device T* xp[M];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    xp[m] = x + size_t(ps[m] / LHS_DIV) * K_SIZE + int(simd_lid) * 8;
+  }
+  float rg[M][2];
+  float ru[M][2];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    rg[m][0] = 0.0f; rg[m][1] = 0.0f;
+    ru[m][0] = 0.0f; ru[m][1] = 0.0f;
+  }
+
+  int k = 0;
+  for (; k + 256 <= K_SIZE; k += 256) {
+    float4 xlo[M], xhi[M];
+    float xsum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const device T* xm = xp[m];
+      float x0 = float(xm[0]), x1 = float(xm[1]), x2 = float(xm[2]), x3 = float(xm[3]);
+      float x4 = float(xm[4]), x5 = float(xm[5]), x6 = float(xm[6]), x7 = float(xm[7]);
+      xsum[m] = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      xlo[m] = float4(x0, x1 * 0.25f, x2 * 0.0625f, x3 * 0.015625f);
+      xhi[m] = float4(x4, x5 * 0.25f, x6 * 0.0625f, x7 * 0.015625f);
+      xp[m] = xm + 256;
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      uint16_t pg = *(const device uint16_t*)(wg + r * in_vec_size_w);
+      uint lo = pg & 0xffu, hi = pg >> 8u;
+      float4 wlo = float4(lo & 0x03u, lo & 0x0cu, lo & 0x30u, lo & 0xc0u);
+      float4 whi = float4(hi & 0x03u, hi & 0x0cu, hi & 0x30u, hi & 0xc0u);
+      float s = float(scg[r * in_vec_size_g]);
+      float b = float(bsg[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        rg[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      uint16_t pu = *(const device uint16_t*)(wu + r * in_vec_size_w);
+      uint lo = pu & 0xffu, hi = pu >> 8u;
+      float4 wlo = float4(lo & 0x03u, lo & 0x0cu, lo & 0x30u, lo & 0xc0u);
+      float4 whi = float4(hi & 0x03u, hi & 0x0cu, hi & 0x30u, hi & 0xc0u);
+      float s = float(scu[r * in_vec_size_g]);
+      float b = float(bsu[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        ru[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+    wg += 64; wu += 64; scg += 4; scu += 4; bsg += 4; bsu += 4;
+  }
+  if (k < K_SIZE && int(simd_lid) * 8 < (K_SIZE - k)) {
+    float4 xlo[M], xhi[M];
+    float xsum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const device T* xm = xp[m];
+      float x0 = float(xm[0]), x1 = float(xm[1]), x2 = float(xm[2]), x3 = float(xm[3]);
+      float x4 = float(xm[4]), x5 = float(xm[5]), x6 = float(xm[6]), x7 = float(xm[7]);
+      xsum[m] = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      xlo[m] = float4(x0, x1 * 0.25f, x2 * 0.0625f, x3 * 0.015625f);
+      xhi[m] = float4(x4, x5 * 0.25f, x6 * 0.0625f, x7 * 0.015625f);
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      uint16_t pg = *(const device uint16_t*)(wg + r * in_vec_size_w);
+      uint lo = pg & 0xffu, hi = pg >> 8u;
+      float4 wlo = float4(lo & 0x03u, lo & 0x0cu, lo & 0x30u, lo & 0xc0u);
+      float4 whi = float4(hi & 0x03u, hi & 0x0cu, hi & 0x30u, hi & 0xc0u);
+      float s = float(scg[r * in_vec_size_g]);
+      float b = float(bsg[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        rg[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      uint16_t pu = *(const device uint16_t*)(wu + r * in_vec_size_w);
+      uint lo = pu & 0xffu, hi = pu >> 8u;
+      float4 wlo = float4(lo & 0x03u, lo & 0x0cu, lo & 0x30u, lo & 0xc0u);
+      float4 whi = float4(hi & 0x03u, hi & 0x0cu, hi & 0x30u, hi & 0xc0u);
+      float s = float(scu[r * in_vec_size_g]);
+      float b = float(bsu[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        ru[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+  }
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    #pragma unroll
+    for (int r = 0; r < 2; ++r) {
+      float g = simd_sum(rg[m][r]);
+      float u = simd_sum(ru[m][r]);
+      if (simd_lid == 0) {
+        float gg = float(static_cast<T>(g));
+        float uu = float(static_cast<T>(u));
+        float sig = 1.0f / (1.0f + metal::exp(-metal::abs(gg)));
+        sig = gg < 0.0f ? 1.0f - sig : sig;
+        y[size_t(ps[m]) * INTER + out_col + r] = static_cast<T>(
+            metal::precise::tanh(gg / gcap) * gcap * sig * metal::precise::tanh(uu / ucap) * ucap);
+      }
+    }
+  }
+}
+"""
+
+_B2_GS64_VPT8_GROUPED_SOURCE = r"""
+    const uint c_idx = threadgroup_position_in_grid.y;
+    const uint m_len = chunk_lens[c_idx];
+    if (m_len == 0u) return;
+
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const uint c_start = chunk_starts[c_idx];
+
+    const uint p0 = order[c_start];
+    const size_t expert = size_t(rhs[p0]);
+
+    const int in_vec_size_w = K_SIZE / 4;
+    const int in_vec_size_g = K_SIZE / 64;
+    const int out_row = int(threadgroup_position_in_grid.z) * 8 + int(simd_gid) * 4;
+
+    const device uint8_t* ws = (const device uint8_t*)w +
+        expert * (size_t(N_SIZE) * in_vec_size_w) + size_t(out_row) * in_vec_size_w +
+        int(simd_lid) * 2;
+    const device T* sc = scales + expert * (size_t(N_SIZE) * in_vec_size_g) +
+        size_t(out_row) * in_vec_size_g + (int(simd_lid) >> 3);
+    const device T* bs = biases + expert * (size_t(N_SIZE) * in_vec_size_g) +
+        size_t(out_row) * in_vec_size_g + (int(simd_lid) >> 3);
+
+    uint ps[4];
+    ps[0] = p0;
+    if (m_len == 1u) {
+      run_grouped_b2<T, K_SIZE, N_SIZE, LHS_DIV, 1>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    } else if (m_len == 2u) {
+      ps[1] = order[c_start + 1u];
+      run_grouped_b2<T, K_SIZE, N_SIZE, LHS_DIV, 2>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    } else if (m_len == 3u) {
+      ps[1] = order[c_start + 1u];
+      ps[2] = order[c_start + 2u];
+      run_grouped_b2<T, K_SIZE, N_SIZE, LHS_DIV, 3>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    } else {
+      ps[1] = order[c_start + 1u];
+      ps[2] = order[c_start + 2u];
+      ps[3] = order[c_start + 3u];
+      run_grouped_b2<T, K_SIZE, N_SIZE, LHS_DIV, 4>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    }
+"""
+
+_B2_GS64_VPT8_GROUPED_SWIGLU_SOURCE = r"""
+    const uint c_idx = threadgroup_position_in_grid.y;
+    const uint m_len = chunk_lens[c_idx];
+    if (m_len == 0u) return;
+
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const uint c_start = chunk_starts[c_idx];
+
+    const uint p0 = order[c_start];
+    const size_t expert = size_t(rhs[p0]);
+
+    const int in_vec_size_w = K_SIZE / 4;
+    const int in_vec_size_g = K_SIZE / 64;
+    const int out_col = int(threadgroup_position_in_grid.z) * 4 + int(simd_gid) * 2;
+    const size_t exp_w = expert * (size_t(2 * INTER) * in_vec_size_w);
+    const size_t exp_g = expert * (size_t(2 * INTER) * in_vec_size_g);
+
+    const device uint8_t* wg = (const device uint8_t*)w + exp_w +
+        size_t(out_col) * in_vec_size_w + int(simd_lid) * 2;
+    const device uint8_t* wu = wg + size_t(INTER) * in_vec_size_w;
+    const device T* scg = scales + exp_g + size_t(out_col) * in_vec_size_g + (int(simd_lid) >> 3);
+    const device T* scu = scg + size_t(INTER) * in_vec_size_g;
+    const device T* bsg = biases + exp_g + size_t(out_col) * in_vec_size_g + (int(simd_lid) >> 3);
+    const device T* bsu = bsg + size_t(INTER) * in_vec_size_g;
+
+    uint ps[4];
+    ps[0] = p0;
+    if (m_len == 1u) {
+      run_grouped_b2_swiglu<T, K_SIZE, INTER, LHS_DIV, 1>(
+          x, wg, wu, scg, scu, bsg, bsu, y, ps, simd_lid, out_col, GCAP, UCAP);
+    } else if (m_len == 2u) {
+      ps[1] = order[c_start + 1u];
+      run_grouped_b2_swiglu<T, K_SIZE, INTER, LHS_DIV, 2>(
+          x, wg, wu, scg, scu, bsg, bsu, y, ps, simd_lid, out_col, GCAP, UCAP);
+    } else if (m_len == 3u) {
+      ps[1] = order[c_start + 1u];
+      ps[2] = order[c_start + 2u];
+      run_grouped_b2_swiglu<T, K_SIZE, INTER, LHS_DIV, 3>(
+          x, wg, wu, scg, scu, bsg, bsu, y, ps, simd_lid, out_col, GCAP, UCAP);
+    } else {
+      ps[1] = order[c_start + 1u];
+      ps[2] = order[c_start + 2u];
+      ps[3] = order[c_start + 3u];
+      run_grouped_b2_swiglu<T, K_SIZE, INTER, LHS_DIV, 4>(
+          x, wg, wu, scg, scu, bsg, bsu, y, ps, simd_lid, out_col, GCAP, UCAP);
+    }
+"""
+
+
+@cache
+def _b2_gs64_vpt8_grouped_kernel():
+    return mx.fast.metal_kernel(
+        name="inkling_turbo_moe_grouped_b2_gs64_vpt8",
+        input_names=["x", "w", "scales", "biases", "rhs", "order", "chunk_starts", "chunk_lens"],
+        output_names=["y"],
+        header=_B2_GS64_VPT8_GROUPED_HEADER,
+        source=_B2_GS64_VPT8_GROUPED_SOURCE,
+    )
+
+
+@cache
+def _b2_gs64_vpt8_grouped_swiglu_kernel(gate_cap: float, up_cap: float):
+    src = _B2_GS64_VPT8_GROUPED_SWIGLU_SOURCE.replace("GCAP", f"{float(gate_cap):.9e}f").replace(
+        "UCAP", f"{float(up_cap):.9e}f"
+    )
+    return mx.fast.metal_kernel(
+        name="inkling_turbo_moe_grouped_b2_gs64_vpt8_swiglu",
+        input_names=["x", "w", "scales", "biases", "rhs", "order", "chunk_starts", "chunk_lens"],
+        output_names=["y"],
+        header=_B2_GS64_VPT8_GROUPED_HEADER,
+        source=src,
+    )
+
+
+def grouped_b2_supported(linear, dtype: mx.Dtype) -> bool:
+    """True when ``linear`` is a 2-bit ``gs=64`` affine quantized switch linear for grouped VPT=8."""
+    return (
+        supported(linear, dtype)
+        and int(getattr(linear, "bits", 0)) == 2
+        and int(getattr(linear, "group_size", 0)) == 64
+    )
+
+
+def gather_qmm_grouped_b2(
+    linear,
+    x: mx.array,
+    rhs: mx.array,
+    pairs_per_row: int,
+    order: mx.array,
+    chunk_starts: mx.array,
+    chunk_lens: mx.array,
+) -> mx.array:
+    """Multi-row (m<=4) expert-grouped 2-bit ``gs=64`` VPT=8 gather_qmm returning unsorted ``[P, N]``."""
+    weight = linear["weight"]
+    scales = linear["scales"]
+    biases = linear["biases"]
+    k = int(x.shape[-1])
+    n = int(weight.shape[-2])
+    pairs = int(rhs.shape[0])
+    return _b2_gs64_vpt8_grouped_kernel()(
+        inputs=[
+            x,
+            weight,
+            scales,
+            biases,
+            rhs.astype(mx.uint32),
+            order.astype(mx.uint32),
+            chunk_starts.astype(mx.uint32),
+            chunk_lens.astype(mx.uint32),
+        ],
+        template=[
+            ("T", x.dtype),
+            ("K_SIZE", k),
+            ("N_SIZE", n),
+            ("LHS_DIV", int(pairs_per_row)),
+        ],
+        grid=(32, 2 * pairs, n // 8),
+        threadgroup=(32, 2, 1),
+        output_shapes=[(pairs, n)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
+def gather_qmm_grouped_softcapped_swiglu_b2(
+    linear,
+    x: mx.array,
+    rhs: mx.array,
+    pairs_per_row: int,
+    order: mx.array,
+    chunk_starts: mx.array,
+    chunk_lens: mx.array,
+    *,
+    inter: int,
+    gate_cap: float,
+    up_cap: float,
+) -> mx.array:
+    """Fused multi-row (m<=4) 2-bit ``gs=64`` VPT=8 ``gate_up`` + softcapped SwiGLU -> ``[P, inter]``."""
+    weight = linear["weight"]
+    scales = linear["scales"]
+    biases = linear["biases"]
+    k = int(x.shape[-1])
+    pairs = int(rhs.shape[0])
+    assert int(weight.shape[-2]) == 2 * inter and inter % 4 == 0
+    return _b2_gs64_vpt8_grouped_swiglu_kernel(float(gate_cap), float(up_cap))(
+        inputs=[
+            x,
+            weight,
+            scales,
+            biases,
+            rhs.astype(mx.uint32),
+            order.astype(mx.uint32),
+            chunk_starts.astype(mx.uint32),
+            chunk_lens.astype(mx.uint32),
+        ],
+        template=[
+            ("T", x.dtype),
+            ("K_SIZE", k),
+            ("INTER", int(inter)),
+            ("LHS_DIV", int(pairs_per_row)),
+        ],
+        grid=(32, 2 * pairs, inter // 4),
+        threadgroup=(32, 2, 1),
+        output_shapes=[(pairs, inter)],
+        output_dtypes=[x.dtype],
+    )[0]
+
+
 @cache
 def _kernel(bits: int, group_size: int, fast: bool):
     header = (

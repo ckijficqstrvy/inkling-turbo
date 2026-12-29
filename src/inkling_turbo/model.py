@@ -26,10 +26,13 @@ from .cache import (
 )
 from .config import RuntimeConfig, TextConfig
 from .kernels import (
+    gather_qmm_grouped_b2,
     gather_qmv,
+    grouped_b2_supported,
     identity_inverse,
     kernels_available,
     pair_order,
+    pair_order_and_chunks,
     sort_routes,
     sorted_gather_qmm_nax,
     sorted_gather_qmm_softcapped_swiglu_nax,
@@ -178,6 +181,57 @@ def banded_additive_mask(
     return mx.where(masked[None, None], mx.array(-1e30, dtype), pb).astype(dtype)
 
 
+def banded_additive_mask_tree(
+    rel: mx.array,
+    proj: mx.array,
+    prev_len: int,
+    parents: tuple[int, ...],
+    depths: tuple[int, ...],
+    sliding: int,
+    rel_extent: int,
+) -> mx.array:
+    """Exact tree-causal relative-position additive attention mask `[B, H, L, prev_len + L]`."""
+    b, lq, h, _ = rel.shape
+    dtype = rel.dtype
+    total = int(prev_len) + lq
+    rl = (rel @ proj).transpose(0, 2, 1, 3)
+
+    q_pos = [int(prev_len) + int(d) for d in depths]
+    k_pos = list(range(int(prev_len))) + q_pos
+
+    # Ancestor closure inside the tree
+    ancestors: list[set[int]] = []
+    for i in range(lq):
+        anc = {i}
+        p = parents[i]
+        while p >= 0:
+            anc.add(p)
+            p = parents[p]
+        ancestors.append(anc)
+
+    qp_arr = mx.array(q_pos, dtype=mx.int32)
+    kp_arr = mx.array(k_pos, dtype=mx.int32)
+    dist = qp_arr[:, None] - kp_arr[None, :]
+    gidx = mx.broadcast_to(
+        mx.clip(dist, 0, rel_extent - 1)[None, None], (b, h, lq, total)
+    )
+    pb = mx.take_along_axis(rl, gidx, axis=-1)
+    pb = mx.where((dist >= rel_extent)[None, None], mx.array(0.0, dtype), pb)
+
+    # Allow prefix [0..prev_len-1] and exact tree ancestors (subject to optional sliding window)
+    allow_rows: list[list[bool]] = []
+    for i in range(lq):
+        row = [True] * int(prev_len) + [False] * lq
+        for a in ancestors[i]:
+            row[int(prev_len) + a] = True
+        allow_rows.append(row)
+    allowed = mx.array(allow_rows, dtype=mx.bool_)
+    masked = (~allowed) | (dist < 0)
+    if sliding > 0:
+        masked = masked | (dist >= sliding)
+    return mx.where(masked[None, None], mx.array(-1e30, dtype), pb).astype(dtype)
+
+
 @mx.compile
 def l2_clip(
     x: mx.array, threshold: float, scale: Optional[mx.array] = None
@@ -257,9 +311,26 @@ class ShortConvolution(nn.Module):
         residual: Optional[mx.array] = None,
         output_dtype: Optional[mx.Dtype] = None,
         use_fused: bool = False,
+        tree_parents: Optional[tuple[int, ...]] = None,
     ) -> mx.array:
         out_dt = x.dtype if output_dtype is None else output_dtype
         k = self.kernel_size
+        if tree_parents is not None and k == 4:
+            from .tree_spec import tree_short_conv
+
+            state = cache[self.conv_idx] if cache is not None else None
+            if state is None:
+                state = mx.zeros((x.shape[0], k - 1, x.shape[-1]), dtype=mx.float32)
+            if cache is not None and cache.recording:
+                cache.record_input(self.conv_idx, state, x)
+            return tree_short_conv(
+                x,
+                state,
+                self.conv.weight,
+                tree_parents,
+                residual=residual,
+                out_dtype=out_dt,
+            )
         if (
             use_fused
             and k == 4
@@ -318,9 +389,37 @@ class DynamicShortConvolution(nn.Module):
         dynamic_input: mx.array,
         cache: Optional[ConvStateCache] = None,
         use_fused: bool = False,
+        tree_parents: Optional[tuple[int, ...]] = None,
     ) -> mx.array:
         b, length, channels = x.shape
         k = self.kernel_size
+        if tree_parents is not None and k == 4:
+            xf = x.astype(mx.float32)
+            state = cache[self.conv_idx] if cache is not None else None
+            if state is None:
+                state = mx.zeros((b, k - 1, channels), dtype=mx.float32)
+            if cache is not None and cache.recording:
+                cache.record_input(self.conv_idx, state, x)
+            buf = mx.concatenate([state.astype(mx.float32), xf], axis=1)
+            # Build exact tree-ancestor tap indices for lags 0..3
+            lag_idx: list[list[int]] = [[] for _ in range(k)]
+            for node in range(length):
+                cur = node
+                for lag in range(k):
+                    lag_idx[lag].append(max(0, cur + (k - 1)))
+                    cur = tree_parents[cur] if cur >= 0 else (cur - 1)
+            dynamic = (
+                self.weight_proj(dynamic_input)
+                .astype(mx.float32)
+                .reshape(b, length, self.num_heads, 1, k)
+            )
+            weights = self.static_weight.T.reshape(self.num_heads, -1, k) + dynamic
+            out = mx.zeros_like(xf).reshape(b, length, self.num_heads, -1)
+            for lag in range(k):
+                # lag=0 -> current node (tap weight[..., 0] in DynamicShortConvolution)
+                vals = buf[:, mx.array(lag_idx[lag], dtype=mx.int32), :].reshape(out.shape)
+                out = out + vals * weights[..., lag]
+            return ((out.reshape(x.shape) + xf) / math.sqrt(2 * k + 1)).astype(x.dtype)
         if (
             use_fused
             and k == 4
@@ -500,9 +599,10 @@ class Attention(nn.Module):
         cache: Optional[VisitCache] = None,
         use_fused: bool = False,
         step_metas: Optional[dict[str, Any]] = None,
+        tree_spec: Any = None,
     ) -> mx.array:
         if use_fused and self.fused:
-            return self._call_fused(x, key_input, value_input, cache, step_metas)
+            return self._call_fused(x, key_input, value_input, cache, step_metas, tree_spec=tree_spec)
 
         b, length, _ = x.shape
         cfg = self.config
@@ -639,6 +739,7 @@ class Attention(nn.Module):
         value_input: Optional[mx.array],
         cache: Optional[VisitCache],
         step_metas: Optional[dict[str, Any]] = None,
+        tree_spec: Any = None,
     ) -> mx.array:
         b, length, _ = x.shape
         cfg = self.config
@@ -667,6 +768,55 @@ class Attention(nn.Module):
             else None
         )
         offset = kv.offset if kv is not None else 0
+
+        if tree_spec is not None and b == 1 and kv is not None:
+            k_in_raw = y[..., os:o4] if same else self._rows(key_in, os, o4)
+            v_in_raw = y[..., o4 : o4 + nv] if same else self._rows(val_in, o4, o4 + nv)
+            if self.is_sliding:
+                k = self.k_sconv(k_in_raw, conv, tree_parents=tree_spec.parents)
+                v = self.v_sconv(v_in_raw, conv, tree_parents=tree_spec.parents)
+            else:
+                k = self.k_sconv(k_in_raw, key_in, conv, tree_parents=tree_spec.parents)
+                v = self.v_sconv(v_in_raw, val_in, conv, tree_parents=tree_spec.parents)
+
+            q = l2_clip(
+                y[..., :o1].reshape(b, length, self.n_heads, self.head_dim),
+                cfg.qk_l2_clip_threshold,
+                self.q_scale,
+            )
+            k = l2_clip(k.reshape(b, length, self.n_kv, self.head_dim), cfg.qk_l2_clip_threshold)
+            v = v.reshape(b, length, self.n_kv, self.head_dim)
+            if cfg.use_value_norm_no_gamma:
+                v = mx.fast.rms_norm(v.astype(mx.float32), None, cfg.rms_norm_eps).astype(x.dtype)
+            r = l2_clip(
+                y[..., o2:o3].reshape(b, length, self.n_heads, cfg.d_rel),
+                cfg.rel_l2_clip_threshold,
+                self.rel_scale,
+            )
+            if log_scaling is not None:
+                positions = mx.array(tree_spec.depths, dtype=mx.int32)[None, :] + offset + 1
+                tau = 1.0 + cfg.log_scaling_alpha * mx.log(
+                    mx.maximum(positions / cfg.log_scaling_n_floor, 1.0)
+                )
+                q = (q.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
+                r = (r.astype(mx.float32) * tau[..., None, None]).astype(x.dtype)
+            q, k, v = q.transpose(0, 2, 1, 3), k.transpose(0, 2, 1, 3), v.transpose(0, 2, 1, 3)
+
+            sinks_2d = y[..., o3:os].transpose(0, 2, 1)
+            sinks = sinks_2d[..., None]
+            rel_proj = self.rel_proj.astype(x.dtype)
+            k_all, v_all, prev_len = kv.prepare_tree_verify_with_sink(k, v)
+            mask = banded_additive_mask_tree(
+                r, rel_proj, prev_len, tree_spec.parents, tree_spec.depths, self.sliding, self.rel_extent
+            )
+            mask = mx.concatenate([mask, sinks.astype(mask.dtype)], axis=-1)
+            out = mx.fast.scaled_dot_product_attention(
+                q, k_all, v_all, scale=self.head_dim**-0.5, mask=mask
+            )
+            out = out.transpose(0, 2, 1, 3).reshape(b, length, -1)
+            gate = mx.sigmoid(y[..., o1:o2].astype(mx.float32))
+            out = (out.astype(mx.float32) * gate).astype(x.dtype)
+            return self.o_proj(out)
 
         if (
             b == 1
@@ -1183,6 +1333,9 @@ class Attention(nn.Module):
 
         k_raw = y[..., os:o4] if same else self._rows(key_in, os, o4)
         v_raw = y[..., o4 : o4 + nv] if same else self._rows(val_in, o4, o4 + nv)
+        if ctx.verify_record:
+            ctx.verify_conv_inputs[(visit, 0)] = k_raw
+            ctx.verify_conv_inputs[(visit, 1)] = v_raw
         k_st = k_conv_pool[slot_id : slot_id + 1]
         v_st = v_conv_pool[slot_id : slot_id + 1]
         if self.is_sliding:
@@ -1516,10 +1669,24 @@ class SparseMoE(nn.Module):
             and verify_gather_supported(sw.down_proj, x.dtype)
         ):
             flat_pairs = indices.reshape(-1).astype(mx.uint32)
-            order = pair_order(flat_pairs)
-            gate_up = gather_qmv(sw.gate_up, x.reshape(tokens, -1), flat_pairs, eff_k, order)
-            act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
-            out = gather_qmv(sw.down_proj, act, flat_pairs, 1, order)
+            if (
+                pairs >= 48
+                and grouped_b2_supported(sw.gate_up, x.dtype)
+                and grouped_b2_supported(sw.down_proj, x.dtype)
+            ):
+                order, chunk_starts, chunk_lens = pair_order_and_chunks(flat_pairs, max_group=4)
+                gate_up = gather_qmm_grouped_b2(
+                    sw.gate_up, x.reshape(tokens, -1), flat_pairs, eff_k, order, chunk_starts, chunk_lens
+                )
+                act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
+                out = gather_qmm_grouped_b2(
+                    sw.down_proj, act, flat_pairs, 1, order, chunk_starts, chunk_lens
+                )
+            else:
+                order = pair_order(flat_pairs)
+                gate_up = gather_qmv(sw.gate_up, x.reshape(tokens, -1), flat_pairs, eff_k, order)
+                act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
+                out = gather_qmv(sw.down_proj, act, flat_pairs, 1, order)
             inverse = identity_inverse(pairs)
         else:
             x_tok, row_map, idx, inverse = sort_routes(xe, indices)
@@ -1822,6 +1989,7 @@ class DecoderLayer(nn.Module):
         moe_top_k: Optional[int] = None,
         moe_top_p: Optional[float] = None,
         moe_min_k: int = 2,
+        tree_spec: Any = None,
     ) -> mx.array:
         if use_fused and self.fused and kernels_available():
             return self._call_fused(
@@ -1834,6 +2002,7 @@ class DecoderLayer(nn.Module):
                 moe_top_k=moe_top_k,
                 moe_top_p=moe_top_p,
                 moe_min_k=moe_min_k,
+                tree_spec=tree_spec,
             )
 
         conv = cache.conv if cache is not None else None
@@ -1905,19 +2074,22 @@ class DecoderLayer(nn.Module):
         moe_top_k: Optional[int] = None,
         moe_top_p: Optional[float] = None,
         moe_min_k: int = 2,
+        tree_spec: Any = None,
     ) -> mx.array:
         b, length, h = x.shape
         dtype = x.dtype
         conv = cache.conv if cache is not None else None
+        t_parents = tree_spec.parents if tree_spec is not None else None
 
         q_in, k_in, v_in = self._attention_inputs_fused(x, blocks, messages, norm_cache)
         attn = self.self_attn(
-            q_in, k_in, v_in, cache=cache, use_fused=True, step_metas=step_metas
+            q_in, k_in, v_in, cache=cache, use_fused=True, step_metas=step_metas, tree_spec=tree_spec
         )
 
         sc = self.attn_sconv
         if (
-            moe_top_k != 0
+            t_parents is None
+            and moe_top_k != 0
             and norm_cache is not None
             and sc.kernel_size == 4
             and b * length == 1
@@ -1965,10 +2137,10 @@ class DecoderLayer(nn.Module):
             residual = dm["res_out"]
         else:
             if self.is_block_boundary:
-                residual = sc(attn, conv, output_dtype=mx.float32, use_fused=True)
+                residual = sc(attn, conv, output_dtype=mx.float32, use_fused=True, tree_parents=t_parents)
                 blocks.append(x)
             else:
-                residual = sc(attn, conv, residual=x, output_dtype=mx.float32, use_fused=True)
+                residual = sc(attn, conv, residual=x, output_dtype=mx.float32, use_fused=True, tree_parents=t_parents)
 
             if moe_top_k == 0:
                 if conv is not None:
@@ -2022,7 +2194,8 @@ class DecoderLayer(nn.Module):
 
         sc_mlp = self.mlp_sconv
         if (
-            b == 1
+            t_parents is None
+            and b == 1
             and 1 <= length <= 16
             and sc_mlp.kernel_size == 4
             and dtype == mx.bfloat16
@@ -2061,9 +2234,9 @@ class DecoderLayer(nn.Module):
             hidden, use_fused=True, top_k=moe_top_k, top_p=moe_top_p, min_k=moe_min_k
         )
         out = self.mlp_sconv(
-            mlp_out, conv, residual=residual, output_dtype=dtype, use_fused=True
+            mlp_out, conv, residual=residual, output_dtype=dtype, use_fused=True, tree_parents=t_parents
         )
-        if conv is not None:
+        if conv is not None and t_parents is None:
             conv.advance(length)
         return out
 
@@ -2106,6 +2279,8 @@ class DecoderLayer(nn.Module):
                 blocks.append(x)
         else:
             slot_id = ctx.prefill_slot_id
+            if ctx.verify_record:
+                ctx.verify_conv_inputs[(visit, 2)] = attn
             a_st = attn_conv_pool[slot_id : slot_id + 1]
             residual, a_ns = short_conv(
                 attn, a_st, self.attn_sconv.conv.weight, residual=base_res, out_dtype=mx.float32
@@ -2176,6 +2351,8 @@ class DecoderLayer(nn.Module):
                 out_dtype=dtype,
             )
         slot_id = ctx.prefill_slot_id
+        if ctx.verify_record:
+            ctx.verify_conv_inputs[(visit, 3)] = mlp_out
         m_st = mlp_conv_pool[slot_id : slot_id + 1]
         out, m_ns = short_conv(
             mlp_out, m_st, self.mlp_sconv.conv.weight, residual=residual, out_dtype=dtype
@@ -2276,6 +2453,7 @@ class TextModel(nn.Module):
         use_fused: bool = False,
         runtime: Optional[RuntimeConfig] = None,
         inputs_embeds: Optional[mx.array] = None,
+        tree_spec: Any = None,
     ) -> tuple[mx.array, Optional[list[mx.array]]]:
         if (input_ids is None) == (inputs_embeds is None):
             raise ValueError("Specify exactly one of input_ids or inputs_embeds")
@@ -2427,6 +2605,7 @@ class TextModel(nn.Module):
                 moe_top_k=layer_top_k,
                 moe_top_p=layer_top_p,
                 moe_min_k=layer_min_k,
+                tree_spec=tree_spec,
             )
             if seq_len > 32 and (visit + 1) % 2 == 0:
                 mx.eval(x)
@@ -2621,15 +2800,19 @@ class Inkling2LoopForCausalLM(nn.Module):
         capture_layer_ids: Optional[tuple[int, ...]] = None,
         profile_stats: Optional[dict[str, float]] = None,
         inputs_embeds: Optional[mx.array] = None,
+        runtime_override: Optional[RuntimeConfig] = None,
+        tree_spec: Any = None,
     ) -> mx.array | tuple[mx.array, list[mx.array]]:
+        eff_rt = runtime_override if runtime_override is not None else self.runtime
         normed, captured = self.model(
             input_ids,
             cache=cache,
             capture_layer_ids=capture_layer_ids,
             profile_stats=profile_stats,
-            use_fused=self.runtime.use_fused_kernels,
-            runtime=self.runtime,
+            use_fused=eff_rt.use_fused_kernels,
+            runtime=eff_rt,
             inputs_embeds=inputs_embeds,
+            tree_spec=tree_spec,
         )
         if last_only:
             normed = normed[:, -1:]
@@ -2645,14 +2828,16 @@ class Inkling2LoopForCausalLM(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         last_only: bool = True,
         capture_layer_ids: Optional[tuple[int, ...]] = None,
+        runtime_override: Optional[RuntimeConfig] = None,
     ) -> mx.array | tuple[mx.array, list[mx.array]]:
         """Continuous-batching paged forward (decode B>=1, L=1 or chunked prefill B=1, L>=1)."""
+        eff_rt = runtime_override if runtime_override is not None else self.runtime
         normed, captured = self.model.forward_paged(
             ctx,
             input_ids=input_ids,
             inputs_embeds=inputs_embeds,
             capture_layer_ids=capture_layer_ids,
-            runtime=self.runtime,
+            runtime=eff_rt,
         )
         if last_only:
             normed = normed[:, -1:]

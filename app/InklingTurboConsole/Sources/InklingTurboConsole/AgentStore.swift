@@ -630,7 +630,10 @@ final class AgentStore: ObservableObject {
                     ttftMs: firstOverallTtftMs ?? ((evt["ttft_ms"] as? Double) ?? (elapsed * 1000.0)),
                     completionTokens: totalTok,
                     durationS: elapsed,
-                    steps: (evt["step"] as? Int) ?? (timeline[assistantIdx].metrics?.steps ?? 1)
+                    steps: (evt["step"] as? Int) ?? (timeline[assistantIdx].metrics?.steps ?? 1),
+                    baseCoreK: (evt["base_core_k"] as? Int) ?? timeline[assistantIdx].metrics?.baseCoreK,
+                    finalCoreK: (evt["final_core_k"] as? Int) ?? timeline[assistantIdx].metrics?.finalCoreK,
+                    kEscalations: (evt["k_escalations"] as? Int) ?? (timeline[assistantIdx].metrics?.kEscalations ?? 0)
                 )
             }
         case "thinking":
@@ -701,7 +704,10 @@ final class AgentStore: ObservableObject {
                     ttftMs: (m["ttft_ms"] as? Double) ?? Double(m["ttft_ms"] as? Int ?? 0),
                     completionTokens: m["completion_tokens"] as? Int ?? timeline[assistantIdx].streamChunkCount,
                     durationS: (m["duration_s"] as? Double) ?? 0,
-                    steps: m["steps"] as? Int ?? 1
+                    steps: m["steps"] as? Int ?? 1,
+                    baseCoreK: (m["base_core_k"] as? Int) ?? timeline[assistantIdx].metrics?.baseCoreK,
+                    finalCoreK: (m["final_core_k"] as? Int) ?? timeline[assistantIdx].metrics?.finalCoreK,
+                    kEscalations: (m["k_escalations"] as? Int) ?? (timeline[assistantIdx].metrics?.kEscalations ?? 0)
                 )
             }
             if let wfRaw = evt["waterfall"],

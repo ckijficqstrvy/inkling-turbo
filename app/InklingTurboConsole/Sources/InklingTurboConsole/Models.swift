@@ -156,11 +156,11 @@ struct ServerConfig: Codable, Equatable {
             baseGiB = denseBits <= 4 ? 11.08 : 15.8
         }
         let visionGiB: Double = vision ? 0.35 : 0.0
+        let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : (draftShortlistSize > 0 ? 0.99 : 1.15)) : 0.0
         if servingMode == "multi_user" {
-            let poolGiB: Double = kvPoolGib > 0 ? kvPoolGib : 2.5
-            return baseGiB + visionGiB + poolGiB
+            let poolGiB: Double = kvPoolGib > 0 ? kvPoolGib : (swaKvDtype == "int8" ? 1.85 : 2.25)
+            return baseGiB + draftGiB + visionGiB + poolGiB
         }
-        let draftGiB: Double = draft == "dflash2" ? (draftBits == 0 ? 1.5 : (draftShortlistSize > 0 ? 0.25 : 0.42)) : 0.0
         // 8 Global KV visits x 8 kv_heads: FP16 = 512 B/tok/head (~8.0 GiB @256K), k8v4 = 196 B/tok/head (~3.06 GiB @256K) + 0.125 GiB page bounds
         let bytesPerTokHead: Double = globalKv == "k8v4" ? 196.0 : 512.0
         let sparseMetaGiB: Double = (globalKv == "k8v4" && globalKvSparseBudget > 0) ? (Double(maxContext) / 262144.0 * 0.125) : 0.0

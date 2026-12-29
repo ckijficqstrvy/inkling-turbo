@@ -210,5 +210,5 @@ def compute_auto_budget(
         oom_soft_watermark=0.82,
         oom_hard_watermark=0.92,
         auto_cold_kv_k4v4=cold_k4v4,
-        swa_kv_dtype="bf16",
+        swa_kv_dtype="int8" if (mode == "multi_user" and ram <= 32.0) else "bf16",
     )

@@ -16,6 +16,7 @@ from mlx.utils import tree_flatten
 from mlx_lm.models.switch_layers import SwitchLinear
 from tokenizers import Tokenizer
 
+from .backends import ModelBackend, get_backend
 from .config import Inkling2Config, RuntimeConfig
 from .env import get_settings
 from .kernels import kernels_available
@@ -30,15 +31,16 @@ LOCAL_MODEL_DIR = _SETTINGS.local_model_dir
 
 @dataclass
 class LoadedBundle:
-    model: Inkling2LoopForCausalLM
+    model: Any
     tokenizer: Tokenizer
     chat_template: str
-    config: Inkling2Config
+    config: Any
     model_dir: Path
     load_time_s: float
     weights_gb: float
     vision: Optional[Inkling2VisionModel] = None
     vision_gb: float = 0.0
+    backend: Optional[ModelBackend] = None
 
 
 def resolve_model_dir(model_id_or_path: str | Path) -> Path:
@@ -230,31 +232,34 @@ def load_bundle(
     runtime = runtime or RuntimeConfig()
     model_dir = resolve_model_dir(model_id_or_path)
     raw_cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    cfg = Inkling2Config.from_dict(raw_cfg)
+    backend = get_backend(raw_cfg.get("model_type"))
+    cfg = backend.parse_config(raw_cfg)
 
     raw_weights = _load_text_weights(model_dir)
     weight_keys = set(raw_weights.keys())
 
-    model = Inkling2LoopForCausalLM(cfg.text_config, runtime=runtime)
-    quant_cfg = cfg.quantization or cfg.quantization_config
+    model = backend.build_model(cfg, runtime=runtime)
+    quant_cfg = getattr(cfg, "quantization", None) or getattr(cfg, "quantization_config", None)
     if quant_cfg:
         _apply_quantization_from_config(model, quant_cfg, weight_keys)
 
     remapped: dict[str, mx.array] = {}
     for k, v in raw_weights.items():
-        clean_k = k[len("language_model.") :] if k.startswith("language_model.") else k
-        remapped[clean_k] = v
+        clean_k = backend.remap_weight_key(k)
+        if clean_k is not None:
+            remapped[clean_k] = v
     del raw_weights
 
     model.load_weights(list(remapped.items()), strict=True)
     del remapped
 
-    mx.eval(model.model.embed_tokens.parameters(), model.lm_head.parameters())
-    for layer in model.model.layers:
-        mx.eval(layer.parameters())
+    if hasattr(model, "model") and hasattr(model.model, "layers"):
+        mx.eval(model.model.embed_tokens.parameters(), model.lm_head.parameters())
+        for layer in model.model.layers:
+            mx.eval(layer.parameters())
     mx.eval(model.parameters())
 
-    if runtime.dense_bits is not None and runtime.dense_bits < 16:
+    if backend.name == "inkling2_loop" and runtime.dense_bits is not None and runtime.dense_bits < 16:
         for layer in model.model.layers:
             attn = layer.self_attn
             for name in ("q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "o_proj"):
@@ -262,12 +267,12 @@ def load_bundle(
             mx.eval(attn.parameters())
             mx.clear_cache()
 
-    if runtime.head_bits is not None and runtime.head_bits < 16:
+    if runtime.head_bits is not None and runtime.head_bits < 16 and getattr(model, "lm_head", None) is not None:
         model.lm_head = _requantize_linear(model.lm_head, runtime.head_bits)
         mx.eval(model.lm_head.parameters())
         mx.clear_cache()
 
-    if runtime.use_fused_kernels and kernels_available():
+    if runtime.use_fused_kernels and kernels_available() and hasattr(model, "fuse"):
         model.fuse()
 
     mx.clear_cache()
@@ -275,7 +280,7 @@ def load_bundle(
 
     vision_model: Optional[Inkling2VisionModel] = None
     vision_gb = 0.0
-    if load_vision and cfg.vision_config is not None:
+    if load_vision and getattr(cfg, "vision_config", None) is not None:
         raw_v = _load_vision_weights(model_dir)
         if raw_v:
             vision_model = Inkling2VisionModel(cfg.vision_config)
@@ -331,4 +336,5 @@ def load_bundle(
         weights_gb=weights_gb,
         vision=vision_model,
         vision_gb=vision_gb,
+        backend=backend,
     )

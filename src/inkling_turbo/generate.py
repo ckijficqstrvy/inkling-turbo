@@ -57,6 +57,7 @@ class GenerationResult:
     rss_gib: float
     spec_stats: Optional[dict[str, Any]] = None
     cached_prompt_tokens: int = 0
+    uncertainty_stats: Optional[dict[str, Any]] = None
 
 
 def _get_rss_gib() -> float:
@@ -205,7 +206,7 @@ def prepare_multimodal_prompt(
     expanded_ids = _expand_image_tokens(
         prompt_ids, image_grid_thw, int(bundle.config.image_token_id)
     )
-    image_embeds = bundle.vision(pixel_values, image_grid_thw)
+    image_embeds = bundle.vision(pixel_values, image_grid_thw, use_cache=True)
     mx.eval(image_embeds)
     del pixel_values
     mx.clear_cache()
@@ -316,6 +317,53 @@ def stream_generate(
     precomputed_prompt: Optional[tuple[list[int], Optional[mx.array]]] = None,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (token_id, text_piece, final_result_or_none) with async-pipelined MLX decode."""
+    orig_rt = bundle.model.runtime
+    eff_rt = orig_rt.for_reasoning_effort(reasoning_effort)
+    bundle.model.runtime = eff_rt
+    try:
+        yield from _stream_generate_impl(
+            bundle,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+            chunk_size=chunk_size,
+            stop_on_end_message=stop_on_end_message,
+            tools=tools,
+            skip_special_tokens=skip_special_tokens,
+            max_context=max_context,
+            cancel_event=cancel_event,
+            vision_max_side=vision_max_side,
+            allow_local_image_paths=allow_local_image_paths,
+            prefix_cache=prefix_cache,
+            on_prefill_progress=on_prefill_progress,
+            precomputed_prompt=precomputed_prompt,
+        )
+    finally:
+        bundle.model.runtime = orig_rt
+
+
+def _stream_generate_impl(
+    bundle: LoadedBundle,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    reasoning_effort: str | float = "none",
+    chunk_size: int = 2048,
+    stop_on_end_message: bool = True,
+    tools: Optional[list[dict[str, Any]]] = None,
+    skip_special_tokens: bool = True,
+    max_context: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
+    vision_max_side: int = 1280,
+    allow_local_image_paths: bool = False,
+    prefix_cache: Optional[PrefixCacheManager] = None,
+    on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
+    precomputed_prompt: Optional[tuple[list[int], Optional[mx.array]]] = None,
+) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
+    """Internal implementation of `stream_generate`."""
     mx.clear_cache()
     mx.reset_peak_memory()
     if precomputed_prompt is not None:

@@ -1764,6 +1764,7 @@ def ring_extract_ordered(
     *,
     k_s_pool: Optional[mx.array] = None,
     v_s_pool: Optional[mx.array] = None,
+    force_start: bool = False,
 ) -> tuple[mx.array, mx.array]:
     """Extract chronological (1, KV, n, 128) K/V from SWA ring slot `slot_id`."""
     kv = int(k_pool.shape[1])
@@ -1771,7 +1772,7 @@ def ring_extract_ordered(
     if n <= 0:
         empty = mx.zeros((1, kv, 0, 128), dtype=out_dtype)
         return empty, empty
-    full = int(n >= window)
+    full = 1 if (force_start or n >= window) else 0
     meta = mx.array([int(slot_id), int(n), int(oldest if full else 0), full], mx.int32)
     is_int8 = k_s_pool is not None and v_s_pool is not None
     if is_int8:

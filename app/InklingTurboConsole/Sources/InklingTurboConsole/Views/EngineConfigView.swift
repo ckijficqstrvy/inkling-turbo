@@ -2,6 +2,7 @@
 import SwiftUI
 
 struct EngineConfigView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: ConsoleStore
     @State private var showCustomModelPath = false
 
@@ -12,71 +13,45 @@ struct EngineConfigView: View {
     private var lang: AppLanguage { store.language }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                headerSection
+        ZStack(alignment: .bottom) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerSection
 
-                if let binding = cfgBinding {
-                    // === Layer 1: Everyday Settings (Default Expanded) ===
-                    generalPreferencesCard(cfg: binding)
-                    servingModeMasterSwitch(cfg: binding)
-                    presetBar(cfg: binding)
-                    everydayControlsSection(cfg: binding)
+                    if let binding = cfgBinding {
+                        // === v0.2.0 One-Click Hardware Autopilot Hero ===
+                        autopilotHeroCard(cfg: binding)
 
-                    // === Layer 2: Collapsible Topic Sections (Default Collapsed + Live Summary Badges) ===
-                    multiUserSection(cfg: binding)
-                    cacheAndLongContextSection(cfg: binding)
-                    draftDetailsSection(cfg: binding)
+                        // === Layer 1: Everyday Model & System Controls ===
+                        everydayControlsSection(cfg: binding)
 
-                    // === Layer 3: Expert / Advanced Zone (Default Collapsed + Caution Notice) ===
-                    expertSection(cfg: binding)
+                        // === Layer 2: Collapsible Topic Sections (Default Collapsed + Live Summary Badges) ===
+                        multiUserSection(cfg: binding)
+                        cacheAndLongContextSection(cfg: binding)
+                        draftDetailsSection(cfg: binding)
 
-                    actionBar
-                } else {
-                    ProgressView(L10n.s("engine.loading", lang: lang))
-                        .frame(maxWidth: .infinity, minHeight: 200)
-                }
-            }
-            .padding(20)
-        }
-    }
+                        // === Layer 3: Expert / Advanced Zone ===
+                        expertSection(cfg: binding)
 
-    // MARK: - Layer 1: General Preferences (Language, Appearance, Prevent Sleep)
-
-    private func generalPreferencesCard(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox(L10n.s("engine.general.group", lang: lang)) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text(L10n.s("engine.general.hint", lang: lang))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                settingRow(label: L10n.s("common.language", lang: lang), hint: nil) {
-                    Picker("", selection: $store.language) {
-                        ForEach(AppLanguage.allCases) { option in
-                            Text(option.menuTitle).tag(option)
-                        }
+                        // Bottom clearance for floating sticky save bar
+                        Spacer().frame(height: store.hasUnsavedEngineEdits ? 74 : 24)
+                    } else {
+                        ProgressView(L10n.s("engine.loading", lang: lang))
+                            .frame(maxWidth: .infinity, minHeight: 240)
                     }
-                    .labelsHidden()
-                    .frame(width: 180)
                 }
-
-                settingRow(label: L10n.s("common.theme", lang: lang), hint: nil) {
-                    Picker("", selection: $store.theme) {
-                        ForEach(AppTheme.allCases) { option in
-                            Text(option.title(lang)).tag(option)
-                        }
-                    }
-                    .labelsHidden()
-                    .pickerStyle(.segmented)
-                    .frame(width: 240)
-                }
-
-                settingRow(label: L10n.s("engine.keepAwake.label", lang: lang), hint: L10n.s("engine.keepAwake.hint", lang: lang)) {
-                    Toggle(L10n.s("engine.keepAwake.toggle", lang: lang), isOn: cfg.keepAwake)
-                }
+                .padding(.horizontal, 24)
+                .padding(.top, 26)
+                .frame(maxWidth: 960)
+                .frame(maxWidth: .infinity)
             }
-            .padding(.top, 4)
+
+            if store.hasUnsavedEngineEdits {
+                floatingSaveBar
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
         }
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: store.hasUnsavedEngineEdits)
     }
 
     private var cfgBinding: Binding<ServerConfig>? {
@@ -90,228 +65,149 @@ struct EngineConfigView: View {
         )
     }
 
+    // MARK: - Header
+
     private var headerSection: some View {
-        HStack(alignment: .top) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(L10n.s("engine.title", lang: lang))
-                    .font(.title2.bold())
-                if let hw = store.status?.hardware {
-                    Text(String(format: L10n.s("engine.hwSummary", lang: lang), hw.gpuName, hw.ramTotalGb, hw.diskFreeGb))
+        let hw = store.status?.hardware
+        let sub = hw.map {
+            String(format: L10n.s("engine.hwSummary", lang: lang), $0.gpuName, $0.ramTotalGb, $0.diskFreeGb)
+        } ?? "Apple Silicon MLX / Metal 4"
+
+        return PageHeaderBar(
+            title: L10n.s("engine.title", lang: lang),
+            subtitle: sub,
+            badge: "v0.2.0",
+            badgeColor: InklingTheme.brandPrimary
+        ) {
+            if store.draftConfig != nil {
+                Button {
+                    store.autoOptimizeForHardware(applyAndRestart: false)
+                } label: {
+                    Label(L10n.s("engine.restoreDefaults", lang: lang), systemImage: "arrow.counterclockwise")
+                        .font(.caption.weight(.medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+    }
+
+    // MARK: - v0.2.0 Hardware Autopilot Hero Card
+
+    private func autopilotHeroCard(cfg: Binding<ServerConfig>) -> some View {
+        let ram = store.status?.hardware.ramTotalGb ?? 24.0
+        let swaBadge = ram <= 32.0 ? "SWA INT8" : "SWA BF16"
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .top, spacing: 14) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(InklingTheme.brandGradient)
+                        .frame(width: 44, height: 44)
+                        .shadow(color: InklingTheme.brandPrimary.opacity(0.35), radius: 8, y: 3)
+                    Image(systemName: "wand.and.stars")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(.white)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 8) {
+                        StatusPill(text: L10n.s("v02.autopilot.badge", lang: lang), icon: "sparkles", color: InklingTheme.brandSecondary)
+                        StatusPill(text: String(format: "%.0f GiB · %@", ram, swaBadge), color: InklingTheme.crispCyan, monospaced: true)
+                    }
+                    Text(L10n.s("v02.autopilot.title", lang: lang))
+                        .font(.system(size: 15, weight: .bold))
+                    Text(L10n.s("v02.autopilot.desc", lang: lang))
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
-            }
-            Spacer()
-            HStack(spacing: 8) {
-                if store.draftConfig != nil {
+
+                Spacer(minLength: 8)
+
+                VStack(alignment: .trailing, spacing: 6) {
                     Button {
-                        store.applyRecommendedDefaults()
+                        store.autoOptimizeForHardware(applyAndRestart: true)
                     } label: {
-                        Label(L10n.s("engine.restoreDefaults", lang: lang), systemImage: "arrow.counterclockwise")
+                        HStack(spacing: 6) {
+                            Image(systemName: "bolt.fill")
+                            Text(L10n.s("v02.autopilot.btnApply", lang: lang))
+                                .font(.system(size: 12.5, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(InklingTheme.brandGradient)
+                        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                        .shadow(color: InklingTheme.brandPrimary.opacity(0.3), radius: 6, y: 2)
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(store.isBusyAction)
+
+                    Button {
+                        store.autoOptimizeForHardware(applyAndRestart: false)
+                    } label: {
+                        Text(L10n.s("v02.autopilot.btnPreview", lang: lang))
+                            .font(.caption)
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                 }
-                if store.hasUnsavedEngineEdits {
-                    Label(L10n.s("engine.unsaved", lang: lang), systemImage: "exclamationmark.circle.fill")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(Color.orange.opacity(0.16))
-                        .foregroundStyle(.orange)
-                        .clipShape(Capsule())
-                }
             }
-        }
-    }
 
-    // MARK: - Layer 1: Serving Mode (Clean cards, no low-level scheduling inline)
-
-    private func servingModeMasterSwitch(cfg: Binding<ServerConfig>) -> some View {
-        let isMulti = cfg.wrappedValue.servingMode == "multi_user"
-        return GroupBox(L10n.s("engine.mode.group", lang: lang)) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 12) {
-                    modeCard(
-                        icon: "bolt.fill",
-                        title: L10n.s("engine.mode.solo.title", lang: lang),
-                        subtitle: L10n.s("engine.mode.solo.sub", lang: lang),
-                        isSelected: !isMulti,
-                        tint: .blue
-                    ) {
-                        var c = cfg.wrappedValue
-                        c.servingMode = "solo_turbo"
-                        cfg.wrappedValue = c
-                    }
-
-                    modeCard(
-                        icon: "person.3.fill",
-                        title: L10n.s("engine.mode.multi.title", lang: lang),
-                        subtitle: L10n.s("engine.mode.multi.sub", lang: lang),
-                        isSelected: isMulti,
-                        tint: .green
-                    ) {
-                        var c = cfg.wrappedValue
-                        c.servingMode = "multi_user"
-                        c.globalKv = "k8v4"
-                        c.prefixCache = true
-                        cfg.wrappedValue = c
-                    }
-                }
-
-                if isMulti {
-                    Label(L10n.s("engine.mode.multiHint", lang: lang), systemImage: "slider.horizontal.3")
-                        .font(.caption)
-                        .foregroundStyle(.green)
-                }
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private func modeCard(
-        icon: String,
-        title: String,
-        subtitle: String,
-        isSelected: Bool,
-        tint: Color,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: icon)
-                    .font(.title2)
-                    .foregroundStyle(isSelected ? tint : .secondary)
-                    .frame(width: 28)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(title).font(.callout.bold())
-                    Text(subtitle).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                }
+            // v0.2.0 Active Capability Strip
+            HStack(spacing: 6) {
+                StatusPill(text: L10n.s("v02.cap.grouped", lang: lang), icon: "cpu", color: InklingTheme.brandPrimary)
+                StatusPill(text: L10n.s("v02.cap.lowConc", lang: lang), icon: "bolt.horizontal.fill", color: InklingTheme.liveGreen)
+                StatusPill(text: L10n.s("v02.cap.dynK", lang: lang), icon: "brain", color: InklingTheme.vividPurple)
+                StatusPill(text: L10n.s("v02.cap.backends", lang: lang), icon: "square.stack.3d.up.fill", color: InklingTheme.crispCyan)
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(isSelected ? tint.opacity(0.14) : Color.primary.opacity(0.04))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(isSelected ? tint : Color.secondary.opacity(0.25), lineWidth: isSelected ? 1.8 : 1)
+        }
+        .padding(16)
+        .background(
+            LinearGradient(
+                colors: [
+                    InklingTheme.brandPrimary.opacity(scheme == .dark ? 0.12 : 0.08),
+                    InklingTheme.brandSecondary.opacity(scheme == .dark ? 0.07 : 0.04),
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
             )
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-        }
-        .buttonStyle(.plain)
-    }
-
-    // MARK: - Layer 1: One-Click Presets (Aligned with docs/PROGRESS_LEDGER.md active default k6_core4)
-
-    private func presetBar(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox(L10n.s("engine.presets.group", lang: lang)) {
-            HStack(spacing: 10) {
-                presetButton(
-                    title: L10n.s("engine.preset.balanced.title", lang: lang),
-                    subtitle: L10n.s("engine.preset.balanced.sub", lang: lang),
-                    isSelected: cfg.wrappedValue.servingMode == "solo_turbo" && cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.moeTopK == 6 && cfg.wrappedValue.moeCoreK == 5
-                ) {
-                    var c = cfg.wrappedValue
-                    c.servingMode = "solo_turbo"
-                    c.maxContext = 262144
-                    c.draft = "dflash2"
-                    c.draftShortlistSize = 65536
-                    c.draftMaxCtx = 32768
-                    c.denseBits = 4
-                    c.headBits = 4
-                    c.blockSize = 8
-                    c.draftBits = 4
-                    c.draftHeadBits = 0
-                    c.chunkSize = 2048
-                    c.adaptiveDraft = true
-                    c.minTauThreshold = 2.3
-                    c.adaptiveVerify = "roofline"
-                    c.globalKv = "k8v4"
-                    c.globalKvSparseBudget = 4096
-                    c.moeTopK = 6
-                    c.moeCoreK = 5
-                    c.fuse = true
-                    cfg.wrappedValue = c
-                }
-
-                presetButton(
-                    title: L10n.s("engine.preset.turbo.title", lang: lang),
-                    subtitle: L10n.s("engine.preset.turbo.sub", lang: lang),
-                    isSelected: cfg.wrappedValue.servingMode == "solo_turbo" && cfg.wrappedValue.draft == "dflash2" && cfg.wrappedValue.moeTopK == 6 && cfg.wrappedValue.moeCoreK == 4
-                ) {
-                    var c = cfg.wrappedValue
-                    c.servingMode = "solo_turbo"
-                    c.maxContext = 262144
-                    c.draft = "dflash2"
-                    c.draftShortlistSize = 65536
-                    c.draftMaxCtx = 32768
-                    c.denseBits = 4
-                    c.headBits = 4
-                    c.blockSize = 8
-                    c.draftBits = 4
-                    c.draftHeadBits = 0
-                    c.chunkSize = 2048
-                    c.adaptiveDraft = true
-                    c.minTauThreshold = 2.3
-                    c.adaptiveVerify = "roofline"
-                    c.globalKv = "k8v4"
-                    c.globalKvSparseBudget = 4096
-                    c.moeTopK = 6
-                    c.moeCoreK = 4
-                    c.fuse = true
-                    cfg.wrappedValue = c
-                }
-
-                presetButton(
-                    title: L10n.s("engine.preset.multi.title", lang: lang),
-                    subtitle: L10n.s("engine.preset.multi.sub", lang: lang),
-                    isSelected: cfg.wrappedValue.servingMode == "multi_user"
-                ) {
-                    var c = cfg.wrappedValue
-                    c.servingMode = "multi_user"
-                    c.maxContext = 262144
-                    c.draft = "off"
-                    c.denseBits = 4
-                    c.headBits = 4
-                    c.chunkSize = 2048
-                    c.globalKv = "k8v4"
-                    c.globalKvSparseBudget = 4096
-                    c.prefixCache = true
-                    c.moeTopK = 6
-                    c.moeCoreK = 4
-                    c.fuse = true
-                    cfg.wrappedValue = c
-                }
-            }
-            .padding(.top, 4)
-        }
-    }
-
-    private func presetButton(title: String, subtitle: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.callout.bold()).lineLimit(1)
-                Text(subtitle).font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(10)
-            .background(isSelected ? Color.accentColor.opacity(0.15) : Color.primary.opacity(0.04))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isSelected ? Color.accentColor : Color.secondary.opacity(0.25), lineWidth: isSelected ? 1.5 : 1)
-            )
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-        }
-        .buttonStyle(.plain)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(InklingTheme.brandPrimary.opacity(0.32), lineWidth: 1.2)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
     // MARK: - Layer 1: Everyday Model & System Controls
 
     private func everydayControlsSection(cfg: Binding<ServerConfig>) -> some View {
-        GroupBox(L10n.s("engine.basic.group", lang: lang)) {
-            VStack(alignment: .leading, spacing: 12) {
-                // Target Model (Clean dropdown when local models exist; custom path tucked in Layer 2)
-                let bases = store.status?.models.baseModels ?? []
+        let bases = store.status?.models.baseModels ?? []
+        let est = cfg.wrappedValue.estimatedMemoryGiB
+        let totalRam = store.status?.hardware.ramTotalGb ?? 24.0
+        let memRatio = min(max(est / totalRam, 0.0), 1.0)
+        let isMulti = cfg.wrappedValue.servingMode == "multi_user"
+
+        return SurfaceCard(
+            title: L10n.s("engine.basic.group", lang: lang),
+            icon: "cpu",
+            tint: InklingTheme.brandPrimary
+        ) {
+            VStack(alignment: .leading, spacing: 14) {
+                // Serving Mode Switch (Compact Segmented)
+                settingRow(label: L10n.s("engine.mode.group", lang: lang), hint: isMulti ? L10n.s("engine.mode.multiHint", lang: lang) : L10n.s("engine.mode.solo.sub", lang: lang)) {
+                    Picker("", selection: cfg.servingMode) {
+                        Text(L10n.s("engine.mode.multi.title", lang: lang)).tag("multi_user")
+                        Text(L10n.s("engine.mode.solo.title", lang: lang)).tag("solo_turbo")
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 420)
+                }
+
+                // Target Model Picker
                 settingRow(label: L10n.s("engine.model.label", lang: lang), hint: L10n.s("engine.model.hint", lang: lang)) {
                     if !bases.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
@@ -349,58 +245,70 @@ struct EngineConfigView: View {
                     }
                 }
 
-                // Context Window Presets + Metal Memory Bar (exact numeric field moved to Layer 2)
+                // Context Window Pills
                 settingRow(label: L10n.s("engine.ctx.label", lang: lang), hint: L10n.s("engine.ctx.hint", lang: lang)) {
                     HStack(spacing: 6) {
                         ForEach(contextPresets, id: \.self) { ctx in
+                            let sel = cfg.wrappedValue.maxContext == ctx
                             Button("\(ctx / 1024)K") {
                                 cfg.maxContext.wrappedValue = ctx
                             }
-                            .buttonStyle(.bordered)
-                            .tint(cfg.wrappedValue.maxContext == ctx ? .accentColor : .secondary)
-                        }
-                        if !contextPresets.contains(cfg.wrappedValue.maxContext) {
-                            Text("\(String(cfg.wrappedValue.maxContext)) tok")
-                                .font(.caption.monospacedDigit())
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 3)
-                                .background(Color.accentColor.opacity(0.14))
-                                .clipShape(Capsule())
+                            .font(.system(size: 11.5, weight: sel ? .bold : .medium, design: .monospaced))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4.5)
+                            .background(sel ? InklingTheme.brandPrimary.opacity(0.2) : Color.primary.opacity(0.05))
+                            .foregroundStyle(sel ? InklingTheme.brandPrimary : .primary)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(sel ? InklingTheme.brandPrimary.opacity(0.55) : Color.clear, lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .buttonStyle(.plain)
                         }
                     }
                 }
 
-                let est = cfg.wrappedValue.estimatedMemoryGiB
-                let totalRam = store.status?.hardware.ramTotalGb ?? 24.0
+                // Live Memory Footprint Estimator Bar
                 settingRow(label: L10n.s("engine.mem.label", lang: lang), hint: L10n.s("engine.mem.hint", lang: lang)) {
-                    HStack {
-                        ProgressView(value: min(est / totalRam, 1.0))
-                            .tint(est > totalRam * 0.78 ? .orange : .accentColor)
+                    HStack(spacing: 10) {
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(memRatio > 0.78 ? AnyShapeStyle(InklingTheme.warmAmber) : AnyShapeStyle(InklingTheme.brandGradient))
+                                    .frame(width: max(8, geo.size.width * memRatio))
+                            }
+                        }
+                        .frame(height: 7)
+                        .frame(maxWidth: 320)
+
                         Text(String(format: "~%.1f / %.0f GiB", est, totalRam))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(est > totalRam * 0.78 ? .orange : .secondary)
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(memRatio > 0.78 ? InklingTheme.warmAmber : .secondary)
                     }
                 }
 
-                Divider()
+                Rectangle().fill(InklingTheme.subtleDivider(scheme)).frame(height: 1)
 
-                // Draft Acceleration Toggle (on/off in Layer 1)
+                // Draft Acceleration Toggle
                 let draftEnabledBinding = Binding<Bool>(
                     get: { cfg.wrappedValue.draft == "dflash2" },
                     set: { on in cfg.draft.wrappedValue = on ? "dflash2" : "off" }
                 )
                 settingRow(label: L10n.s("engine.draft.label", lang: lang), hint: L10n.s("engine.draft.hint", lang: lang)) {
                     Toggle(L10n.s("engine.draft.toggle", lang: lang), isOn: draftEnabledBinding)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                 }
 
-                Divider()
-
-                // Vision Module Toggle (+ resolution only when enabled)
+                // Vision Module Toggle + Resolution
                 settingRow(label: L10n.s("engine.vision.label", lang: lang), hint: L10n.s("engine.vision.hint", lang: lang)) {
                     VStack(alignment: .leading, spacing: 8) {
                         Toggle(L10n.s("engine.vision.toggle", lang: lang), isOn: cfg.vision)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         if cfg.wrappedValue.vision {
-                            HStack {
+                            HStack(spacing: 8) {
                                 Text(L10n.s("engine.vision.resLabel", lang: lang))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -411,17 +319,23 @@ struct EngineConfigView: View {
                                 }
                                 .labelsHidden()
                                 .pickerStyle(.segmented)
-                                .frame(maxWidth: 360)
+                                .frame(maxWidth: 340)
                             }
                         }
                     }
                 }
+
+                // Keep Awake Toggle
+                settingRow(label: L10n.s("engine.keepAwake.label", lang: lang), hint: L10n.s("engine.keepAwake.hint", lang: lang)) {
+                    Toggle(L10n.s("engine.keepAwake.toggle", lang: lang), isOn: cfg.keepAwake)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                }
             }
-            .padding(.top, 4)
         }
     }
 
-    // MARK: - Layer 2: Collapsible Topic Sections with Summary Badges
+    // MARK: - Layer 2: Collapsible Topic Sections
 
     private func multiUserSection(cfg: Binding<ServerConfig>) -> some View {
         let c = cfg.wrappedValue
@@ -437,7 +351,7 @@ struct EngineConfigView: View {
             icon: "person.3",
             summary: summary,
             accentBadge: isMulti ? L10n.s("engine.l2.multi.activeTag", lang: lang) : nil,
-            accentColor: .green
+            accentColor: InklingTheme.liveGreen
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 Text(L10n.s("engine.l2.multi.hint", lang: lang))
@@ -472,17 +386,20 @@ struct EngineConfigView: View {
 
                 settingRow(label: L10n.s("engine.swa.label", lang: lang), hint: L10n.s("engine.swa.hint", lang: lang)) {
                     Picker("", selection: cfg.swaKvDtype) {
-                        Text(L10n.s("engine.swa.bf16", lang: lang)).tag("bf16")
+                        Text("Auto (≤32G INT8)").tag("auto")
                         Text(L10n.s("engine.swa.int8", lang: lang)).tag("int8")
+                        Text(L10n.s("engine.swa.bf16", lang: lang)).tag("bf16")
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
-                    .frame(width: 290)
+                    .frame(width: 390)
                 }
 
                 settingRow(label: L10n.s("engine.diskKv.label", lang: lang), hint: L10n.s("engine.diskKv.hint", lang: lang)) {
                     VStack(alignment: .leading, spacing: 6) {
                         Toggle(String(format: L10n.s("engine.diskKv.toggle", lang: lang), c.diskKvMaxGib), isOn: cfg.diskKvCache)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         if c.diskKvCache {
                             HStack(spacing: 8) {
                                 Text(L10n.s("engine.diskKv.maxLabel", lang: lang))
@@ -528,15 +445,15 @@ struct EngineConfigView: View {
                         TextField("", value: cfg.maxContext, format: .number.grouping(.never))
                             .textFieldStyle(.roundedBorder)
                             .frame(width: 96)
-                        Text("tok")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Text("tok").font(.caption).foregroundStyle(.secondary)
                     }
                 }
 
                 settingRow(label: L10n.s("engine.prefix.label", lang: lang), hint: L10n.s("engine.prefix.hint", lang: lang)) {
                     VStack(alignment: .leading, spacing: 6) {
                         Toggle(L10n.s("engine.prefix.toggle", lang: lang), isOn: cfg.prefixCache)
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
                         if c.prefixCache {
                             HStack(spacing: 8) {
                                 Text(L10n.s("engine.prefix.maxLabel", lang: lang))
@@ -680,12 +597,14 @@ struct EngineConfigView: View {
 
                 settingRow(label: L10n.s("engine.adaptiveDraft.label", lang: lang), hint: L10n.s("engine.adaptiveDraft.hint", lang: lang)) {
                     Toggle(L10n.s("engine.adaptiveDraft.toggle", lang: lang), isOn: cfg.adaptiveDraft)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                 }
             }
         }
     }
 
-    // MARK: - Layer 3: Expert / Advanced Zone (Default Collapsed + Caution Notice)
+    // MARK: - Layer 3: Expert Zone
 
     private func expertSection(cfg: Binding<ServerConfig>) -> some View {
         let c = cfg.wrappedValue
@@ -696,16 +615,16 @@ struct EngineConfigView: View {
             title: L10n.s("engine.l3.title", lang: lang),
             icon: "wrench.and.screwdriver",
             summary: summary,
-            accentColor: .orange
+            accentColor: InklingTheme.warmAmber
         ) {
             VStack(alignment: .leading, spacing: 12) {
                 Label(L10n.s("engine.l3.warning", lang: lang), systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
-                    .padding(8)
+                    .foregroundStyle(InklingTheme.warmAmber)
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.orange.opacity(0.10))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .background(InklingTheme.warmAmber.opacity(0.10))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 settingRow(label: L10n.s("engine.denseBits.label", lang: lang), hint: L10n.s("engine.bits.hint", lang: lang)) {
                     HStack(spacing: 18) {
@@ -716,11 +635,10 @@ struct EngineConfigView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(width: 210)
+                        .frame(width: 200)
 
                         HStack(spacing: 8) {
-                            Text(L10n.s("engine.headBits.label", lang: lang))
-                                .font(.callout)
+                            Text(L10n.s("engine.headBits.label", lang: lang)).font(.callout)
                             Picker("", selection: cfg.headBits) {
                                 Text("4-bit").tag(4)
                                 Text("6-bit").tag(6)
@@ -728,7 +646,7 @@ struct EngineConfigView: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
-                            .frame(width: 210)
+                            .frame(width: 200)
                         }
                     }
                 }
@@ -742,11 +660,10 @@ struct EngineConfigView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(width: 210)
+                        .frame(width: 200)
 
                         HStack(spacing: 8) {
-                            Text(L10n.s("engine.draftHeadBits.label", lang: lang))
-                                .font(.callout)
+                            Text(L10n.s("engine.draftHeadBits.label", lang: lang)).font(.callout)
                             Picker("", selection: cfg.draftHeadBits) {
                                 Text(L10n.s("engine.draftHeadBits.share", lang: lang)).tag(0)
                                 Text("4-bit").tag(4)
@@ -754,7 +671,7 @@ struct EngineConfigView: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.segmented)
-                            .frame(width: 280)
+                            .frame(width: 260)
                         }
                     }
                 }
@@ -768,11 +685,10 @@ struct EngineConfigView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
-                        .frame(maxWidth: 300)
+                        .frame(maxWidth: 280)
 
                         HStack(spacing: 8) {
-                            Text(L10n.s("engine.minTau.label", lang: lang))
-                                .font(.callout)
+                            Text(L10n.s("engine.minTau.label", lang: lang)).font(.callout)
                             TextField("", value: cfg.minTauThreshold, format: .number)
                                 .textFieldStyle(.roundedBorder)
                                 .frame(width: 64)
@@ -781,13 +697,12 @@ struct EngineConfigView: View {
                 }
 
                 settingRow(label: L10n.s("engine.moeTopK.label", lang: lang), hint: L10n.s("engine.moe.hint", lang: lang)) {
-                    HStack(spacing: 20) {
+                    HStack(spacing: 18) {
                         Stepper("\(c.moeTopK)", value: cfg.moeTopK, in: 1...12)
-                            .frame(width: 110)
+                            .frame(width: 105)
 
                         HStack(spacing: 6) {
-                            Text(L10n.s("engine.moeCoreK.label", lang: lang))
-                                .font(.callout)
+                            Text(L10n.s("engine.moeCoreK.label", lang: lang)).font(.callout)
                             Picker("", selection: Binding(
                                 get: { cfg.wrappedValue.moeCoreK ?? 0 },
                                 set: { cfg.moeCoreK.wrappedValue = ($0 == 0 ? nil : $0) }
@@ -798,25 +713,26 @@ struct EngineConfigView: View {
                                 Text("K=5").tag(5)
                             }
                             .labelsHidden()
-                            .frame(width: 135)
+                            .frame(width: 130)
                         }
 
                         HStack(spacing: 6) {
-                            Text(L10n.s("engine.varloop.label", lang: lang))
-                                .font(.callout)
+                            Text(L10n.s("engine.varloop.label", lang: lang)).font(.callout)
                             Picker("", selection: cfg.varloop) {
                                 Text("off").tag("off")
                                 Text("moe_skip").tag("moe_skip")
                                 Text("pass_exit").tag("pass_exit")
                             }
                             .labelsHidden()
-                            .frame(width: 120)
+                            .frame(width: 115)
                         }
                     }
                 }
 
                 settingRow(label: L10n.s("engine.metalKernel.label", lang: lang), hint: nil) {
                     Toggle(L10n.s("engine.fuse.toggle", lang: lang), isOn: cfg.fuse)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
                 }
 
                 settingRow(label: L10n.s("engine.port.label", lang: lang), hint: L10n.s("engine.port.hint", lang: lang)) {
@@ -826,6 +742,63 @@ struct EngineConfigView: View {
                 }
             }
         }
+    }
+
+    // MARK: - Sticky Floating Unsaved Bar
+
+    private var floatingSaveBar: some View {
+        let running = (store.status?.engine.state ?? "stopped") != "stopped"
+        return HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.circle.fill")
+                .foregroundStyle(InklingTheme.warmAmber)
+            Text(L10n.s("v02.unsavedBar", lang: lang))
+                .font(.system(size: 12.5, weight: .semibold))
+            Spacer()
+            Button(L10n.s("v02.discard", lang: lang)) {
+                store.discardUnsavedEdits()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(L10n.s("engine.action.saveOnly", lang: lang)) {
+                store.saveConfigOnly()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button {
+                if running {
+                    store.restartEngine(applyDraft: true)
+                } else {
+                    store.startEngine(applyDraft: true)
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: running ? "arrow.clockwise" : "play.fill")
+                    Text(L10n.s(running ? "engine.action.saveAndRestart" : "engine.action.saveAndStart", lang: lang))
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(InklingTheme.brandGradient)
+                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(store.isBusyAction)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(.ultraThickMaterial)
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .stroke(InklingTheme.warmAmber.opacity(0.42), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 13, style: .continuous))
+        .shadow(color: .black.opacity(0.26), radius: 14, y: 6)
+        .frame(maxWidth: 720)
+        .padding(.horizontal, 24)
+        .padding(.bottom, 16)
     }
 
     // MARK: - Helpers
@@ -838,7 +811,7 @@ struct EngineConfigView: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(alignment: .center, spacing: 10) {
                 Text(label)
-                    .font(.callout)
+                    .font(.system(size: 12.5, weight: .medium))
                     .frame(width: 155, alignment: .leading)
                 content()
                 Spacer(minLength: 0)
@@ -850,42 +823,5 @@ struct EngineConfigView: View {
                     .padding(.leading, 165)
             }
         }
-    }
-
-    private var actionBar: some View {
-        HStack(spacing: 12) {
-            Button {
-                store.saveConfigOnly()
-            } label: {
-                Label(L10n.s("engine.action.saveOnly", lang: lang), systemImage: "square.and.arrow.down")
-            }
-            .buttonStyle(.bordered)
-            .disabled(!store.hasUnsavedEngineEdits)
-
-            let running = (store.status?.engine.state ?? "stopped") != "stopped"
-            Button {
-                if running {
-                    store.restartEngine(applyDraft: true)
-                } else {
-                    store.startEngine(applyDraft: true)
-                }
-            } label: {
-                Label(
-                    L10n.s(running ? "engine.action.saveAndRestart" : "engine.action.saveAndStart", lang: lang),
-                    systemImage: running ? "arrow.clockwise.circle.fill" : "play.circle.fill"
-                )
-            }
-            .buttonStyle(.borderedProminent)
-            .disabled(store.isBusyAction)
-
-            if store.hasUnsavedEngineEdits {
-                Text(L10n.s("engine.unsaved", lang: lang))
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-            }
-
-            Spacer()
-        }
-        .padding(.top, 4)
     }
 }

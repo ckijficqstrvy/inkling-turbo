@@ -2,10 +2,10 @@
 
 **English** | [繁體中文](../zh-TW/PROGRESS_LEDGER.md) | [简体中文](../zh-CN/PROGRESS_LEDGER.md)
 
-- **Last Updated:** 2026-12-28 (`v0.1.1`)
+- **Last Updated:** 2026-12-30 (`v0.2.0`)
 - **Repository Branch:** `main` (`https://github.com/ckijficqstrvy/inkling-turbo.git`)
 - **Reference Hardware:** Apple M5 24 GB Unified Memory (`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5)
-- **Status:** **Production Ready (Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K Multi-User Engine)**
+- **Status:** **Production Ready (`v0.2.0` Unified Auto-Turbo: Route 3A `mix18` + Grouped 2-bit Kernel + `multi_user` B=1 Draft v4 + 1-Token Self-Router + Dynamic `k4→k5→k6` + Redesigned SwiftUI Console)**
 
 ---
 
@@ -14,12 +14,12 @@
 | Component | Active Configuration / Version | Verification Status |
 |---|---|---|
 | **Active Target Model** | `models/inkling2-mini-mlx-3a-mix18` (18 layers GPTQ+AWQ 2-bit + 6 core-sensitive layers 3-bit, `8.94 GiB`) | Default **`k6_core4`** (`9/10` + `28/30` @ `59.99 tok/s`); optional `k6_core5` (`10/10` + `27/30` @ `53.17 tok/s`), both tie at `37/40` |
-| **Default Reasoning Router** | `default_reasoning_effort=auto`, `force_reasoning_effort=false` ([`effort_router.py`](../../src/inkling_turbo/effort_router.py)) | Tool floor `low`, failure escalation, JSONL backfill + 512-entry SHA-256 LRU `StickyEffortCache`, UI effort pill |
+| **Default Reasoning Router** | `default_reasoning_effort=auto` (1-Token Self-Router [`self_router.py`](../../src/inkling_turbo/self_router.py) + heuristic fallback + live [`uncertainty.py`](../../src/inkling_turbo/uncertainty.py)) | **`24/24` (100%)** across 8 domains @ **`75.1 tok/s`**; compact `50.2 MiB` FP16 prefix cache (`123–185 ms`); live `GPU K=4/5/6` pill in Console |
 | **Original 3-bit Backup** | `models/VisualInference--Inkling-2-Mini-MLX-3bit` (`11.08 GiB`) | Retained for regression and comparison |
 | **Active Draft Model** | `models/inkling2-dflash2-zhtw` (Stage 2 Draft v4, 4-bit STE QAT, SHA256 `08008414905fb13d`) | `+6.63%` temperature-controlled A/B over v3; Greedy bit-exact |
 | **Draft Vocab Shortlist** | `shortlist_empirical.npy` (`65,536` hybrid empirical-bilingual shortlist; verifier always full `200,058`) | `0.00%` accuracy loss |
 | **Dual Serving Modes** | `solo_turbo` (single-user + Draft v4) / `multi_user` (continuous batching + Hybrid Paged KV + Radix 0-Copy) | Integrated in `Inkling Turbo Console.app` |
-| **Automated Regression** | `.venv/bin/pytest tests/ -q` | **`136 passed, 2 skipped, 0 failed`** (baseline before open-source prep) |
+| **Automated Regression** | `.venv/bin/pytest tests/ -q` | **`246 passed, 2 skipped, 0 failed`** |
 | **Cloud Colab Ledger** | **0 running runtimes** (all deleted via `delete_runtime`) | Cumulative `~7.1 / 100 CU` (Draft v4 `~6.0` + Route 3A `~1.1`) |
 
 ---
@@ -42,6 +42,7 @@
 | **Docs & Paper** | Full Technical Paper & Ledger | `README.md`, `PROGRESS_LEDGER.md`, `PAPER_INKLING_TURBO_2026.md` | All metrics, formulas, diagrams & raw JSON aligned | **Done** |
 | **Auto Router** | `5c8afd9` Auto Effort Routing & Sticky KV | Route A `effort_router.py`, `exact_effort=True` self-test fix, `StickyEffortCache` + JSONL backfill, UI pill, `k6_core4` + `auto` defaults | 6 everyday chats **`1.63×` (-54% tokens)**, 40-item **`37/40`** tie | **Done** |
 | **Security `v0.1.1`** | `v0.1.1` Security Hardening & Compliance | `:18088` `0600` Bearer Token (Python + SwiftUI), SSRF redirect/CGNAT/IPv6 + MCP HTTP guard, `safety.py` fixes (`pytest`/`find`/`sed`/`search_text`/`$HOME`), no-auth CORS lock, `0700` KV offload, Vision 50MP guard, Colab safe load, removed third-party `genoffice` skill | Security & gateway suite `22 passed`, Vision/Colab `7 passed`, macOS Console rebuilt & signed | **Done** |
+| **Release `v0.2.0`** | `v0.2.0` Unified Auto-Turbo, 3-Layer Auto Routing & Redesigned Console | Grouped 2-bit `VPT=8` kernel (`1.05×–1.17×`), `multi_user` B=1 paged Draft v4 (**`63.84 tok/s`**), 1-Token Model Self-Router (`50.2 MiB` FP16 prefix cache, `123–185 ms`), dynamic `k4→k5→k6` + live `UncertaintyEscalator`, adaptive SWA `INT8`, `ModelBackend` (`Inkling2`/`Qwen3-MoE`/`gpt-oss`), opt-in `L≤8` tree verify, redesigned SwiftUI Console (`⌘K` Command Palette, Hardware Autopilot, live `GPU K=4/5/6` badges), `default_reasoning_effort=auto` | 8-domain 24-item **`24/24` (100%) @ `75.1 tok/s`** (Peak `12.24 GiB`), `multi_user` B=1 **`63.84 tok/s`**, `pytest 246 passed, 2 skipped`, macOS Console rebuilt & signed | **Done** |
 
 ---
 

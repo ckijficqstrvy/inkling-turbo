@@ -57,9 +57,9 @@ _MATH_LOGIC_RE = re.compile(
 )
 _MATH_EXPR_RE = re.compile(r"(?:[∑∫√∞≠≤≥≡∈∀∃^]|mod\s+\d|\b\d+\s*[=<>≤≥]\s*[a-zA-Z0-9(]|O\([nmk]\s*(?:log|\*|\^|\)))")
 _DESIGN_ANALYSIS_RE = re.compile(
-    r"(?i)(?:架構|系統設計|權衡|優缺點|深入分析|根因|為什麼|規劃|策略|設計方案|比較.*差異|評比|風險評估"
-    r"|架构|系统设计|权衡|优缺点|为什么|规划|设计方案|比较.*差异|评比|风险评估"
-    r"|architecture|system\s+design|trade-?off|root\s+cause|strategy|benchmark|comprehensive\s+analysis)"
+    r"(?i)(?:架構|系統設計|索引設計|權衡|優缺點|深入分析|根因|為什麼|規劃|策略|設計方案|比較.*差異|評比|風險評估"
+    r"|架构|系统设计|索引设计|权衡|优缺点|深入分析|根因|为什么|规划|策略|设计方案|比较.*差异|评比|风险评估"
+    r"|architecture|system\s+design|index\s+design|trade-?off|root\s+cause|strategy|benchmark|comprehensive\s+analysis)"
 )
 _STRICT_CONSTRAINT_RE = re.compile(
     r"(?i)(?:嚴格|只能|不可包含|不得包含|必須包含|必須使用|恰好|不要超過|限\s*\d+\s*字|輸出\s*json|valid\s+json|json\s*schema|strictly|严格|必须包含|必须使用|不要超过|输出\s*json)"
@@ -69,6 +69,29 @@ _SIMPLE_EXTRACT_RE = re.compile(
     r"|提取|总结|翻译|润色|改写|校对|错字"
     r"|extract|find\s+the|only\s+answer|only\s+output|summarize|summary|translate|proofread|rewrite|polish)"
 )
+_SIMPLE_LOOKUP_RE = re.compile(
+    r"(?i)(?:是什麼的縮寫|是什么的缩写|英文怎麼拼|英文怎么拼|怎麼念|怎么念|白話講就好|白话讲就好"
+    r"|what\s+does\s+.{1,24}\s+stand\s+for|how\s+do\s+you\s+spell|in\s+plain\s+(?:english|words))"
+)
+_COLLOQ_PUZZLE_RE = re.compile(
+    r"(?i)(?:怎麼精準|怎么精准|精準量出|精准量出|精準計時|精准计时|不能連續|不能连续|不在兩端|不在两端"
+    r"|緊鄰|紧邻|正中間|正中间|去哪了|幾種不同的|几种不同的|合法排列|不均勻|不均匀|兩根|两根|無限供水|无限供水"
+    r"|how\s+can\s+you\s+measure|how\s+many\s+ways|valid\s+arrangements|missing\s+dollar|burn.*rope)"
+)
+_INCIDENT_DIAG_RE = re.compile(
+    r"(?i)(?:偶爾|偶尔|卡住|飆滿|飙满|飆升|飙升|不會降|不会降|不會釋放|不会释放|鎖死|锁死"
+    r"|扣款兩次|扣款两次|重複扣款|重复扣款|時間戳|时间戳|時鐘差|时钟差|不停機|不停机|遷移|迁移|排查|定位|故障|連線數|连接数"
+    r"|怎麼查|怎么查|怎麼修|怎么修|怎麼避免|怎么避免|最可能是什麼問題|最可能是什么问题|會出什麼災難|会出什么灾难"
+    r"|memory\s+leak|double\s+charge|clock\s+skew|zero[- ]downtime|connection\s+pool|outage)"
+)
+_CROSS_DOMAIN_RE = re.compile(
+    r"(?i)(?:合約|合同|條款|条款|漏洞|驗收|验收|智慧財產權|知识产权|賠償責任|赔偿责任|違約|违约|合規|合规"
+    r"|患者|臨床|临床|機轉|机转|處置|处置|抽血|肌酸酐|血鉀|血钾|副作用|交互作用|禁忌"
+    r"|買權|买权|賣權|卖权|避險|避险|波動率|波动率|跳空|毛利率|流失率|回收期|財務|财务|病灶|估值|套利|\bARR\b|\bCAC\b"
+    r"|轉成訂閱|转成订阅|祖父條款|祖父条款|轉換率|转换率|長期風險|长期风险|收斂策略|收敛策略|獲客|获客|留存"
+    r"|contract\s+clause|liability\s+cap|indemnity|pathophysiology|clinical\s+management|delta\s+hedg|implied\s+volatility|churn\s+rate|unit\s+economics)"
+)
+_QUANT_NUM_RE = re.compile(r"(?:\d+(?:\.\d+)?|[兩三四五六七八九十百千萬億])")
 _QUICK_OVERRIDE_RE = re.compile(
     r"(?i)(?:快速回答|直接回答|不用思考|免思考|不要思考|簡單答|簡短回答|一句話回答|一言以蔽之"
     r"|简单答|简短回答|一句话回答"
@@ -79,7 +102,16 @@ _DEEP_OVERRIDE_RE = re.compile(
     r"|仔细想|仔细思考|详细推导|完整推导|严格证明"
     r"|think\s+hard|think\s+carefully|step\s+by\s+step|deep\s+dive|prove\s+rigorously|thoroughly\s+analyze)"
 )
+_XHIGH_OVERRIDE_RE = re.compile(
+    r"(?i)(?:極致精度|最高精度|無損推理|全力推理|極限思考|极致精度|无损推理|极限思考"
+    r"|xhigh|max\s+precision|maximum\s+rigor|lossless\s+reasoning|formal\s+proof)"
+)
 _MULTI_PART_RE = re.compile(r"(?m)^\s*(?:[1-9][.、）)]|\(\s*[1-9]\s*\))")
+_SHORT_FOLLOWUP_RE = re.compile(
+    r"(?i)^\s*(?:再詳細一點|再多說一點|舉個例子|舉例說明|為什麼呢?|怎麼說|然後呢?|繼續|展開說說"
+    r"|再详细一点|举个例子|举例说明|为什么呢?|继续|展开说说"
+    r"|why\??|explain\s+more|give\s+(?:an\s+)?example|go\s+on|continue|elaborate)\s*[?？!！。.]*\s*$"
+)
 
 
 def _extract_latest_user_payload(messages: list[dict[str, Any]] | None) -> tuple[str, bool, bool]:
@@ -159,7 +191,10 @@ def route_reasoning_effort(
     reasons: list[str] = []
     chosen: str
 
-    if _DEEP_OVERRIDE_RE.search(text):
+    if _XHIGH_OVERRIDE_RE.search(text):
+        chosen = "xhigh"
+        reasons.append("極致精度／無損推理（自動滿編 K=6）")
+    elif _DEEP_OVERRIDE_RE.search(text):
         chosen = "high"
         reasons.append("明確要求深度思考")
     elif _QUICK_OVERRIDE_RE.search(text):
@@ -176,48 +211,102 @@ def route_reasoning_effort(
         design_hits = len(_DESIGN_ANALYSIS_RE.findall(text))
         constraint_hits = len(_STRICT_CONSTRAINT_RE.findall(text))
         simple_extract = bool(_SIMPLE_EXTRACT_RE.search(text))
+        simple_lookup = bool(_SIMPLE_LOOKUP_RE.search(text))
+        puzzle_hits = len(_COLLOQ_PUZZLE_RE.findall(text))
+        incident_hits = len(_INCIDENT_DIAG_RE.findall(text))
+        domain_hits = len(_CROSS_DOMAIN_RE.findall(text))
+        quant_count = len(_QUANT_NUM_RE.findall(text))
         q_count = text.count("?") + text.count("？")
         multi_part = len(_MULTI_PART_RE.findall(text)) >= 2
 
-        if has_code:
-            score += 2
-            reasons.append("含程式碼/錯誤堆疊")
-        if coding_hits >= 1:
-            score += 2
-            reasons.append("程式/演算法任務")
-        if math_hits >= 1:
-            score += 2
-            reasons.append("數學/邏輯推理")
-        elif math_expr and not simple_extract:
-            score += 2
-            reasons.append("含數學表達式")
-        if design_hits >= 1:
-            score += 2 if design_hits >= 2 else 1
-            reasons.append("分析/設計權衡")
-        if constraint_hits >= 1:
-            score += 2 if constraint_hits >= 2 else 1
-            reasons.append("多項格式/限制條件")
-        if multi_part or q_count >= 2:
-            score += 1
-            reasons.append("多子題要求")
-        if has_image:
-            score += 1
-            reasons.append("含圖片附件")
-        if has_file:
-            score += 1
-            reasons.append("含檔案附件")
+        # Short pure lookup / spelling / abbreviation / polish-only / comment-translation requests
+        # must NOT be inflated by technical nouns appearing inside the text to translate/define.
+        is_short_polish_or_translate = (
+            simple_extract
+            and len(text) <= 180
+            and not (incident_hits or domain_hits or puzzle_hits)
+            and coding_hits == 0
+            and math_hits == 0
+            and constraint_hits == 0
+        )
+        is_pure_lookup = (
+            simple_lookup
+            and len(text) <= 80
+            and not has_code
+            and not (incident_hits or domain_hits or puzzle_hits)
+        )
 
-        # Long pure-extraction (e.g. needle-in-haystack / translate / summary) stays fast.
-        is_pure_extract = simple_extract and not (has_code or coding_hits or math_hits or design_hits)
-        if not is_pure_extract:
-            if len(text) >= 2500:
-                score += 2
-                reasons.append("長篇複雜輸入")
-            elif len(text) >= 800:
+        if is_short_polish_or_translate and not has_code:
+            reasons.append("翻譯/潤飾/摘要快答")
+        elif is_short_polish_or_translate and has_code:
+            score += 1
+            reasons.append("短程式碼翻譯/潤飾")
+        elif is_pure_lookup:
+            if q_count >= 2 or coding_hits >= 2:
                 score += 1
-                reasons.append("較長輸入")
-        elif len(text) >= 1200 and not reasons:
-            reasons.append("長文檢索/摘要")
+                reasons.append("白話名詞比較")
+            else:
+                reasons.append("詞彙/縮寫/拼寫快查")
+        else:
+            if has_code:
+                score += 2
+                reasons.append("含程式碼/錯誤堆疊")
+            if coding_hits >= 1:
+                score += 3 if coding_hits >= 3 else 2
+                reasons.append("程式/演算法任務")
+            if math_hits >= 1:
+                score += 3 if math_hits >= 3 else 2
+                reasons.append("數學/邏輯推理")
+            elif math_expr and not simple_extract:
+                score += 2
+                reasons.append("含數學表達式")
+            # Add at most one non-overlapping structural-domain bonus (prevents double/triple counting)
+            extra_pts = 0
+            extra_reason = ""
+            if puzzle_hits >= 1:
+                pts = 4 if (puzzle_hits >= 2 or quant_count >= 3) else 3
+                if pts > extra_pts:
+                    extra_pts, extra_reason = pts, "口語邏輯/條件推理"
+            if incident_hits >= 1:
+                pts = 4 if (incident_hits >= 2 or quant_count >= 2) else 3
+                if pts > extra_pts:
+                    extra_pts, extra_reason = pts, "線上故障/根因排查"
+            if domain_hits >= 1:
+                pts = 4 if (domain_hits >= 2 or quant_count >= 2) else 2
+                if pts > extra_pts:
+                    extra_pts, extra_reason = pts, "跨領域專業深度分析"
+            if extra_pts > 0:
+                score += extra_pts
+                reasons.append(extra_reason)
+            if design_hits >= 1:
+                score += 3 if design_hits >= 3 else (2 if design_hits >= 2 else 1)
+                reasons.append("分析/設計權衡")
+            if constraint_hits >= 1:
+                score += 2 if constraint_hits >= 2 else 1
+                reasons.append("多項格式/限制條件")
+            if multi_part or q_count >= 2:
+                score += 1
+                reasons.append("多子題要求")
+            if has_image:
+                score += 1
+                reasons.append("含圖片附件")
+            if has_file:
+                score += 1
+                reasons.append("含檔案附件")
+
+            # Long pure-extraction (e.g. needle-in-haystack / translate / summary) stays fast.
+            is_pure_extract = simple_extract and not (
+                has_code or coding_hits or math_hits or design_hits or puzzle_hits or incident_hits or domain_hits
+            )
+            if not is_pure_extract:
+                if len(text) >= 2500:
+                    score += 2
+                    reasons.append("長篇複雜輸入")
+                elif len(text) >= 800:
+                    score += 1
+                    reasons.append("較長輸入")
+            elif len(text) >= 1200 and not reasons:
+                reasons.append("長文檢索/摘要")
 
         if score <= 0:
             chosen = "none"
@@ -227,8 +316,10 @@ def route_reasoning_effort(
             chosen = "low"
         elif score <= 5:
             chosen = "medium"
-        else:
+        elif score <= 8:
             chosen = "high"
+        else:
+            chosen = "xhigh"
 
     # Enforce tool-mode safety floor (`none` + tools can degenerate).
     if _effort_rank(chosen) < _effort_rank(floor):
@@ -244,10 +335,25 @@ def route_reasoning_effort(
         chosen = escalate_effort(chosen, steps=1)
         reasons.append(f"連續失敗 {failure_count} 次升級")
 
-    # Keep Prefix KV Cache intact by never downgrading below sticky session effort.
-    if sticky_effort and _effort_rank(sticky_effort) > _effort_rank(chosen):
-        chosen = str(sticky_effort).strip().lower()
-        reasons = [f"沿用會話 sticky={chosen}（保留 KV 快取）"]
+    # Keep Prefix KV Cache intact by never downgrading below sticky session effort,
+    # and apply hysteresis on short conversational follow-ups so a 1-tier borderline bump
+    # does not unnecessarily trigger a full-conversation Prefill recomputation.
+    if sticky_effort:
+        sticky_norm = str(sticky_effort).strip().lower()
+        sticky_rank = _effort_rank(sticky_norm)
+        chosen_rank = _effort_rank(chosen)
+        if sticky_rank > chosen_rank:
+            chosen = sticky_norm
+            reasons = [f"沿用會話 sticky={chosen}（保留 KV 快取）"]
+        elif (
+            chosen_rank > sticky_rank
+            and sticky_rank >= _effort_rank("low")
+            and failure_count < 2
+            and not _DEEP_OVERRIDE_RE.search(text)
+            and _SHORT_FOLLOWUP_RE.match(text)
+        ):
+            chosen = sticky_norm
+            reasons = [f"短追問維持 sticky={chosen}（免重算 Prefill）"]
 
     return chosen, "、".join(reasons[:3]) if reasons else "自動判定"
 

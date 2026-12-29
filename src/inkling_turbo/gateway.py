@@ -102,7 +102,7 @@ def default_server_config(settings: Optional[Settings] = None) -> dict[str, Any]
         "per_user_rpm": 0,
         "auto_wake": True,
         "idle_unload_min": 0,
-        "default_reasoning_effort": "none",
+        "default_reasoning_effort": "auto",
         "force_reasoning_effort": False,
     }
 
@@ -805,6 +805,68 @@ class EngineManager:
             self._status_cache["ts"] = 0.0
             return {"ok": True, "engine": self.status(force=True)}
 
+    def classify_effort_auto(
+        self,
+        messages: list[dict[str, Any]] | None,
+        *,
+        has_tools: bool = False,
+        mode: str = "plain",
+        sticky_effort: Optional[str] = None,
+        failure_count: int = 0,
+    ) -> tuple[str, str]:
+        """Use 1-Token Model Self-Routing on the running engine, falling back instantly to heuristics."""
+        st = self.status(force=False)
+        if st.get("state") == "running":
+            port = int(st["port"])
+            conn: Optional[http.client.HTTPConnection] = None
+            reusable = False
+            try:
+                body = json.dumps(
+                    {
+                        "messages": messages,
+                        "has_tools": bool(has_tools),
+                        "mode": str(mode or "plain"),
+                        "sticky_effort": sticky_effort,
+                        "failure_count": int(failure_count),
+                        "timeout_s": 1.1,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                conn, resp = self.pool.request(
+                    port,
+                    "POST",
+                    "/internal/classify_effort",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                    timeout=1.25,
+                )
+                raw = resp.read()
+                reusable = not resp.will_close
+                if resp.status == 200:
+                    data = json.loads(raw.decode("utf-8"))
+                    eff = str(data.get("effort") or "").strip().lower()
+                    reason = str(data.get("reason") or "模型 1-Token 自評")
+                    if eff:
+                        return eff, reason
+            except Exception:
+                pass
+            finally:
+                if conn is not None:
+                    if reusable:
+                        self.pool.release(port, conn)
+                    else:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+        return route_reasoning_effort(
+            messages,
+            has_tools=has_tools,
+            mode=mode,
+            sticky_effort=sticky_effort,
+            failure_count=failure_count,
+        )
+
     def clear_prefix_cache(self) -> dict[str, Any]:
         st = self.status(force=True)
         if st["state"] != "running":
@@ -1311,7 +1373,9 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
             forced = cfg["default_reasoning_effort"]
             if forced == "auto":
                 sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
-                eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+                eff_routed, _ = self.mgr.engine.classify_effort_auto(
+                    messages, has_tools=has_tools, sticky_effort=sticky
+                )
                 return eff_routed
             return forced
         hdr = self.headers.get("X-Thinking-Level")
@@ -1319,7 +1383,9 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
         resolved = eff if eff is not None else cfg["default_reasoning_effort"]
         if resolved == "auto":
             sticky = self.mgr.sticky_effort.get_for_turn(messages, has_tools=has_tools)
-            eff_routed, _ = route_reasoning_effort(messages, has_tools=has_tools, sticky_effort=sticky)
+            eff_routed, _ = self.mgr.engine.classify_effort_auto(
+                messages, has_tools=has_tools, sticky_effort=sticky
+            )
             return eff_routed
         # Guard against Inkling-2-Mini effort=none + tools degeneration for external Agent clients
         if has_tools and str(resolved).strip().lower() in ("none", "0", "0.0", "off"):
@@ -1808,14 +1874,22 @@ class _GatewayHTTPHandler(BaseHTTPRequestHandler):
                     "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
                 })
             if et == "done":
+                u_stats = ev.get("uncertainty_stats")
+                usage_obj: dict[str, Any] = {
+                    "prompt_tokens": ev.get("prompt_tokens", 0),
+                    "completion_tokens": ev.get("completion_tokens", 0),
+                    "total_tokens": ev.get("prompt_tokens", 0) + ev.get("completion_tokens", 0),
+                }
+                if isinstance(u_stats, dict):
+                    usage_obj["inkling_k"] = {
+                        "base_k": u_stats.get("base_k"),
+                        "final_k": u_stats.get("final_k"),
+                        "escalations": u_stats.get("escalations", 0),
+                    }
                 ok = _send_sse_obj({
                     "id": cid, "object": "chat.completion.chunk", "created": created, "model": model_name,
                     "choices": [{"index": 0, "delta": {}, "finish_reason": ev.get("finish_reason", "stop")}],
-                    **({"usage": {
-                        "prompt_tokens": ev.get("prompt_tokens", 0),
-                        "completion_tokens": ev.get("completion_tokens", 0),
-                        "total_tokens": ev.get("prompt_tokens", 0) + ev.get("completion_tokens", 0),
-                    }} if include_usage else {}),
+                    **({"usage": usage_obj} if include_usage else {}),
                 })
                 return ok
             return True

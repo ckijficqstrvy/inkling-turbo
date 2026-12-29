@@ -35,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func attachMainWindowDelegate() {
         if let win = NSApp.windows.first(where: { $0.canBecomeKey }) {
             win.delegate = self
+            win.titlebarAppearsTransparent = true
+            win.isMovableByWindowBackground = true
         }
     }
 }
@@ -43,10 +45,10 @@ struct CloseOptionsSheet: View {
     @ObservedObject var store: ConsoleStore
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
+        VStack(alignment: .leading, spacing: 16) {
+            HStack(spacing: 12) {
                 Image(systemName: "power.circle.fill")
-                    .font(.system(size: 28))
+                    .font(.system(size: 30))
                     .foregroundStyle(.red)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(L10n.s("app.close.title", lang: store.language))
@@ -57,7 +59,7 @@ struct CloseOptionsSheet: View {
                 }
             }
 
-            VStack(spacing: 8) {
+            VStack(spacing: 10) {
                 Button {
                     store.showCloseDialog = false
                     store.hideConsoleToMenuBar()
@@ -70,7 +72,7 @@ struct CloseOptionsSheet: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
+                    .padding(10)
                 }
                 .buttonStyle(.bordered)
 
@@ -82,11 +84,11 @@ struct CloseOptionsSheet: View {
                         Text(L10n.s("app.close.stopAll", lang: store.language)).font(.callout.bold())
                         Text(L10n.s("app.close.stopAllDesc", lang: store.language))
                             .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.85))
+                            .foregroundStyle(.white.opacity(0.88))
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
+                    .padding(10)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -98,31 +100,36 @@ struct CloseOptionsSheet: View {
                 .frame(maxWidth: .infinity, alignment: .trailing)
             }
         }
-        .padding(20)
+        .padding(22)
         .frame(width: 500)
     }
 }
 
 struct RootContentView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var store: ConsoleStore
     @ObservedObject var agentStore: AgentStore
     let delegate: AppDelegate
 
     var body: some View {
-        ZStack(alignment: .bottomTrailing) {
+        ZStack {
             HStack(spacing: 0) {
                 SidebarView(store: store)
-                Divider()
+                Rectangle()
+                    .fill(InklingTheme.subtleDivider(scheme))
+                    .frame(width: 1)
                 VStack(spacing: 0) {
                     if let err = store.errorBanner {
-                        HStack {
+                        HStack(spacing: 8) {
                             Image(systemName: "xmark.octagon.fill").foregroundStyle(.red)
-                            Text(err).font(.caption)
+                            Text(err).font(.caption.weight(.medium))
                             Spacer()
-                            Button(L10n.s("common.close", lang: store.language)) { store.errorBanner = nil }.buttonStyle(.borderless)
+                            Button(L10n.s("common.close", lang: store.language)) { store.errorBanner = nil }
+                                .buttonStyle(.borderless)
+                                .font(.caption)
                         }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
                         .background(Color.red.opacity(0.14))
                     }
 
@@ -133,44 +140,73 @@ struct RootContentView: View {
                                 Text("\(w.title): \(w.detail)").font(.caption)
                                 Spacer()
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 18)
                             .padding(.vertical, 7)
-                            .background(Color.orange.opacity(0.14))
+                            .background(Color.orange.opacity(0.13))
                         }
                     }
 
-                    switch store.selectedTab {
-                    case .agent:
-                        AgentTestView(store: store, agent: agentStore)
-                    case .engine:
-                        EngineConfigView(store: store)
-                    case .gateway:
-                        GatewayView(store: store)
-                    case .mcpSkills:
-                        McpSkillsView(agent: agentStore, language: store.language)
-                    case .safety:
-                        SafetyBoundaryView(agent: agentStore, language: store.language)
-                    case .observability:
-                        ObservabilityView(store: store)
-                    case .logs:
-                        LogsView(store: store)
+                    Group {
+                        switch store.selectedTab {
+                        case .agent:
+                            AgentTestView(store: store, agent: agentStore)
+                        case .engine:
+                            EngineConfigView(store: store)
+                        case .gateway:
+                            GatewayView(store: store)
+                        case .mcpSkills:
+                            McpSkillsView(agent: agentStore, language: store.language)
+                        case .safety:
+                            SafetyBoundaryView(agent: agentStore, language: store.language)
+                        case .observability:
+                            ObservabilityView(store: store)
+                        case .logs:
+                            LogsView(store: store)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .background(InklingTheme.canvasBackground(scheme))
+            }
+            .ignoresSafeArea(.container, edges: .top)
+
+            // Floating Toast Pill (bottom-right)
+            if let toast = store.toastMessage {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        HStack(spacing: 7) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(InklingTheme.brandSecondary)
+                            Text(toast)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 9)
+                        .background(.ultraThickMaterial)
+                        .overlay(Capsule().stroke(InklingTheme.brandPrimary.opacity(0.32), lineWidth: 1))
+                        .clipShape(Capsule())
+                        .shadow(color: .black.opacity(0.24), radius: 12, y: 4)
+                        .padding(18)
                     }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            if let toast = store.toastMessage {
-                Text(toast)
-                    .font(.caption.weight(.medium))
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 7)
-                    .background(.ultraThickMaterial)
-                    .clipShape(Capsule())
-                    .shadow(radius: 4)
-                    .padding(16)
+            // Raycast-style Cmd+K Command Palette
+            if store.showCommandPalette {
+                CommandPaletteOverlay(
+                    store: store,
+                    agent: agentStore,
+                    isPresented: $store.showCommandPalette
+                )
+                .transition(.opacity)
             }
         }
-        .frame(minWidth: 960, minHeight: 640)
+        .animation(.easeOut(duration: 0.16), value: store.toastMessage != nil)
+        .animation(.easeOut(duration: 0.14), value: store.showCommandPalette)
+        .frame(minWidth: 980, minHeight: 650)
         .preferredColorScheme(store.theme.colorScheme)
         .sheet(isPresented: $store.showCloseDialog) {
             CloseOptionsSheet(store: store)
@@ -193,15 +229,48 @@ struct InklingTurboConsoleApp: App {
         WindowGroup(L10n.s("app.windowTitle", lang: store.language)) {
             RootContentView(store: store, agentStore: agentStore, delegate: appDelegate)
         }
-        .defaultSize(width: 1080, height: 720)
+        .windowStyle(.hiddenTitleBar)
+        .defaultSize(width: 1180, height: 760)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Button(L10n.s("v02.sidebar.quickActions", lang: store.language)) {
+                    store.showCommandPalette.toggle()
+                }
+                .keyboardShortcut("k", modifiers: .command)
+
+                Button(L10n.s("v02.cmd.autopilot.title", lang: store.language)) {
+                    store.autoOptimizeForHardware(applyAndRestart: true)
+                }
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+
+                Button(L10n.s("agent.newChat", lang: store.language)) {
+                    agentStore.startNewSession()
+                    store.selectedTab = .agent
+                }
+                .keyboardShortcut("n", modifiers: .command)
+
+                Divider()
+
+                ForEach(Array(ConsoleTab.allCases.enumerated()), id: \.element.id) { idx, tab in
+                    Button(tab.title(store.language)) {
+                        store.selectedTab = tab
+                    }
+                    .keyboardShortcut(KeyEquivalent(Character("\(idx + 1)")), modifiers: .command)
+                }
+            }
+        }
 
         MenuBarExtra {
             let est = store.status?.engine.state ?? "stopped"
+            Text("Inkling Turbo v0.2.0")
             Text(String(format: L10n.s("app.menu.engineState", lang: store.language), est))
             Text(String(format: L10n.s("app.menu.gatewayState", lang: store.language), store.status?.gateway.running == true ? L10n.s("common.running", lang: store.language) : L10n.s("common.stopped", lang: store.language), store.status?.gateway.port ?? 11435))
             Divider()
             Button(L10n.s("app.menu.openWindow", lang: store.language)) {
                 store.showMainConsoleWindow()
+            }
+            Button(L10n.s("v02.cmd.autopilot.title", lang: store.language)) {
+                store.autoOptimizeForHardware(applyAndRestart: true)
             }
             if est == "stopped" {
                 Button(L10n.s("app.menu.startEngine", lang: store.language)) { store.startEngine(applyDraft: false) }

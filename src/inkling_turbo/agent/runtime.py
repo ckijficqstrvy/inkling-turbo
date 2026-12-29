@@ -801,6 +801,7 @@ class AgentService:
                 comp_toks = max(chunk_count, (len("".join(content_parts)) + len("".join(thinking_parts))) // 2)
             decode_tps = round(comp_toks / gen_s, 1) if comp_toks > 0 else 0.0
             ordered_tcs = [tool_calls_acc[i] for i in sorted(tool_calls_acc.keys())]
+            inkling_k = usage.get("inkling_k") if isinstance(usage.get("inkling_k"), dict) else {}
             return {
                 "content": "".join(content_parts),
                 "thinking": "".join(thinking_parts),
@@ -816,6 +817,9 @@ class AgentService:
                     "completion_tokens": comp_toks,
                     "decode_tps": decode_tps,
                     "duration_s": round(t_end - t_req_start, 2),
+                    "base_core_k": inkling_k.get("base_k"),
+                    "final_core_k": inkling_k.get("final_k"),
+                    "k_escalations": inkling_k.get("escalations", 0),
                 },
             }
         finally:
@@ -1261,6 +1265,54 @@ class AgentService:
         emit({"type": "steer_applied", "text": combined})
         return True
 
+    def _classify_effort_auto(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        has_tools: bool,
+        mode: str,
+        sticky_effort: str | None,
+    ) -> tuple[str, str]:
+        """Try 1-Token Model Self-Routing on the live engine, falling back cleanly to heuristics."""
+        try:
+            eport = int(self._get_config().get("engine_port") or 8081)
+            conn = http.client.HTTPConnection("127.0.0.1", eport, timeout=1.25)
+            try:
+                body = json.dumps(
+                    {
+                        "messages": messages,
+                        "has_tools": bool(has_tools),
+                        "mode": str(mode or "plain"),
+                        "sticky_effort": sticky_effort,
+                        "timeout_s": 1.1,
+                    },
+                    ensure_ascii=False,
+                ).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/internal/classify_effort",
+                    body=body,
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                raw = resp.read()
+                if resp.status == 200:
+                    data = json.loads(raw.decode("utf-8"))
+                    eff = str(data.get("effort") or "").strip().lower()
+                    reason = str(data.get("reason") or "模型 1-Token 自評")
+                    if eff:
+                        return eff, reason
+            finally:
+                conn.close()
+        except Exception:
+            pass
+        return route_reasoning_effort(
+            messages,
+            has_tools=has_tools,
+            mode=mode,
+            sticky_effort=sticky_effort,
+        )
+
     def _run_worker(
         self,
         *,
@@ -1299,7 +1351,7 @@ class AgentService:
             # - "auto" (or "default" when server default is "auto") runs Route A difficulty routing
             #   with monotonic session stickiness to preserve Prefix KV Cache.
             # - Otherwise in Agent tool mode, map "default" -> "low" (avoid effort=0 + tools trap).
-            cfg_default_effort = str(self._get_config().get("default_reasoning_effort") or "none").strip().lower()
+            cfg_default_effort = str(self._get_config().get("default_reasoning_effort") or "auto").strip().lower()
             auto_mode = (reasoning_effort == "auto") or (
                 reasoning_effort == "default" and cfg_default_effort == "auto"
             )
@@ -1320,7 +1372,7 @@ class AgentService:
                             if cand in EFFORT_ORDER:
                                 prev_sticky = cand
                                 break
-                effective_effort, route_reason = route_reasoning_effort(
+                effective_effort, route_reason = self._classify_effort_auto(
                     [{"role": "user", "content": user_content}],
                     has_tools=(mode == "agent"),
                     mode=mode,
@@ -1376,6 +1428,9 @@ class AgentService:
             total_comp_tokens = 0
             last_ttft_ms = 0.0
             last_decode_tps = 0.0
+            last_base_k: int | None = None
+            last_final_k: int | None = None
+            last_k_esc: int = 0
             run_t0 = time.monotonic()
             steps_executed = 0
             waterfall: list[dict[str, Any]] = []
@@ -1435,6 +1490,10 @@ class AgentService:
                     last_ttft_ms = float(m["ttft_ms"])
                 if m.get("decode_tps"):
                     last_decode_tps = float(m["decode_tps"])
+                if m.get("final_core_k") is not None:
+                    last_base_k = int(m.get("base_core_k") or m["final_core_k"])
+                    last_final_k = int(m["final_core_k"])
+                    last_k_esc = int(m.get("k_escalations") or 0)
                 emit(
                     {
                         "type": "step_metrics",
@@ -1443,6 +1502,9 @@ class AgentService:
                         "ttft_ms": float(m.get("ttft_ms") or 0.0),
                         "completion_tokens": int(m.get("completion_tokens") or 0),
                         "total_completion_tokens": total_comp_tokens,
+                        "base_core_k": last_base_k,
+                        "final_core_k": last_final_k,
+                        "k_escalations": last_k_esc,
                     }
                 )
                 tcs = res.get("tool_calls") or []
@@ -1682,6 +1744,9 @@ class AgentService:
                         "completion_tokens": total_comp_tokens,
                         "duration_s": total_dur_s,
                         "steps": steps_executed,
+                        "base_core_k": last_base_k,
+                        "final_core_k": last_final_k,
+                        "k_escalations": last_k_esc,
                     },
                     "waterfall": waterfall,
                 }

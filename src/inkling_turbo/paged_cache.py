@@ -33,6 +33,7 @@ from .config import TextConfig
 from .kernels.paged_kv import (
     conv_state_pool_write_slot_inplace,
     paged_k8v4_copy_raw_pages_inplace,
+    paged_k8v4_update_bounds,
     ring_extract_ordered,
     ring_write_chunk_inplace,
 )
@@ -1197,6 +1198,11 @@ class PagedBatchContext:
     touched_valid_lens: Optional[mx.array] = None
     # Side-effect Metal dep_toks that MUST be evaluated so MLX never prunes in-place writes
     pending_deps: list[mx.array] = field(default_factory=list)
+    # Speculative verify rollback recording (B=1, L=2..16 in multi_user low-concurrency path)
+    verify_record: bool = False
+    verify_prev_convs: list[tuple[mx.array, mx.array, mx.array, mx.array]] = field(default_factory=list)
+    verify_conv_inputs: dict[tuple[int, int], mx.array] = field(default_factory=dict)
+    verify_swa_backup: list[tuple[mx.array, mx.array]] = field(default_factory=list)
 
     def advance_seq_lens(self) -> None:
         """Advance logical `seq_len` for every sequence after the GPU step is enqueued/evaluated."""
@@ -1282,3 +1288,139 @@ def build_prefill_context(
         touched_phys_pages=mx.array(touched_pg, dtype=mx.int32),
         touched_valid_lens=mx.array(touched_vl, dtype=mx.int32),
     )
+
+
+def build_verify_context(
+    pool: HybridPagedKVPool, seq: PagedSequenceState, verify_len: int
+) -> PagedBatchContext:
+    """Prepare a B=1, L=verify_len paged verify context with O(1) atomic rollback backup."""
+    ctx = build_prefill_context(pool, seq, verify_len)
+    ctx.verify_record = True
+    slot_id = seq.slot_id
+    start_pos = seq.seq_len
+
+    prev_convs: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+    eval_list: list[mx.array] = []
+    for v in range(pool.num_visits):
+        c0 = mx.array(pool.conv_pools[v][0][slot_id : slot_id + 1])
+        c1 = mx.array(pool.conv_pools[v][1][slot_id : slot_id + 1])
+        c2 = mx.array(pool.conv_pools[v][2][slot_id : slot_id + 1])
+        c3 = mx.array(pool.conv_pools[v][3][slot_id : slot_id + 1])
+        prev_convs.append((c0, c1, c2, c3))
+        eval_list.extend((c0, c1, c2, c3))
+    ctx.verify_prev_convs = prev_convs
+
+    # Only back up the `verify_len` overwritten SWA ring slots when the ring has wrapped
+    if start_pos + verify_len > pool.window:
+        swa_backup: list[tuple[mx.array, mx.array]] = []
+        ring_start = start_pos % pool.window
+        for s in range(pool.num_swa):
+            ks_p = pool.swa_k_s[s] if pool.swa_k_s is not None else None
+            vs_p = pool.swa_v_s[s] if pool.swa_v_s is not None else None
+            ek, ev = ring_extract_ordered(
+                pool.swa_k[s],
+                pool.swa_v[s],
+                slot_id,
+                verify_len,
+                ring_start,
+                pool.window,
+                mx.bfloat16,
+                k_s_pool=ks_p,
+                v_s_pool=vs_p,
+                force_start=True,
+            )
+            swa_backup.append((ek, ev))
+            eval_list.extend((ek, ev))
+        ctx.verify_swa_backup = swa_backup
+
+    if eval_list:
+        mx.eval(*eval_list)
+    return ctx
+
+
+def commit_paged_verify(ctx: PagedBatchContext, n_keep: int) -> None:
+    """Commit the first `n_keep` verified tokens and atomically roll back rejected tail state."""
+    assert ctx.verify_record and len(ctx.seqs) == 1
+    seq = ctx.seqs[0]
+    pool = ctx.pool
+    slot_id = ctx.prefill_slot_id
+    start_pos = ctx.prefill_start_pos
+    verify_len = ctx.prefill_chunk_len
+    n_keep = max(1, min(verify_len, int(n_keep)))
+    n_trim = verify_len - n_keep
+
+    seq.seq_len = start_pos + n_keep
+    ctx.verify_record = False
+
+    if n_trim <= 0:
+        ctx.verify_conv_inputs.clear()
+        ctx.verify_prev_convs.clear()
+        ctx.verify_swa_backup.clear()
+        return
+
+    deps: list[mx.array] = []
+    # 1. Roll back 48 x 4 ShortConv states to exact `start_pos + n_keep`
+    for (v, cidx), x_in in ctx.verify_conv_inputs.items():
+        prev_st = ctx.verify_prev_convs[v][cidx]
+        cat = mx.concatenate([prev_st.astype(mx.float32), x_in.astype(mx.float32)], axis=1)
+        restored = cat[:, n_keep : n_keep + 3, :]
+        deps.append(conv_state_pool_write_slot_inplace(pool.conv_pools[v][cidx], slot_id, restored))
+
+    # 2. Restore overwritten wrapped SWA ring slots (if ring wrapped)
+    if ctx.verify_swa_backup:
+        restore_start = (start_pos + n_keep) % pool.window
+        for s, (ek, ev) in enumerate(ctx.verify_swa_backup):
+            ks_p = pool.swa_k_s[s] if pool.swa_k_s is not None else None
+            vs_p = pool.swa_v_s[s] if pool.swa_v_s is not None else None
+            # Metal kernels read raw contiguous buffers; materialize the tail slice contiguously!
+            k_tail = mx.contiguous(ek[:, :, n_keep:, :])
+            v_tail = mx.contiguous(ev[:, :, n_keep:, :])
+            deps.append(
+                ring_write_chunk_inplace(
+                    pool.swa_k[s],
+                    pool.swa_v[s],
+                    k_tail,
+                    v_tail,
+                    slot_id,
+                    restore_start,
+                    pool.window,
+                    k_s_pool=ks_p,
+                    v_s_pool=vs_p,
+                )
+            )
+
+    # 3. Reclaim any newly allocated private global pages beyond `seq.seq_len`
+    needed_pages = (seq.seq_len + PAGE_SIZE - 1) // PAGE_SIZE
+    while len(seq.block_table) > needed_pages:
+        node = seq.radix_nodes.pop()
+        phys_pg = seq.block_table.pop()
+        if node is not None:
+            node.refcount = max(0, node.refcount - 1)
+            node.last_used = time.monotonic()
+        else:
+            pool.free_pages.append(phys_pg)
+
+    # 4. Recompute exact Quest (p_min, p_max) bounds on the partial last page
+    if seq.seq_len > 0 and seq.block_table:
+        last_lp = (seq.seq_len - 1) // PAGE_SIZE
+        last_phys = mx.array([seq.block_table[last_lp]], dtype=mx.int32)
+        last_valid = mx.array([((seq.seq_len - 1) % PAGE_SIZE) + 1], dtype=mx.int32)
+        dep_seed = deps[-1] if deps else mx.zeros((1,), dtype=mx.int32)
+        for g in range(pool.num_global):
+            deps.append(
+                paged_k8v4_update_bounds(
+                    pool.global_k_q[g],
+                    pool.global_k_s[g],
+                    pool.global_p_min[g],
+                    pool.global_p_max[g],
+                    last_phys,
+                    last_valid,
+                    dep_seed,
+                )
+            )
+
+    if deps:
+        mx.eval(*deps)
+    ctx.verify_conv_inputs.clear()
+    ctx.verify_prev_convs.clear()
+    ctx.verify_swa_backup.clear()

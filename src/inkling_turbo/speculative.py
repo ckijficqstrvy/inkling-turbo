@@ -114,6 +114,8 @@ class SpeculativeStats:
     total_verify_tokens: int = 0
     truncated_steps: int = 0
     saved_verify_tokens: int = 0
+    tree_steps: int = 0
+    tree_branch_hits: int = 0
 
     @property
     def mean_accept_len(self) -> float:
@@ -154,6 +156,8 @@ class SpeculativeStats:
             "prompt_lookup_accepted": self.prompt_lookup_accepted,
             "truncated_steps": self.truncated_steps,
             "saved_verify_tokens": self.saved_verify_tokens,
+            "tree_steps": self.tree_steps,
+            "tree_branch_hits": self.tree_branch_hits,
         }
 
 
@@ -422,8 +426,81 @@ def stream_speculative_generate(
     on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
     precomputed_prompt: Optional[tuple[list[int], Optional[mx.array]]] = None,
     draft_max_ctx: int = 0,
+    adaptive_tree: bool = False,
+    tree_tau_thresh: float = 3.8,
 ) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
     """Yield (last_tok_id, text_piece, final_result_or_none) using DFlash 2 drafting."""
+    orig_rt = bundle.model.runtime
+    eff_rt = orig_rt.for_reasoning_effort(reasoning_effort)
+    bundle.model.runtime = eff_rt
+    try:
+        yield from _stream_speculative_generate_impl(
+            bundle,
+            draft,
+            messages=messages,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            top_p=top_p,
+            reasoning_effort=reasoning_effort,
+            block_size=block_size,
+            chunk_size=chunk_size,
+            stop_on_end_message=stop_on_end_message,
+            adaptive_draft=adaptive_draft,
+            min_tau_threshold=min_tau_threshold,
+            adaptive_verify=adaptive_verify,
+            verify_min_p=verify_min_p,
+            verify_conf_power=verify_conf_power,
+            enable_prompt_lookup=enable_prompt_lookup,
+            draft_head_bits=draft_head_bits,
+            tools=tools,
+            skip_special_tokens=skip_special_tokens,
+            max_context=max_context,
+            cancel_event=cancel_event,
+            vision_max_side=vision_max_side,
+            allow_local_image_paths=allow_local_image_paths,
+            prefix_cache=prefix_cache,
+            on_prefill_progress=on_prefill_progress,
+            precomputed_prompt=precomputed_prompt,
+            draft_max_ctx=draft_max_ctx,
+            adaptive_tree=adaptive_tree,
+            tree_tau_thresh=tree_tau_thresh,
+        )
+    finally:
+        bundle.model.runtime = orig_rt
+
+
+def _stream_speculative_generate_impl(
+    bundle: LoadedBundle,
+    draft: DFlash2DraftModel,
+    messages: list[dict[str, Any]],
+    max_tokens: int = 256,
+    temperature: float = 0.0,
+    top_p: float = 0.95,
+    reasoning_effort: str | float = "none",
+    block_size: Optional[int] = None,
+    chunk_size: int = 2048,
+    stop_on_end_message: bool = True,
+    adaptive_draft: bool = False,
+    min_tau_threshold: float = 2.3,
+    adaptive_verify: str = "off",
+    verify_min_p: float = 0.35,
+    verify_conf_power: float = 1.0,
+    enable_prompt_lookup: bool = True,
+    draft_head_bits: Optional[int] = None,
+    tools: Optional[list[dict[str, Any]]] = None,
+    skip_special_tokens: bool = True,
+    max_context: Optional[int] = None,
+    cancel_event: Optional[threading.Event] = None,
+    vision_max_side: int = 1280,
+    allow_local_image_paths: bool = False,
+    prefix_cache: Optional[PrefixCacheManager] = None,
+    on_prefill_progress: Optional[Callable[[int, int], bool]] = None,
+    precomputed_prompt: Optional[tuple[list[int], Optional[mx.array]]] = None,
+    draft_max_ctx: int = 0,
+    adaptive_tree: bool = False,
+    tree_tau_thresh: float = 3.8,
+) -> Iterator[tuple[int, str, Optional[GenerationResult]]]:
+    """Internal implementation of `stream_speculative_generate`."""
     mx.clear_cache()
     mx.reset_peak_memory()
     if precomputed_prompt is not None:
@@ -663,7 +740,13 @@ def stream_speculative_generate(
             else:
                 used_plookup = False
                 eff_bs = bs
-                want_conf = (
+                want_tree_try = (
+                    adaptive_tree
+                    and eff_bs >= 4
+                    and stats.dflash_steps >= 2
+                    and ewma_tau < tree_tau_thresh
+                )
+                want_conf = want_tree_try or (
                     adaptive_verify != "off"
                     and not (stats.dflash_steps >= 1 and ewma_tau >= 6.5)
                 )
@@ -681,7 +764,22 @@ def stream_speculative_generate(
                 trim_n = draft_cache[0].offset - (prompt_len + n_gen - 1)
                 if trim_n > 0:
                     trim_draft_cache(draft_cache, trim_n)
-                if want_conf and draft_probs is not None:
+
+                active_tree = None
+                if want_tree_try and draft_indices is not None and draft_probs is not None:
+                    from .tree_spec import build_speculative_tree
+
+                    cand_tree = build_speculative_tree(
+                        generated_ids[-1],
+                        draft_indices,
+                        draft_probs,
+                        max_nodes=eff_bs,
+                    )
+                    if cand_tree.is_branched:
+                        active_tree = cand_tree
+                        eff_bs = cand_tree.num_nodes
+
+                if active_tree is None and want_conf and adaptive_verify != "off" and draft_probs is not None:
                     if temperature <= 0.0:
                         sel_conf = mx.max(draft_probs, axis=-1)[0]
                     else:
@@ -709,56 +807,92 @@ def stream_speculative_generate(
                             draft_probs = draft_probs[:, :keep_d, :]
                         if draft_indices is not None:
                             draft_indices = draft_indices[:, :keep_d]
-                else:
+                elif active_tree is None:
                     mx.async_eval(draft_tokens)
 
-            target_cache.begin_verify()
-            anchor = mx.array([[generated_ids[-1]]], dtype=mx.int32)
-            verify_input = (
-                anchor
-                if eff_bs == 1
-                else mx.concatenate([anchor, draft_tokens], axis=1)
-            )
-            v_logits, caps = bundle.model(
-                verify_input,
-                cache=target_cache,
-                last_only=False,
-                capture_layer_ids=target_layer_ids,
-            )
-            step_hidden = mx.concatenate(caps, axis=-1)
+            if used_plookup:
+                active_tree = None
 
-            if eff_bs == 1:
+            target_cache.begin_verify()
+            if active_tree is not None:
+                verify_input = mx.array([active_tree.tokens], dtype=mx.int32)
+                v_logits, caps = bundle.model(
+                    verify_input,
+                    cache=target_cache,
+                    last_only=False,
+                    capture_layer_ids=target_layer_ids,
+                    tree_spec=active_tree,
+                )
+                step_hidden = mx.concatenate(caps, axis=-1)
+                mx.eval(v_logits, step_hidden)
                 if temperature <= 0.0:
-                    bonus_arr = mx.argmax(v_logits[:, 0, :], axis=-1)
-                else:
-                    bonus_arr = sample_next_token(
-                        v_logits, temperature=temperature, top_p=top_p
+                    from .tree_spec import verify_tree_greedy
+
+                    accepted_nodes, accepted_toks, bonus = verify_tree_greedy(
+                        active_tree, v_logits
                     )
-                mx.eval(bonus_arr, step_hidden)
-                d_list = []
-                accepted = 0
-                bonus = int(bonus_arr.item())
-            elif temperature <= 0.0:
-                target_tokens = mx.argmax(v_logits, axis=-1)
-                mx.eval(target_tokens, draft_tokens, step_hidden)
-                d_list = draft_tokens[0].tolist()
-                t_list = target_tokens[0].tolist()
-                accepted = next(
-                    (i for i in range(len(d_list)) if d_list[i] != t_list[i]),
-                    len(d_list),
-                )
-                bonus = int(t_list[accepted])
+                else:
+                    from .tree_spec import verify_tree_rejection_sample
+
+                    accepted_nodes, accepted_toks, bonus = verify_tree_rejection_sample(
+                        active_tree,
+                        v_logits,
+                        temperature=temperature,
+                        top_p=top_p,
+                    )
+                d_list = accepted_toks
+                accepted = len(accepted_toks)
+                stats.tree_steps += 1
+                if accepted_nodes != list(range(len(accepted_nodes))):
+                    stats.tree_branch_hits += 1
             else:
-                assert draft_probs is not None
-                accepted, bonus, d_list = _compact_rejection_sample(
-                    v_logits,
-                    draft_tokens,
-                    draft_probs,
-                    draft_indices,
-                    temperature,
-                    top_p,
-                    extra_eval=step_hidden,
+                accepted_nodes = None
+                anchor = mx.array([[generated_ids[-1]]], dtype=mx.int32)
+                verify_input = (
+                    anchor
+                    if eff_bs == 1
+                    else mx.concatenate([anchor, draft_tokens], axis=1)
                 )
+                v_logits, caps = bundle.model(
+                    verify_input,
+                    cache=target_cache,
+                    last_only=False,
+                    capture_layer_ids=target_layer_ids,
+                )
+                step_hidden = mx.concatenate(caps, axis=-1)
+
+                if eff_bs == 1:
+                    if temperature <= 0.0:
+                        bonus_arr = mx.argmax(v_logits[:, 0, :], axis=-1)
+                    else:
+                        bonus_arr = sample_next_token(
+                            v_logits, temperature=temperature, top_p=top_p
+                        )
+                    mx.eval(bonus_arr, step_hidden)
+                    d_list = []
+                    accepted = 0
+                    bonus = int(bonus_arr.item())
+                elif temperature <= 0.0:
+                    target_tokens = mx.argmax(v_logits, axis=-1)
+                    mx.eval(target_tokens, draft_tokens, step_hidden)
+                    d_list = draft_tokens[0].tolist()
+                    t_list = target_tokens[0].tolist()
+                    accepted = next(
+                        (i for i in range(len(d_list)) if d_list[i] != t_list[i]),
+                        len(d_list),
+                    )
+                    bonus = int(t_list[accepted])
+                else:
+                    assert draft_probs is not None
+                    accepted, bonus, d_list = _compact_rejection_sample(
+                        v_logits,
+                        draft_tokens,
+                        draft_probs,
+                        draft_indices,
+                        temperature,
+                        top_p,
+                        extra_eval=step_hidden,
+                    )
 
             raw_new = d_list[:accepted] + [bonus]
             new_tokens = raw_new[: max_tokens - n_gen]
@@ -809,7 +943,10 @@ def stream_speculative_generate(
                 if kept:
                     generated_ids.extend(kept)
                     yield kept[-1], detok.add_tokens(kept), None
-                target_cache.commit_verify(accepted + 1, eff_bs)
+                if accepted_nodes is not None:
+                    target_cache.commit_tree_verify(accepted_nodes)
+                else:
+                    target_cache.commit_verify(accepted + 1, eff_bs)
                 break
 
             generated_ids.extend(new_tokens)
@@ -819,8 +956,12 @@ def stream_speculative_generate(
                 _sync_ngram()
 
             n_keep = accepted + 1
-            target_cache.commit_verify(n_keep, eff_bs)
-            kept_hidden = step_hidden[:, :n_keep, :]
+            if accepted_nodes is not None:
+                target_cache.commit_tree_verify(accepted_nodes)
+                kept_hidden = step_hidden[:, mx.array(accepted_nodes, dtype=mx.int32), :]
+            else:
+                target_cache.commit_verify(n_keep, eff_bs)
+                kept_hidden = step_hidden[:, :n_keep, :]
             if used_plookup:
                 hidden = mx.concatenate([hidden, kept_hidden], axis=1)
                 if hidden.shape[1] > hidden_limit:
@@ -940,6 +1081,8 @@ def speculative_generate(
     verify_conf_power: float = 1.0,
     enable_prompt_lookup: bool = True,
     draft_head_bits: Optional[int] = None,
+    adaptive_tree: bool = False,
+    tree_tau_thresh: float = 3.8,
 ) -> GenerationResult:
     final: Optional[GenerationResult] = None
     for _, _, res in stream_speculative_generate(
@@ -959,6 +1102,8 @@ def speculative_generate(
         verify_conf_power=verify_conf_power,
         enable_prompt_lookup=enable_prompt_lookup,
         draft_head_bits=draft_head_bits,
+        adaptive_tree=adaptive_tree,
+        tree_tau_thresh=tree_tau_thresh,
     ):
         if res is not None:
             final = res

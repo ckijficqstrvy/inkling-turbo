@@ -30,7 +30,7 @@ import numpy as np
 
 from .config import RuntimeConfig
 from .detokenizer import IncrementalDetokenizer, render_chat_prompt_fast
-from .dflash2 import DFlash2DraftModel
+from .dflash2 import DFlash2DraftModel, trim_draft_cache
 from .dialect import extract_message_images
 from .generate import (
     END_MESSAGE_ID,
@@ -50,10 +50,20 @@ from .paged_cache import (
     PagedSequenceState,
     build_decode_context,
     build_prefill_context,
+    build_verify_context,
     chain_hash_blocks,
+    commit_paged_verify,
 )
+from .effort_router import route_reasoning_effort
 from .prefix_cache import PrefixCacheManager, find_system_prefix_boundary
-from .speculative import stream_speculative_generate
+from .self_router import ModelSelfRouter, SelfRouteResult
+from .speculative import (
+    SpeculativeStats,
+    _choose_adaptive_verify_len,
+    _compact_rejection_sample,
+    stream_speculative_generate,
+)
+from .uncertainty import UncertaintyEscalator, logits_top1_probs
 from .vision import (
     build_chunk_inputs_embeds,
     decode_image_bytes,
@@ -166,6 +176,15 @@ class ScheduledRequest:
     sys_boundary_pos: Optional[int] = None
     preempt_count: int = 0
     finished: bool = False
+    # Low-concurrency (B=1) paged speculative decoding state
+    draft_cache: Optional[list[Any]] = None
+    draft_hidden: Optional[mx.array] = None
+    spec_stats: Optional[SpeculativeStats] = None
+    spec_ewma_tau: float = 8.0
+    spec_slow_streak: int = 0
+    spec_fallback_1tok: bool = False
+    # Keyword-free live target-logit uncertainty escalator (K=4 -> K=5 -> K=6 mid-request)
+    escalator: Optional[UncertaintyEscalator] = None
 
 
 class ContinuousBatchingScheduler:
@@ -178,6 +197,7 @@ class ContinuousBatchingScheduler:
         runtime: RuntimeConfig,
         serving_mode: str = "solo_turbo",
         draft: Optional[DFlash2DraftModel] = None,
+        draft_gib: float = 0.0,
         draft_head_bits: Optional[int] = None,
         block_size: int = 8,
         adaptive_draft: bool = True,
@@ -206,6 +226,8 @@ class ContinuousBatchingScheduler:
         )
         self.draft = draft
         self.draft_head_bits = draft_head_bits
+        if self.draft is not None and hasattr(self.draft, "bind"):
+            self.draft.bind(bundle.model, draft_head_bits=self.draft_head_bits)
         self.block_size = int(block_size)
         self.adaptive_draft = bool(adaptive_draft)
         self.min_tau_threshold = float(min_tau_threshold)
@@ -219,7 +241,7 @@ class ContinuousBatchingScheduler:
 
         self.budget: AutoBudget = compute_auto_budget(
             serving_mode=self.serving_mode,
-            weights_gib=max(1.0, bundle.weights_gb + bundle.vision_gb),
+            weights_gib=max(1.0, bundle.weights_gb + bundle.vision_gb + max(0.0, float(draft_gib))),
             override_max_batch=max_batch_size if max_batch_size > 0 else None,
             override_kv_pool_gib=kv_pool_gib if kv_pool_gib > 0 else None,
             override_prefix_cache_gib=prefix_cache_max_gib if prefix_cache_max_gib > 0 else None,
@@ -231,7 +253,11 @@ class ContinuousBatchingScheduler:
         self.prefill_token_budget = (
             max(128, int(prefill_token_budget)) if prefill_token_budget > 0 else default_pf_budget
         )
-        self.swa_kv_dtype = "int8" if str(swa_kv_dtype).strip().lower() == "int8" else "bf16"
+        swa_norm = str(swa_kv_dtype or "auto").strip().lower()
+        if swa_norm == "auto":
+            self.swa_kv_dtype = self.budget.swa_kv_dtype
+        else:
+            self.swa_kv_dtype = "int8" if swa_norm == "int8" else "bf16"
 
         # Apply dynamic MLX buffer cache limit tailored to host RAM
         mx.set_cache_limit(self.budget.mlx_cache_limit_bytes)
@@ -263,6 +289,10 @@ class ContinuousBatchingScheduler:
         self._shutdown = False
         self._clear_cache_event: Optional[threading.Event] = None
         self._clear_cache_result: int = 0
+        self.self_router = ModelSelfRouter(bundle)
+        self._classify_queue: collections.deque[
+            tuple[dict[str, Any], threading.Event, list[Any]]
+        ] = collections.deque()
 
         # DRR Fair Queue state (protected by self._cond)
         self._waiting_by_tenant: dict[str, collections.deque[ScheduledRequest]] = {}
@@ -361,6 +391,89 @@ class ContinuousBatchingScheduler:
         if not ev.wait(timeout=timeout_s):
             return False, 0
         return True, self._clear_cache_result
+
+    def classify_effort(
+        self,
+        messages: list[dict[str, Any]] | None,
+        *,
+        has_tools: bool = False,
+        mode: str = "plain",
+        sticky_effort: Optional[str] = None,
+        failure_count: int = 0,
+        timeout_s: float = 1.2,
+    ) -> SelfRouteResult:
+        """Run 1-token model self-routing on the single GPU thread with instant heuristic fallback."""
+        t0 = time.perf_counter()
+        ev = threading.Event()
+        out_box: list[Any] = []
+        payload = {
+            "messages": messages,
+            "has_tools": bool(has_tools),
+            "mode": str(mode or "plain"),
+            "sticky_effort": sticky_effort,
+            "failure_count": int(failure_count),
+        }
+        with self._cond:
+            if self._shutdown:
+                eff, reason = route_reasoning_effort(
+                    messages,
+                    has_tools=has_tools,
+                    mode=mode,
+                    sticky_effort=sticky_effort,
+                    failure_count=failure_count,
+                )
+                return SelfRouteResult(
+                    effort=eff,
+                    reason=reason,
+                    probs=(0.0, 0.0, 0.0, 0.0, 0.0),
+                    expected_score=0.0,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    source="heuristic_fallback",
+                )
+            self._classify_queue.append((payload, ev, out_box))
+            self._cond.notify_all()
+
+        if ev.wait(timeout=timeout_s) and out_box:
+            res = out_box[0]
+            if isinstance(res, SelfRouteResult):
+                return res
+
+        eff, reason = route_reasoning_effort(
+            messages,
+            has_tools=has_tools,
+            mode=mode,
+            sticky_effort=sticky_effort,
+            failure_count=failure_count,
+        )
+        return SelfRouteResult(
+            effort=eff,
+            reason=reason,
+            probs=(0.0, 0.0, 0.0, 0.0, 0.0),
+            expected_score=0.0,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            source="heuristic_fallback",
+        )
+
+    def _drain_classify_queue(self) -> None:
+        """Execute queued 1-token self-routing jobs on the GPU thread."""
+        while True:
+            with self._cond:
+                if not self._classify_queue:
+                    return
+                payload, ev, out_box = self._classify_queue.popleft()
+            try:
+                res = self.self_router.classify(
+                    payload["messages"],
+                    has_tools=payload["has_tools"],
+                    mode=payload["mode"],
+                    sticky_effort=payload["sticky_effort"],
+                    failure_count=payload["failure_count"],
+                )
+                out_box.append(res)
+            except Exception as exc:
+                log.debug("ModelSelfRouter failed, falling back to heuristic: %s", exc)
+            finally:
+                ev.set()
 
     def shutdown(self) -> None:
         with self._cond:
@@ -512,9 +625,12 @@ class ContinuousBatchingScheduler:
 
     def _solo_turbo_loop(self) -> None:
         while True:
+            self._drain_classify_queue()
             req: Optional[ScheduledRequest] = None
             with self._cond:
                 while not self._shutdown:
+                    if self._classify_queue:
+                        break
                     if self._clear_cache_event is not None:
                         ev = self._clear_cache_event
                         self._clear_cache_event = None
@@ -652,7 +768,8 @@ class ContinuousBatchingScheduler:
     def _multi_user_loop(self) -> None:
         assert self.kv_pool is not None
         while True:
-            # 1. Handle shutdown / cache clear / idle wait + Coalescing Window
+            # 1. Handle shutdown / 1-token self-routing / cache clear / idle wait + Coalescing Window
+            self._drain_classify_queue()
             with self._cond:
                 if self._clear_cache_event is not None:
                     ev = self._clear_cache_event
@@ -662,7 +779,12 @@ class ContinuousBatchingScheduler:
                     ev.set()
 
                 if not self._prefilling and not self._active_decode:
-                    while not self._shutdown and self._waiting_count_locked() == 0 and not self._sf_waiters:
+                    while (
+                        not self._shutdown
+                        and self._waiting_count_locked() == 0
+                        and not self._sf_waiters
+                        and not self._classify_queue
+                    ):
                         if self._clear_cache_event is not None:
                             ev = self._clear_cache_event
                             self._clear_cache_event = None
@@ -1022,6 +1144,11 @@ class ContinuousBatchingScheduler:
         log.warning("Preempted req=%s (preempt_count=%d) to relieve KV pool pressure", victim.req_id, victim.preempt_count)
         return True
 
+    def _req_runtime(self, req: ScheduledRequest) -> RuntimeConfig:
+        if req.escalator is None:
+            req.escalator = UncertaintyEscalator.from_runtime(self.runtime, req.reasoning_effort)
+        return req.escalator.effective_runtime(self.runtime)
+
     def _step_one_prefill_chunk(self) -> bool:
         """Run ONE bounded prefill chunk (`<= prefill_token_budget`) of the highest-priority prefilling request."""
         assert self.kv_pool is not None
@@ -1049,7 +1176,7 @@ class ContinuousBatchingScheduler:
             try:
                 assert self.bundle.vision is not None and req.prepared.image_grid_thw is not None
                 req.image_embeds = self.bundle.vision(
-                    req.prepared.pixel_values, req.prepared.image_grid_thw
+                    req.prepared.pixel_values, req.prepared.image_grid_thw, use_cache=True
                 )
                 mx.eval(req.image_embeds)
                 req.prepared.pixel_values = None
@@ -1085,8 +1212,20 @@ class ContinuousBatchingScheduler:
             self._abort_request(req, err=KVPoolExhaustedError("KV pool exhausted during prefill"))
             return False
 
+        eff_rt = self._req_runtime(req)
         try:
             image_token_id = int(self.bundle.config.image_token_id)
+            want_draft_capture = (
+                self.draft is not None
+                and len(self._prefilling) == 1
+                and not self._active_decode
+                and self.queue_depth == 0
+                and not req.prepared.has_images
+                and (self.draft_max_ctx <= 0 or total <= self.draft_max_ctx)
+                and (req.prefill_pos == 0 or req.draft_hidden is not None)
+            )
+            cap_ids = self.draft.config.target_layer_ids if (want_draft_capture and self.draft is not None) else None
+            caps: Optional[list[mx.array]] = None
             if req.image_embeds is not None and image_token_id in chunk:
                 chunk_embeds, req.img_cursor = build_chunk_inputs_embeds(
                     self.bundle.model.model.embed,
@@ -1095,13 +1234,31 @@ class ContinuousBatchingScheduler:
                     req.img_cursor,
                     image_token_id=image_token_id,
                 )
-                logits = self.bundle.model.forward_paged(ctx, inputs_embeds=chunk_embeds, last_only=True)
-            else:
                 logits = self.bundle.model.forward_paged(
-                    ctx, input_ids=mx.array([chunk], dtype=mx.int32), last_only=True
+                    ctx, inputs_embeds=chunk_embeds, last_only=True, runtime_override=eff_rt
                 )
+            else:
+                out_pf = self.bundle.model.forward_paged(
+                    ctx,
+                    input_ids=mx.array([chunk], dtype=mx.int32),
+                    last_only=True,
+                    capture_layer_ids=cap_ids,
+                    runtime_override=eff_rt,
+                )
+                if cap_ids is not None:
+                    logits, caps = out_pf  # type: ignore[misc]
+                else:
+                    logits = out_pf  # type: ignore[assignment]
             ctx.advance_seq_lens()
-            mx.eval(logits)
+            if caps is not None and self.draft is not None:
+                hidden_limit = (self.draft.config.sliding_window or 2048) - 1
+                feat = mx.concatenate(caps, axis=-1)
+                if req.draft_hidden is not None:
+                    feat = mx.concatenate([req.draft_hidden, feat], axis=1)
+                req.draft_hidden = feat[:, -hidden_limit:]
+                mx.eval(logits, req.draft_hidden)
+            else:
+                mx.eval(logits)
             if chunk_len >= 256:
                 mx.clear_cache()
         except Exception as exc:
@@ -1134,6 +1291,11 @@ class ContinuousBatchingScheduler:
         if end >= total:
             self._prefilling.remove(req)
             req.image_embeds = None  # Free vision embeddings immediately
+            if self.draft is not None and req.draft_hidden is not None:
+                req.draft_cache = self.draft.make_cache()
+                h_off = max(0, total - int(req.draft_hidden.shape[1]))
+                for c in req.draft_cache:
+                    c.offset = h_off
             now_done = time.perf_counter()
             req.prefill_time_s = max(1e-6, now_done - req.prefill_started_at)
             if req.first_token_at <= 0.0:
@@ -1145,11 +1307,245 @@ class ContinuousBatchingScheduler:
             self._handle_sampled_token(req, first_tok, is_first=True)
         return True
 
+    @staticmethod
+    def _prompt_lookup_propose(tokens: list[int], max_cand: int) -> Optional[list[int]]:
+        """Zero-compute 4->3->2-gram suffix lookup over prompt + generated history."""
+        n_seq = len(tokens)
+        if max_cand <= 0 or n_seq < 5:
+            return None
+        # Search most recent match backwards (bounded window for O(1) latency)
+        search_start = max(0, n_seq - 8192)
+        for gram in (4, 3, 2):
+            if gram == 2 and n_seq < 1024:
+                continue
+            if n_seq < gram + 3:
+                continue
+            needle = tokens[-gram:]
+            # Walk backwards from n_seq - gram - 1 to search_start
+            for pos in range(n_seq - gram - 1, search_start - 1, -1):
+                if tokens[pos : pos + gram] == needle:
+                    cand_start = pos + gram
+                    cand_end = min(n_seq, cand_start + max_cand)
+                    if cand_end > cand_start:
+                        return tokens[cand_start:cand_end]
+                    break
+        return None
+
+    def _step_decode_solo_speculative(self, req: ScheduledRequest) -> bool:
+        """Run one speculative verify block (L<=8) in `multi_user` when B==1 and queue is empty."""
+        assert self.kv_pool is not None and req.seq is not None
+        rem_gen = req.max_tokens - len(req.generated_ids)
+        rem_ctx = self.max_context - req.seq.seq_len
+        eff_bs = min(self.block_size, rem_gen + 1, rem_ctx)
+        if eff_bs <= 1 or req.cancel_event.is_set():
+            return False
+
+        # 1. Try zero-compute Prompt Lookup first (greedy)
+        used_plookup = False
+        draft_list: Optional[list[int]] = None
+        draft_tokens: Optional[mx.array] = None
+        draft_indices: Optional[mx.array] = None
+        draft_probs: Optional[mx.array] = None
+
+        if req.temperature <= 0.0:
+            full_hist = req.kv_tokens + [req.next_token_id]
+            pl_cand = self._prompt_lookup_propose(full_hist, min(eff_bs - 1, 7))
+            if pl_cand:
+                used_plookup = True
+                draft_list = pl_cand
+                draft_tokens = mx.array([pl_cand], dtype=mx.int32)
+
+        # 2. Otherwise try DFlash 2 Draft v4 if primed and eligible
+        if draft_tokens is None:
+            if (
+                self.draft is None
+                or req.draft_cache is None
+                or req.draft_hidden is None
+                or req.spec_fallback_1tok
+                or (self.draft_max_ctx > 0 and req.seq.seq_len > self.draft_max_ctx)
+            ):
+                return False
+            mask_id = int(self.draft.config.mask_token_id)
+            want_conf = self.adaptive_verify != "off" and not (
+                req.spec_stats is not None and req.spec_stats.dflash_steps >= 1 and req.spec_ewma_tau >= 6.5
+            )
+            block = mx.array([[req.next_token_id] + [mask_id] * (eff_bs - 1)], dtype=mx.int32)
+            draft_tokens, draft_indices, draft_probs = self.draft.propose(
+                block,
+                req.draft_hidden,
+                req.draft_cache,
+                req.temperature,
+                logits_start=1,
+                return_greedy_probs=want_conf,
+            )
+            trim_n = int(req.draft_cache[0].offset) - req.seq.seq_len
+            if trim_n > 0:
+                trim_draft_cache(req.draft_cache, trim_n)
+            if want_conf and draft_probs is not None:
+                if req.temperature <= 0.0:
+                    sel_conf = mx.max(draft_probs, axis=-1)[0]
+                else:
+                    sel_conf = mx.sum(
+                        draft_probs * (draft_indices == draft_tokens[..., None]), axis=-1
+                    )[0]
+                mx.eval(draft_tokens, sel_conf)
+                conf_list = [float(x) for x in sel_conf.tolist()]
+                chosen_bs = _choose_adaptive_verify_len(
+                    conf_list,
+                    mode=self.adaptive_verify,
+                    min_p=self.verify_min_p,
+                    conf_power=self.verify_conf_power,
+                    max_len=eff_bs,
+                    context_len=req.seq.seq_len,
+                )
+                if chosen_bs <= 1:
+                    return False
+                if chosen_bs < eff_bs:
+                    if req.spec_stats is None:
+                        req.spec_stats = SpeculativeStats(block_size=self.block_size)
+                    req.spec_stats.truncated_steps += 1
+                    req.spec_stats.saved_verify_tokens += eff_bs - chosen_bs
+                    eff_bs = chosen_bs
+                    keep_d = eff_bs - 1
+                    draft_tokens = draft_tokens[:, :keep_d]
+                    if draft_probs is not None:
+                        draft_probs = draft_probs[:, :keep_d, :]
+                    if draft_indices is not None:
+                        draft_indices = draft_indices[:, :keep_d]
+            else:
+                mx.eval(draft_tokens)
+            draft_list = [int(t) for t in draft_tokens[0].tolist()]
+
+        assert draft_list is not None and draft_tokens is not None
+        gamma = len(draft_list)
+        verify_ids = [req.next_token_id] + draft_list
+        verify_len = len(verify_ids)
+
+        try:
+            ctx = build_verify_context(self.kv_pool, req.seq, verify_len)
+        except KVPoolExhaustedError:
+            return False
+
+        cap_ids = (
+            self.draft.config.target_layer_ids
+            if (self.draft is not None and req.draft_cache is not None)
+            else None
+        )
+        eff_rt = self._req_runtime(req)
+        try:
+            out_v = self.bundle.model.forward_paged(
+                ctx,
+                input_ids=mx.array([verify_ids], dtype=mx.int32),
+                last_only=False,
+                capture_layer_ids=cap_ids,
+                runtime_override=eff_rt,
+            )
+            if cap_ids is not None:
+                v_logits, caps = out_v  # type: ignore[misc]
+            else:
+                v_logits, caps = out_v, None  # type: ignore[assignment]
+
+            if req.temperature <= 0.0 or draft_probs is None or draft_indices is None:
+                preds_arr = mx.argmax(v_logits[0], axis=-1)
+                p1_arr = logits_top1_probs(v_logits[0])
+                mx.eval(preds_arr, p1_arr)
+                preds = [int(t) for t in preds_arr.tolist()]
+                p1_list = [float(x) for x in p1_arr.tolist()]
+                accepted = 0
+                while accepted < gamma and preds[accepted] == draft_list[accepted]:
+                    accepted += 1
+                bonus = preds[accepted]
+            else:
+                p1_arr = logits_top1_probs(v_logits[0])
+                accepted, bonus, draft_list = _compact_rejection_sample(
+                    v_logits,
+                    draft_tokens,
+                    draft_probs,
+                    draft_indices,
+                    req.temperature,
+                    req.top_p,
+                )
+                mx.eval(p1_arr)
+                p1_list = [float(x) for x in p1_arr.tolist()]
+
+            n_keep = accepted + 1
+            if req.escalator is not None:
+                req.escalator.observe_probs(
+                    p1_list[:n_keep],
+                    draft_tau=req.spec_ewma_tau if not used_plookup else None,
+                )
+            commit_paged_verify(ctx, n_keep)
+            if caps is not None and req.draft_cache is not None and self.draft is not None:
+                new_feat = mx.concatenate(caps, axis=-1)[:, :n_keep, :]
+                if used_plookup and req.draft_hidden is not None:
+                    hidden_limit = (self.draft.config.sliding_window or 2048) - 1
+                    req.draft_hidden = mx.concatenate([req.draft_hidden, new_feat], axis=1)[
+                        :, -hidden_limit:, :
+                    ]
+                else:
+                    req.draft_hidden = new_feat
+                mx.eval(req.draft_hidden)
+        except Exception as exc:
+            log.warning("Low-concurrency paged speculative step failed, falling back to 1-tok: %s", exc)
+            req.draft_cache = None
+            req.draft_hidden = None
+            req.spec_fallback_1tok = True
+            return False
+
+        # Record exact tokens committed into KV cache
+        req.kv_tokens.extend(verify_ids[:n_keep])
+
+        # Update speculative telemetry & adaptive EWMA guard
+        if req.spec_stats is None:
+            req.spec_stats = SpeculativeStats(block_size=self.block_size)
+        req.spec_stats.draft_steps += 1
+        req.spec_stats.total_proposed += gamma
+        req.spec_stats.total_accepted += accepted
+        req.spec_stats.total_emitted_in_loop += n_keep
+        req.spec_stats.total_verify_tokens += verify_len
+        if used_plookup:
+            req.spec_stats.prompt_lookup_steps += 1
+            req.spec_stats.prompt_lookup_accepted += accepted
+        else:
+            req.spec_stats.dflash_steps += 1
+            req.spec_ewma_tau = 0.7 * req.spec_ewma_tau + 0.3 * float(n_keep)
+            if self.adaptive_draft and req.spec_stats.dflash_steps >= 4:
+                if req.spec_ewma_tau < self.min_tau_threshold:
+                    req.spec_slow_streak += 1
+                    if req.spec_slow_streak >= 3:
+                        req.spec_fallback_1tok = True
+                        req.draft_cache = None
+                        req.draft_hidden = None
+                else:
+                    req.spec_slow_streak = 0
+
+        # Emit all newly generated tokens in exact order: accepted draft tokens + bonus
+        for tok in (*draft_list[:accepted], bonus):
+            self._handle_sampled_token(req, int(tok), is_first=False)
+            if req.finished:
+                break
+        return True
+
     def _step_decode_batch(self) -> None:
         """Run ONE continuous-batched decode step across ALL sequences in `_active_decode`."""
         assert self.kv_pool is not None
         if not self._active_decode:
             return
+
+        # Low-concurrency fast path: when B==1 and no competing work, use paged speculative decoding!
+        if (
+            len(self._active_decode) == 1
+            and not self._prefilling
+            and self.queue_depth == 0
+        ):
+            if self._step_decode_solo_speculative(self._active_decode[0]):
+                return
+        else:
+            # Leaving solo speculative window: drop per-request draft KV caches to free memory & prevent drift
+            for r in self._active_decode:
+                if r.draft_cache is not None or r.draft_hidden is not None:
+                    r.draft_cache = None
+                    r.draft_hidden = None
 
         # Hard OOM watermark check before growing pages
         if len(self._active_decode) > 1 and self.kv_pool.utilization() >= self.budget.oom_hard_watermark:
@@ -1171,13 +1567,24 @@ class ContinuousBatchingScheduler:
             return
 
         in_ids = mx.array([[r.next_token_id] for r in batch], dtype=mx.int32)
+        eff_rt = self.runtime
+        best_core_k = int(self.runtime.moe_core_top_k or self.runtime.moe_top_k)
+        for r in batch:
+            cand_rt = self._req_runtime(r)
+            cand_k = int(cand_rt.moe_core_top_k or cand_rt.moe_top_k)
+            if cand_k > best_core_k:
+                best_core_k = cand_k
+                eff_rt = cand_rt
         try:
-            logits = self.bundle.model.forward_paged(ctx, input_ids=in_ids, last_only=True)
+            logits = self.bundle.model.forward_paged(
+                ctx, input_ids=in_ids, last_only=True, runtime_override=eff_rt
+            )
             ctx.advance_seq_lens()
+            p1_arr = logits_top1_probs(logits[:, 0, :])
             # Vectorized fast greedy sampling when entire batch has temperature <= 0
             if all(r.temperature <= 0.0 for r in batch):
                 tok_arr = mx.argmax(logits[:, 0, :], axis=-1)
-                mx.eval(tok_arr)
+                mx.eval(tok_arr, p1_arr)
                 sampled_ids = [int(t) for t in tok_arr.tolist()]
             else:
                 tok_arrs = [
@@ -1186,8 +1593,12 @@ class ContinuousBatchingScheduler:
                     )[0]
                     for i, r in enumerate(batch)
                 ]
-                mx.eval(*tok_arrs)
+                mx.eval(*tok_arrs, p1_arr)
                 sampled_ids = [int(t.item()) for t in tok_arrs]
+            p1_vals = [float(x) for x in p1_arr.tolist()]
+            for r, p1_val in zip(batch, p1_vals):
+                if r.escalator is not None:
+                    r.escalator.observe_probs([p1_val])
         except Exception as exc:
             for r in batch:
                 if r in self._active_decode:
@@ -1265,8 +1676,9 @@ class ContinuousBatchingScheduler:
                 peak_metal_gib=peak_gib,
                 active_metal_gib=active_gib,
                 rss_gib=_get_rss_gib(),
-                spec_stats=None,
+                spec_stats=req.spec_stats.to_dict() if req.spec_stats is not None else None,
                 cached_prompt_tokens=req.cached_prompt_tokens,
+                uncertainty_stats=req.escalator.to_dict() if req.escalator is not None else None,
             )
             req.finished = True
             self._emit(req, ("done", res))

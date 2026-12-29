@@ -2,26 +2,28 @@
 import SwiftUI
 
 struct SafetyBoundaryView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var agent: AgentStore
     let language: AppLanguage
     @State private var draftCfg: SafetyBoundaryConfigModel?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.s("safety.title", lang: language))
-                            .font(.title3.bold())
-                        Text(L10n.s("safety.subtitle", lang: language))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    Spacer()
-                    Button(L10n.s("common.refresh", lang: language)) {
+            VStack(alignment: .leading, spacing: 16) {
+                PageHeaderBar(
+                    title: L10n.s("safety.title", lang: language),
+                    subtitle: L10n.s("safety.subtitle", lang: language),
+                    badge: (draftCfg?.approvalMode ?? agent.safetyStatus?.config.approvalMode ?? "manual").uppercased(),
+                    badgeColor: (draftCfg?.approvalMode == "turbo") ? InklingTheme.warmAmber : InklingTheme.liveGreen
+                ) {
+                    Button {
                         Task { await agent.refreshSafety() }
+                    } label: {
+                        Label(L10n.s("common.refresh", lang: language), systemImage: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
                     }
                     .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
 
                 // Red-Team Scorecard (auto-visible whenever a test run finishes)
@@ -90,7 +92,11 @@ struct SafetyBoundaryView: View {
 
                 // === Layer 1: Everyday Approval Mode & Sandbox ===
                 if let cfg = Binding($draftCfg) {
-                    GroupBox(L10n.s("safety.l1.mode.group", lang: language)) {
+                    SurfaceCard(
+                        title: L10n.s("safety.l1.mode.group", lang: language),
+                        icon: "shield.lefthalf.filled",
+                        tint: InklingTheme.brandPrimary
+                    ) {
                         VStack(alignment: .leading, spacing: 12) {
                             Picker("", selection: cfg.approvalMode) {
                                 Text(L10n.s("safety.mode.manual", lang: language)).tag("manual")
@@ -339,7 +345,11 @@ struct SafetyBoundaryView: View {
                     }
                 }
             }
-            .padding(20)
+            .padding(.horizontal, 24)
+            .padding(.top, 26)
+            .padding(.bottom, 24)
+            .frame(maxWidth: 960)
+            .frame(maxWidth: .infinity)
         }
         .onAppear {
             Task {
@@ -364,9 +374,13 @@ struct SafetyBoundaryView: View {
                 .foregroundStyle(color)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Color.primary.opacity(0.04))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .padding(11)
+        .background(InklingTheme.cardFill(scheme))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(InklingTheme.cardBorder(scheme), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func decisionColor(_ d: String) -> Color {

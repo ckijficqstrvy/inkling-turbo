@@ -2,6 +2,7 @@
 import SwiftUI
 
 struct McpSkillsView: View {
+    @Environment(\.colorScheme) private var scheme
     @ObservedObject var agent: AgentStore
     let language: AppLanguage
 
@@ -81,20 +82,28 @@ struct McpSkillsView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
                 .help(L10n.s("common.refresh", lang: language))
             }
-            .padding(16)
+            .padding(.horizontal, 24)
+            .padding(.top, 26)
+            .padding(.bottom, 12)
+            .background(InklingTheme.cardFill(scheme))
 
-            Divider()
+            Divider().overlay(InklingTheme.subtleDivider(scheme))
 
             ScrollView {
-                if section == 0 {
-                    mcpSection
-                } else if section == 1 {
-                    skillsSection
-                } else {
-                    pluginsSection
+                Group {
+                    if section == 0 {
+                        mcpSection
+                    } else if section == 1 {
+                        skillsSection
+                    } else {
+                        pluginsSection
+                    }
                 }
+                .frame(maxWidth: 960)
+                .frame(maxWidth: .infinity)
             }
         }
         .sheet(isPresented: $showMCPSheet) { mcpEditorSheet }

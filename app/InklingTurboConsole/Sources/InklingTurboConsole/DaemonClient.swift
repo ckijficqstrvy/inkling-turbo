@@ -90,6 +90,7 @@ final class ConsoleStore: ObservableObject {
     @Published var toastMessage: String?
     @Published var errorBanner: String?
     @Published var showCloseDialog = false
+    @Published var showCommandPalette = false
     @Published var isWindowVisible = true
     var allowTerminate = false
 
@@ -505,9 +506,40 @@ final class ConsoleStore: ObservableObject {
     }
 
     func applyRecommendedDefaults() {
+        autoOptimizeForHardware(applyAndRestart: false)
+    }
+
+    func discardUnsavedEdits() {
+        if let serverCfg = status?.config {
+            draftConfig = serverCfg
+            hasUnsavedEngineEdits = false
+            hasUnsavedGatewayEdits = false
+            showToast(L10n.s("v02.toast.reverted", lang: language))
+        }
+    }
+
+    /// One-click v0.2.0 Hardware Autopilot: automatically adapts serving mode (`solo_turbo` on <=18 GB
+    /// Macs to save KV pool RAM, `multi_user` + low-concurrency Draft v4 on >=24 GB Macs), SWA INT8/BF16,
+    /// dynamic k6_core4->5->6, and Auto Effort Router to match this Mac's exact RAM.
+    func autoOptimizeForHardware(applyAndRestart: Bool = false) {
         guard var c = draftConfig else { return }
-        c.servingMode = "solo_turbo"
-        c.maxContext = 262144
+        let ram = status?.hardware.ramTotalGb ?? 24.0
+        let isUltraCompactRam = ram <= 18.0
+        let isCompactRam = ram <= 32.0
+
+        // Prefer local Route 3A mix18 + Stage 2 Draft v4 if present
+        if let mix18 = status?.models.baseModels.first(where: { $0.name.lowercased().contains("mix18") }) {
+            c.model = mix18.path
+        }
+        if let draftV4 = status?.models.draftModels.first(where: { $0.name.lowercased().contains("zhtw") && !$0.name.lowercased().contains("-v2") && !$0.name.lowercased().contains("-v3") }) {
+            c.draftModel = draftV4.path
+        }
+
+        // Hardware-adaptive serving mode:
+        // - <=18 GB Mac: lightweight solo_turbo (skips Paged KV Pool to save 1-2 GiB RAM)
+        // - >=24 GB Mac: Unified multi_user + low-concurrency Draft v4 (63.8 tok/s solo + seamless batching)
+        c.servingMode = isUltraCompactRam ? "solo_turbo" : "multi_user"
+        c.maxContext = isUltraCompactRam ? 65536 : 262144
         c.draft = "dflash2"
         c.draftShortlistSize = 65536
         c.draftMaxCtx = 32768
@@ -523,16 +555,36 @@ final class ConsoleStore: ObservableObject {
         c.globalKv = "k8v4"
         c.globalKvSparseBudget = 4096
         c.prefixCache = true
-        c.prefixCacheMaxGib = 2.0
-        c.swaKvDtype = "bf16"
+        c.prefixCacheMaxGib = isUltraCompactRam ? 1.0 : (isCompactRam ? 2.0 : 4.0)
+        c.swaKvDtype = isCompactRam ? "int8" : "bf16"
+        c.maxBatchSize = isUltraCompactRam ? 1 : (ram > 160.0 ? 6 : 4)
+        c.kvPoolGib = 0.0
+        c.coalesceWindowMs = 40
         c.moeTopK = 6
         c.moeCoreK = 4
         c.varloop = "off"
         c.fuse = true
         c.keepAwake = true
+        c.autoWake = true
+        c.defaultReasoningEffort = "auto"
+        c.forceReasoningEffort = false
+
         draftConfig = c
         hasUnsavedEngineEdits = true
-        showToast(L10n.s("toast.defaultsRestored", lang: language))
+        hasUnsavedGatewayEdits = true
+
+        if applyAndRestart {
+            let running = (status?.engine.state ?? "stopped") != "stopped"
+            if running {
+                restartEngine(applyDraft: true)
+            } else {
+                startEngine(applyDraft: true)
+            }
+            applyGatewayConfig()
+            showToast(L10n.s("v02.toast.autopilotApplied", lang: language))
+        } else {
+            showToast(L10n.s("v02.toast.autopilotReady", lang: language))
+        }
     }
 
     func openFolder(_ subpath: String = "") {

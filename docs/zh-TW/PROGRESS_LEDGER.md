@@ -3,10 +3,10 @@
 [English](../en/PROGRESS_LEDGER.md) | **繁體中文** | [简体中文](../zh-CN/PROGRESS_LEDGER.md)
 
 
-- **最後更新**：2026-12-28（`v0.1.1`）
+- **最後更新**：2026-12-30（`v0.2.0` 正式發布）
 - **倉庫分支**：`main`（`https://github.com/ckijficqstrvy/inkling-turbo.git`）
 - **實測基準機**：Apple M5 24 GB Unified Memory（`153 GB/s` · macOS 27.3 · Metal 4 · MLX 0.32.5）
-- **目前狀態**：**量產就緒（Route 3A `mix18` + `k6_core4` + Draft v4 + Route A Auto Router + 256K Multi-User Engine）**
+- **目前狀態**：**量產就緒（`v0.2.0` Unified Auto-Turbo：Route 3A `mix18` + 分組 2-bit 核 + `multi_user` 低併發 Draft v4 + 1-Token 自評路由 + 動態 `k4→k5→k6` + 新版 SwiftUI 控制台）**
 
 ---
 
@@ -15,12 +15,12 @@
 | 項目 | 現行配置／版本 | 驗證狀態 |
 |---|---|---|
 | **現役主模型** | `models/inkling2-mini-mlx-3a-mix18`（18 層 GPTQ+AWQ 2-bit + 6 核心敏感層 3-bit，`8.94 GiB`） | 預設 **`k6_core4`**（`9/10` + `28/30` @ `59.99 tok/s`）；可選 `k6_core5`（`10/10` + `27/30` @ `53.17 tok/s`），40 題合計同為 `37/40` |
-| **預設思考路由** | `default_reasoning_effort=auto`、`force_reasoning_effort=false`（[`effort_router.py`](../../src/inkling_turbo/effort_router.py)） | 工具保底 `low`、連敗升級、JSONL 回填＋512 筆 SHA-256 LRU `StickyEffortCache`、UI 回覆膠囊標籤 |
+| **預設思考路由** | `default_reasoning_effort=auto`（1-Token 自評 [`self_router.py`](../../src/inkling_turbo/self_router.py)＋啟發式備援＋[`uncertainty.py`](../../src/inkling_turbo/uncertainty.py) 中途升檔） | 8 領域 24 題實測 **`24/24`（100%）@ `75.1 tok/s`**；精簡 FP16 前綴快取 `50.2 MiB`（`123–185 ms`）；UI 顯示即時 `GPU K=4/5/6` 徽章 |
 | **原版 3-bit 備份** | `models/VisualInference--Inkling-2-Mini-MLX-3bit`（`11.08 GiB`） | 完整保留供回歸與對照 |
 | **現役草稿模型** | `models/inkling2-dflash2-zhtw`（Stage 2 Draft v4，4-bit STE QAT，SHA256 `08008414905fb13d`） | `+6.63%` 溫控 A/B 勝過 v3，Greedy 位元等價 |
 | **草稿詞表短表** | `shortlist_empirical.npy`（`65,536` 混合實證雙語短表，驗證端仍為完整 200,058） | 0.00% 精度損失 |
 | **服務雙模式** | `solo_turbo`（單人極速＋Draft v4）／ `multi_user`（連續批次＋Hybrid Paged KV＋Radix 0-Copy） | 整合於 ``Inkling Turbo Console.app`` |
-| **自動化回歸** | `.venv/bin/pytest tests/ -q` | **`136 passed, 2 skipped, 0 failed`** |
+| **自動化回歸** | `.venv/bin/pytest tests/ -q` | **`246 passed, 2 skipped, 0 failed`** |
 | **雲端 Colab 帳本** | **0 台運行中 Runtime**（已全數 `delete_runtime`） | 累計耗約 `~7.1 / 100 CU`（Draft v4 `~6.0` + 3A `~1.1`） |
 
 ---
@@ -43,6 +43,7 @@
 | **文件與論文** | 完整技術論文 + 文件補齊 | `README.md`、`docs/zh-TW/PROGRESS_LEDGER.md`、`docs/zh-TW/PAPER_INKLING_TURBO_2026.md` | 全專案數據、公式、圖表與原始檔對齊一致 | **完成** |
 | **Auto Router** | `5c8afd9` 自動難度路由與 Sticky KV | Route A `effort_router.py`、`exact_effort=True` 自檢修復、`StickyEffortCache`＋JSONL 回填、UI 膠囊標籤、預設切 `k6_core4`＋`auto` | 日常 6 題 **`1.63×`（省 54% tokens）**、`40` 題 **`37/40`** 平手、`pytest 136 passed` | **完成** |
 | **安全加固 `v0.1.1`** | `v0.1.1` 安全加固與授權合規 | `:18088` `0600` 隨機 Bearer Token（Python＋SwiftUI）、SSRF 轉址／CGNAT／IPv6 與 MCP 協定防護、`safety.py` 補漏（`pytest`/`find`/`sed`/`search_text`/`$HOME`）、無金鑰 CORS 收斂、`0700` KV Offload、Vision 50MP 防炸彈、Colab 安全載入、移除第三方 `genoffice` skill | 安全與閘道測試 `22 passed`、Vision／Colab `7 passed`、macOS 控制台重編簽署通過 | **完成** |
+| **正式版 `v0.2.0`** | `v0.2.0` 全自動混合引擎、三層自評與全新控制台 | Multi-Row 分組 2-bit `VPT=8` 核（`1.05×–1.17×`）、`multi_user` `B=1` 分頁 Draft v4（**`63.84 tok/s`**）、1-Token 模型自評（精簡 FP16 前綴快取 `50.2 MiB`，`123–185 ms`）、動態三段 `k4→k5→k6`＋即時 `UncertaintyEscalator`、自適應 SWA `INT8`、`ModelBackend`（`Inkling2`/`Qwen3-MoE`/`gpt-oss`）、選用 `L≤8` 樹狀草稿、全面重設計 SwiftUI 控制台（`⌘K` 指令面板、硬體一鍵最佳化、即時 `GPU K=4/5/6` 徽章）＋出廠預設切 `auto` | 8 領域 24 題 **`24/24`（100%）@ `75.1 tok/s`**（Peak `12.24 GiB`）；`multi_user` 單人 **`63.84 tok/s`**；`pytest 246 passed, 2 skipped`；`Inkling Turbo Console.app` 零警告簽署通過 | **完成** |
 
 ---
 

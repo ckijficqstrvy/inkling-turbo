@@ -57,6 +57,37 @@ class SinkKVCache:
         self.values[..., self.offset : self.offset + 1, :] = 0
         return self.keys[..., : self.offset + 1, :], self.values[..., : self.offset + 1, :]
 
+    def prepare_tree_verify_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array, int]:
+        """Read-only tree verify prep: returns `(k_all_with_sink, v_all_with_sink, prev_len)`."""
+        prev = self.offset
+        self._pending_verify = (keys, values)
+        b, h, _, d = keys.shape
+        zero_k = mx.zeros((b, h, 1, d), keys.dtype)
+        zero_v = mx.zeros((b, h, 1, values.shape[3]), values.dtype)
+        if self.keys is None or prev == 0:
+            return (
+                mx.concatenate([keys, zero_k], axis=2),
+                mx.concatenate([values, zero_v], axis=2),
+                0,
+            )
+        return (
+            mx.concatenate([self.keys[..., :prev, :], keys, zero_k], axis=2),
+            mx.concatenate([self.values[..., :prev, :], values, zero_v], axis=2),
+            prev,
+        )
+
+    def commit_tree_verify(self, accepted_nodes: list[int]) -> None:
+        pending = getattr(self, "_pending_verify", None)
+        self._pending_verify = None
+        self._verify_pre_offset = None
+        if pending is None or not accepted_nodes:
+            return
+        new_k, new_v = pending
+        sel = mx.array(accepted_nodes, dtype=mx.int32)
+        self.update_and_fetch_with_sink(new_k[:, :, sel, :], new_v[:, :, sel, :])
+
     def trim(self, n: int) -> int:
         if n <= 0:
             return 0
@@ -212,6 +243,51 @@ class HadamardK8V4SinkKVCache(SinkKVCache):
         return mx.concatenate([pk, keys, zero_k], axis=2), mx.concatenate(
             [pv, values, zero_v], axis=2
         )
+
+    def prepare_tree_verify_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array, int]:
+        """Read-only tree verify prep for Hadamard k8v4 Global KV cache."""
+        from .kernels.kv_hadamard import hadamard_k8v4_dequantize
+
+        prev = self.offset
+        self._pending_verify = (keys, values)
+        b, h, _, d = keys.shape
+        zero_k = mx.zeros((b, h, 1, d), keys.dtype)
+        zero_v = mx.zeros((b, h, 1, values.shape[3]), values.dtype)
+        if prev == 0 or self.k_q is None:
+            return (
+                mx.concatenate([keys, zero_k], axis=2),
+                mx.concatenate([values, zero_v], axis=2),
+                0,
+            )
+        assert (
+            self.k_s is not None
+            and self.v_q is not None
+            and self.v_s is not None
+        )
+        pk, pv = hadamard_k8v4_dequantize(
+            self.k_q[..., :prev, :],
+            self.k_s[..., :prev, :],
+            self.v_q[..., :prev, :],
+            self.v_s[..., :prev, :],
+            out_dtype=keys.dtype,
+        )
+        return (
+            mx.concatenate([pk, keys, zero_k], axis=2),
+            mx.concatenate([pv, values, zero_v], axis=2),
+            prev,
+        )
+
+    def commit_tree_verify(self, accepted_nodes: list[int]) -> None:
+        pending = getattr(self, "_pending_verify", None)
+        self._pending_verify = None
+        self._verify_pre_offset = None
+        if pending is None or not accepted_nodes:
+            return
+        new_k, new_v = pending
+        sel = mx.array(accepted_nodes, dtype=mx.int32)
+        self.update_k8v4(new_k[:, :, sel, :], new_v[:, :, sel, :])
 
     def trim(self, n: int) -> int:
         if n <= 0:
@@ -406,6 +482,54 @@ class SinkRingKVCache:
         oldest_hist = self._idx if self.offset >= w else 0
         return self.keys, self.values, oldest_hist, n_hist
 
+    def prepare_tree_verify_with_sink(
+        self, keys: mx.array, values: mx.array
+    ) -> tuple[mx.array, mx.array, int]:
+        """Read-only tree verify prep for SWA ring cache (returns chronological prefix + tree + sink)."""
+        w = self.max_size
+        if self.keys is None:
+            b, h, _, d = keys.shape
+            self.keys = mx.zeros((b, h, w + 1, d), keys.dtype)
+            self.values = mx.zeros((b, h, w + 1, values.shape[3]), values.dtype)
+            self._idx = 0
+        self._verify_backup = None
+        self._pending_verify = (keys, values)
+        b, h, _, d = keys.shape
+        zero_k = mx.zeros((b, h, 1, d), keys.dtype)
+        zero_v = mx.zeros((b, h, 1, values.shape[3]), values.dtype)
+        if self.offset == 0:
+            return (
+                mx.concatenate([keys, zero_k], axis=2),
+                mx.concatenate([values, zero_v], axis=2),
+                0,
+            )
+        old_k = self._temporal_order(self.keys)
+        old_v = self._temporal_order(self.values)
+        ctx = min(int(old_k.shape[2]), w - 1)
+        pk = old_k[..., -ctx:, :]
+        pv = old_v[..., -ctx:, :]
+        return (
+            mx.concatenate([pk, keys, zero_k], axis=2),
+            mx.concatenate([pv, values, zero_v], axis=2),
+            ctx,
+        )
+
+    def commit_tree_verify(self, accepted_nodes: list[int]) -> None:
+        pending = self._pending_verify
+        self._pending_verify = None
+        self._verify_backup = None
+        if pending is None or not accepted_nodes:
+            return
+        new_k, new_v = pending
+        if self.keys is not None and self.values is not None:
+            sel = mx.array(accepted_nodes, dtype=mx.int32)
+            n_keep = len(accepted_nodes)
+            w = self.max_size
+            self._write_ring_slots(self.keys, new_k[:, :, sel, :], self._idx, n_keep)
+            self._write_ring_slots(self.values, new_v[:, :, sel, :], self._idx, n_keep)
+            self.offset += n_keep
+            self._idx = (self._idx + n_keep) % w
+
     def commit_verify(self, n_keep: int) -> None:
         """Commit accepted verify tokens in-place (read-only path) or roll back legacy backup."""
         pending = self._pending_verify
@@ -505,6 +629,21 @@ class ConvStateCache:
             )
             self.states[idx] = ctx[:, n_keep : n_keep + 3, :]
         self.offset -= n_trim
+
+    def commit_tree_verify(self, accepted_nodes: list[int]) -> None:
+        self.recording = False
+        records = self._verify_records
+        self._verify_records = {}
+        pre_offset = self._verify_pre_offset
+        self._verify_pre_offset = None
+        n_keep = len(accepted_nodes)
+        sel = mx.array(accepted_nodes, dtype=mx.int32)
+        for idx, (prev_state, x) in records.items():
+            x_sel = x[:, sel, :].astype(mx.float32)
+            ctx = mx.concatenate([prev_state.astype(mx.float32), x_sel], axis=1)
+            self.states[idx] = ctx[:, n_keep : n_keep + 3, :]
+        if pre_offset is not None:
+            self.offset = pre_offset + n_keep
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -606,6 +745,12 @@ class Inkling2Cache:
                 elif n_trim > 0:
                     visit.kv.trim(n_trim)
             visit.conv.commit_verify(n_keep, block_len)
+
+    def commit_tree_verify(self, accepted_nodes: list[int]) -> None:
+        """Atomically commit only the exact accepted root-to-node path of a tree verify step."""
+        for visit in self.visits:
+            visit.kv.commit_tree_verify(accepted_nodes)
+            visit.conv.commit_tree_verify(accepted_nodes)
 
     @property
     def nbytes(self) -> int:
