@@ -9,8 +9,8 @@
 專為 **Apple Silicon 統一記憶體架構** 與 **Inkling-2-Mini（`inkling2_loop`：26.4B-A3.4B 循環式稀疏 MoE）** 從第一性原理打造的極速 Metal/MLX 推論引擎、雙語混合 2/3-bit 量化管線、台灣繁體中文無損投機解碼、**256K 高併發多人服務系統**與原生 SwiftUI macOS 控制台。
 
 > [!TIP]
-> **核心實測亮點（`v0.2.0` · Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5）**
-> - **v0.2.0 全自動混合引擎（分組 2-bit `VPT=8` 核 ＋ `multi_user` 低併發 Draft v4 ＋ 自適應 SWA `INT8`）**：`multi_user` 單人實測飆升至 **`63.84 tok/s`**（**Python `85.01 tok/s`**、繁中 `45.46 tok/s`、JSON `61.07 tok/s`，Peak **`11.68 GiB`**），多人進入無縫切入連續批次；Route 3A `mix18`（`8.94 GiB`）於 30 題進階評測達 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體字、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）**。
+> **核心實測亮點（`v0.2.0+` · Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5）**
+> - **全自動混合引擎（分組 2-bit `VPT=8` 核 ＋ `multi_user` 低併發 Draft v4 ＋ 自適應 SWA `INT8` ＋ 雙通道 `k8v4` 稀疏 KV）**：`multi_user` 單人實測 **`63.84 tok/s`**（**Python `85.01 tok/s`**、繁中 `45.46 tok/s`、JSON `61.07 tok/s`，Peak **`11.68 GiB`**），多人接入無縫切入連續批次；Route 3A `mix18`（`8.94 GiB`）於 30 題評測達 **`28/30`（93.3%，台灣繁中 `4/4` 零簡體字、寫碼 `6/6`、數學 `6/6`、長文 `4/4`）**；雙通道 A+B 稀疏選頁零額外記憶體將 32K 真實多樣文本 KL 散度大降 **4.76×**（`0.2006 → 0.0421`）且零降速。
 > - **三層零介入智慧自動調度（預設 `default_reasoning_effort=auto`）**：
 >   1. **1-Token 模型語義自評（[`self_router.py`](src/inkling_turbo/self_router.py)）**：零額外顯存 5 檔（`none/low/medium/high/xhigh`）自評＋`50 MiB` 無損 FP16 前綴快取（`~123–185 ms`，快取命中 `0.01 ms`），8 大領域 24 題全新盲測 **`24/24`（100%）@ `75.1 tok/s`**（20 題無咒語盲測 **`18/20` vs Regex `5/20`**）。
 >   2. **動態三段 MoE 核心精度（`k4 → k5 → k6`）**：免重啟、零額外顯存依單題自動切換（一般題 `K=4` 極速、`high` 升 `K=5`、`xhigh/max` 升原生無損 `K=6`）。
@@ -71,7 +71,7 @@ flowchart TD
 
     Mode -->|"multi_user (256K 多人)"| Sched["單 GPU 連續批次排程器 + Chunked Prefill"]
     Sched --> Radix["64-tok Radix Prefix Tree（0-Copy 引用計數 + 邊界/尾端快照）"]
-    Sched --> Pool["HybridPagedKVPool：40× SWA 環形 + 8× Global FWHT-128 k8v4 + Quest 4K"]
+    Sched --> Pool["HybridPagedKVPool：40× SWA 環形 + 8× Global FWHT-128 k8v4 + 雙通道 Quest 4K"]
     Pool --> PagedFwd["批次化 forward_paged（Metal 4 NAX band_attention_nax + k6_core4）"]
     Pool -.->|"選配非同步 L2"| SSD["SSD Safetensors 冷前綴卸載"]
 ```
@@ -94,7 +94,19 @@ flowchart TD
 
 > *合規聲明*：`FermionResearch/Neutrino-2` 僅在完全隔離環境透過官方 `fermion serve` 做數值對照，未將任何權重、輸出或程式碼接入訓練／蒸餾／推論管線。詳見 [`NOTICE`](NOTICE) 與 [`docs/zh-TW/COMPARISON_3WAY_20261226.md`](docs/zh-TW/COMPARISON_3WAY_20261226.md)。
 
-### 2. 多人併發甜蜜點與硬體配比（`k6_core4`，每位 256K 僅 `3.35 GiB`）
+### 2. 思考速度 vs. 回覆出字速度實測（`mix18` + Draft v4 + 64K 短表 + 雙通道 `k8v4`）
+
+`Inkling-2-Mini` 思考通道（`<|content_thinking|>`）以英文進行，切換至回覆通道（`<|content_text|>`）後改以對話語言出字：
+
+| 情境 | 等級 / `K_core` | Prompt | 思考速度（英文） | 回覆出字速度 | 回覆字元/秒 | 整題總均速 (`τ`) |
+|---|---|---:|---:|---:|---:|---:|
+| 繁中邏輯推理 | `low` / `medium` (`K=4`) | 79 tok | **`47.3–49.6 tok/s`** | **`41.3–44.4 tok/s`** | `43.5–48.9 字/秒` | `45.2–46.5 tok/s` (`2.65–2.82`) |
+| 數學證明（繁中） | `high` (`K=5`) | 76 tok | **`56.2 tok/s`** | **`42.2 tok/s`** | `62.2 字/秒` | `50.8 tok/s` (`3.39`) |
+| Python 演算法＋繁中 | `low` (`K=4`) | 55 tok | **`77.1 tok/s`** | **`70.9 tok/s`** | `178.4 字元/秒` | `74.7 tok/s` (`4.83`) |
+| 直出回覆（繁中／Python） | `none` (`K=4`) | 38–50 tok | — | **`46.9` / `67.1 tok/s`** | `62.6` / `211.2 /秒` | `46.9` / `67.2 tok/s` (`2.11` / `4.23`) |
+| 12K 長文思考 | `low` (`K=4`，Dual-AB) | 11,564 tok | **`36.1 tok/s`** | — | — | `36.2 tok/s` (`2.82`) |
+
+### 3. 多人併發甜蜜點與硬體配比（`k6_core4`，每位 256K 僅 `3.35 GiB`）
 
 | 硬體規格 | 建議 `max_batch` | 一般辦公錯開（全 256K） | 一般辦公錯開（中短文 2K–16K） | 15 人錯開全 256K 實測／推演 |
 |---|---:|---:|---:|---|

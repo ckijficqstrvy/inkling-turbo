@@ -9,8 +9,8 @@
 A specialized **Apple Silicon Metal/MLX inference engine**, bilingual **mixed 2/3-bit quantization pipeline**, **Traditional Chinese lossless speculative decoding suite**, **256K multi-user continuous batching gateway**, and **native SwiftUI macOS console** built from first principles for **Inkling-2-Mini (`inkling2_loop`: 26.4B-A3.4B Looped MoE)**.
 
 > [!TIP]
-> **Key Highlights (`v0.2.0` · Verified on Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5)**
-> - **Unified Auto-Turbo `v0.2.0` (Grouped 2-bit `VPT=8` + `multi_user` Low-Concurrency Draft v4 + Adaptive SWA `INT8`):** Solo `multi_user` jumps to **`63.84 tok/s`** mean (**Python `85.01 tok/s`**, zh-TW `45.46 tok/s`, JSON `61.07 tok/s`, Peak **`11.68 GiB`**) and seamlessly transitions into continuous batching when additional users join; Route 3A `mix18` (`8.94 GiB`) hits **`28/30` (93.3%)** extended accuracy (**Taiwan Traditional Chinese `4/4` with zero Simplified Chinese leakage**, Coding `6/6`, Math `6/6`, Long Context `4/4`).
+> **Key Highlights (`v0.2.0+` · Verified on Apple M5 24 GB · macOS 27.3 · Metal 4 MPP · MLX 0.32.5)**
+> - **Unified Auto-Turbo Engine (Grouped 2-bit `VPT=8` + `multi_user` B=1 Draft v4 + Adaptive SWA `INT8` + Dual-Channel `k8v4` Sparse KV):** Solo `multi_user` hits **`63.84 tok/s`** mean (**Python `85.01 tok/s`**, zh-TW `45.46 tok/s`, JSON `61.07 tok/s`, Peak **`11.68 GiB`**) and transitions seamlessly into continuous batching when additional users join. Route 3A `mix18` (`8.94 GiB`) achieves **`28/30` (93.3%)** extended accuracy (**zh-TW `4/4` zero Simplified Chinese leakage**, Coding `6/6`, Math `6/6`, Long Context `4/4`); Dual-Channel A+B sparse scoring cuts 32K diverse-context KL divergence **4.76×** (`0.2006 → 0.0421`) at zero extra RAM or latency.
 > - **3-Layer Zero-Friction Auto-Intelligence (Default `default_reasoning_effort=auto`):**
 >   1. **1-Token Model Self-Router ([`self_router.py`](src/inkling_turbo/self_router.py)):** Zero-extra-RAM 5-class (`none/low/medium/high/xhigh`) semantic router with a `50 MiB` lossless FP16 prefix cache (`~123–185 ms`, `0.01 ms` cached) — hits **`24/24` (100%)** across 8 domains at **`75.1 tok/s`** mean decode (`18/20` vs regex `5/20` on unseen zero-magic-word blind tests).
 >   2. **Dynamic 3-Tier MoE Core Escalation (`k4 → k5 → k6`):** Automatically runs `K_core=4` on routine turns, steps up to `K_core=5` on `high`, and native lossless `K_core=6` on `xhigh`/`max` — zero restarts, zero extra RAM.
@@ -71,7 +71,7 @@ flowchart TD
 
     Mode -->|"multi_user (256K)"| Sched["Single-GPU Continuous Batching Scheduler + Chunked Prefill"]
     Sched --> Radix["64-tok Radix Prefix Tree (0-Copy Refcount + Boundary/Terminal Snapshots)"]
-    Sched --> Pool["HybridPagedKVPool: 40x SWA Ring (W=1024) + 8x Global FWHT-128 k8v4 + Quest 4K"]
+    Sched --> Pool["HybridPagedKVPool: 40x SWA Ring (W=1024) + 8x Global FWHT-128 k8v4 + Dual-Channel Quest 4K"]
     Pool --> PagedFwd["Batched forward_paged (Metal 4 NAX band_attention_nax + k6_core4)"]
     Pool -.->|"Optional Async L2"| SSD["SSD Safetensors Prefix Offload"]
 ```
@@ -94,7 +94,19 @@ The control plane (native SwiftUI console app + zero-MLX Python daemon on `127.0
 
 > *Clean-room note:* `FermionResearch/Neutrino-2` was measured numerically only in a fully isolated environment via `fermion serve`. Zero weights, outputs, prompts, or code were incorporated into Inkling-Turbo. See [`NOTICE`](NOTICE) and [`docs/en/COMPARISON_3WAY_20261226.md`](docs/en/COMPARISON_3WAY_20261226.md).
 
-### 2. Multi-User Concurrency & Hardware Sizing (`k6_core4`, `3.35 GiB` per 256K User)
+### 2. Thinking vs. Final-Reply Speed Breakdown (`mix18` + Draft v4 + 64K Shortlist + Dual-Channel `k8v4`)
+
+`Inkling-2-Mini` reasons primarily in English (`<|content_thinking|>`) and replies in the user's language (`<|content_text|>`):
+
+| Scenario | Effort / `K_core` | Prompt | Thinking Speed (EN) | Final Reply Speed | Reply Chars/s | Overall Mean (`τ`) |
+|---|---|---:|---:|---:|---:|---:|
+| zh-TW Logic Reasoning | `low` / `medium` (`K=4`) | 79 tok | **`47.3–49.6 tok/s`** | **`41.3–44.4 tok/s`** | `43.5–48.9 /s` | `45.2–46.5 tok/s` (`2.65–2.82`) |
+| Math Proof (zh-TW) | `high` (`K=5`) | 76 tok | **`56.2 tok/s`** | **`42.2 tok/s`** | `62.2 /s` | `50.8 tok/s` (`3.39`) |
+| Python Algorithm + zh-TW | `low` (`K=4`) | 55 tok | **`77.1 tok/s`** | **`70.9 tok/s`** | `178.4 /s` | `74.7 tok/s` (`4.83`) |
+| Direct Reply (zh-TW / Python) | `none` (`K=4`) | 38–50 tok | — | **`46.9` / `67.1 tok/s`** | `62.6` / `211.2 /s` | `46.9` / `67.2 tok/s` (`2.11` / `4.23`) |
+| 12K Long-Doc Thinking | `low` (`K=4`, Dual-AB) | 11,564 tok | **`36.1 tok/s`** | — | — | `36.2 tok/s` (`2.82`) |
+
+### 3. Multi-User Concurrency & Hardware Sizing (`k6_core4`, `3.35 GiB` per 256K User)
 
 | Hardware Target | Rec. `max_batch` | Staggered Office (256K) | Staggered Office (2K–16K) | 15 Users @ 256K Projection |
 |---|---:|---:|---:|---|
