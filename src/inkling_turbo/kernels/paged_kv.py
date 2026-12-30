@@ -1150,37 +1150,52 @@ _BATCHED_PAGED_SCORE_PAGES_SRC = r"""
     const int N = seq_lens[batch];
     const int num_pages = (N + 63) >> 6;
     if (lp >= num_pages) {
-        if (lane == 0) scores[row] = -INFINITY;
+        if (lane == 0) {
+            scores_a[row] = -1e20f;
+            scores_b[row] = -1e20f;
+        }
         return;
     }
     if (lp < 2 || lp >= num_pages - 16) {
-        if (lane == 0) scores[row] = 1e30f;
+        if (lane == 0) {
+            scores_a[row] = 1e30f;
+            scores_b[row] = -1e30f;
+        }
         return;
     }
 
     const int phys_pg = block_table[int64_t(batch) * MAX_BT + lp];
     const int64_t p_off = (int64_t(phys_pg) * KV + kv_head) * 128 + lane * 4;
-    float mn[4], mx[4];
+    float mn[4], mx[4], mid[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         mn[i] = float(p_min_pool[p_off + i]);
         mx[i] = float(p_max_pool[p_off + i]);
+        mid[i] = 0.5f * (mn[i] + mx[i]);
     }
 
     const int base_head = (batch * KV + kv_head) * G;
-    float best = -INFINITY;
+    float best_a = -INFINITY;
+    float best_b = -INFINITY;
     for (int j = 0; j < G; ++j) {
         const int64_t q_off = int64_t(base_head + j) * 128 + lane * 4;
-        float s = 0.0f;
+        float sa = 0.0f;
+        float sb = 0.0f;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
             float qv = q_rot[q_off + i];
-            s += max(qv * mn[i], qv * mx[i]);
+            sa += max(qv * mn[i], qv * mx[i]);
+            sb += qv * mid[i];
         }
-        s = simd_sum(s);
-        best = max(best, s);
+        sa = simd_sum(sa);
+        sb = simd_sum(sb);
+        best_a = max(best_a, sa);
+        best_b = max(best_b, sb);
     }
-    if (lane == 0) scores[row] = best;
+    if (lane == 0) {
+        scores_a[row] = best_a;
+        scores_b[row] = best_b;
+    }
 """
 
 
@@ -1524,26 +1539,47 @@ def batched_paged_k8v4_decode_gated(
             output_dtypes=[mx.float32],
         )[0]
 
-        sk_key = ("b_paged_score", kv, g)
+        sk_key = ("b_paged_score_dual", kv, g)
         if sk_key not in _KERNELS:
             _KERNELS[sk_key] = mx.fast.metal_kernel(
-                name=f"inkling_turbo_b_paged_score_{kv}_{g}",
+                name=f"inkling_turbo_b_paged_score_dual_{kv}_{g}",
                 input_names=["q_rot", "p_min_pool", "p_max_pool", "block_table", "seq_lens", "meta", "dep_tok"],
-                output_names=["scores"],
+                output_names=["scores_a", "scores_b"],
                 source=_BATCHED_PAGED_SCORE_PAGES_SRC,
                 ensure_row_contiguous=False,
             )
         s_meta = mx.array([max_pages, max_bt], mx.int32)
-        scores = _KERNELS[sk_key](
+        scores_a, scores_b = _KERNELS[sk_key](
             inputs=[q_rot, p_min_pool, p_max_pool, block_table, seq_lens, s_meta, dep_tok],
             template=[("KV", kv), ("G", g)],
             grid=(32, b * kv * max_pages, 1),
             threadgroup=(32, 1, 1),
-            output_shapes=[(b, kv, max_pages)],
-            output_dtypes=[mx.float32],
-        )[0]
+            output_shapes=[(b, kv, max_pages), (b, kv, max_pages)],
+            output_dtypes=[mx.float32, mx.float32],
+        )
 
-        page_ids = mx.argpartition(-scores, k_pages - 1, axis=-1)[..., :k_pages].astype(mx.int32)
+        # Dual-Channel selection matching full_decode_attention_k8v4_sparse_gated:
+        # Ordering for heterogeneous batches: valid_unselected_middle >> out_of_range (-1e20) >> selected (-1e30)
+        n_fixed = min(18, max_pages)
+        cold_budget = max(0, k_pages - n_fixed)
+        k_a = min(max_pages, n_fixed + cold_budget // 2)
+        k_b = k_pages - k_a
+        ids_a = mx.argpartition(-scores_a, k_a - 1, axis=-1)[..., :k_a].astype(mx.int32)
+        if k_b > 0:
+            flat_b = b * kv
+            ids_a_flat = ids_a.reshape(flat_b, k_a)
+            rows = mx.arange(flat_b, dtype=mx.int32)[:, None]
+            sel_mask = mx.zeros((flat_b, max_pages), dtype=mx.uint8)
+            sel_mask = sel_mask.at[rows, ids_a_flat].add(mx.array(1, dtype=mx.uint8))
+            scores_b_masked = mx.where(
+                sel_mask.reshape(b, kv, max_pages) > 0,
+                mx.array(-1e30, dtype=mx.float32),
+                scores_b,
+            )
+            ids_b = mx.argpartition(-scores_b_masked, k_b - 1, axis=-1)[..., :k_b].astype(mx.int32)
+            page_ids = mx.concatenate([ids_a, ids_b], axis=-1)
+        else:
+            page_ids = ids_a
         blocks = max(1, min(16, k_pages))
 
         sp_key = ("b_paged_p1_sparse", kv, g, rel_table.shape[0], rel_table.shape[1])

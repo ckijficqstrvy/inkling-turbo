@@ -790,34 +790,46 @@ _SCORE_PAGES_K8V4_SRC = r"""
 
     // Always retain anchor pages (0..1) and local 1024-token window (last 16 pages)
     if (page < 2 || page >= num_pages - 16) {
-        if (lane == 0) scores[row] = 1e30f;
+        if (lane == 0) {
+            scores_a[row] = 1e30f;
+            scores_b[row] = -1e30f;
+        }
         return;
     }
 
     const int64_t p_off = int64_t(kv_head) * p_min_strides[1] + int64_t(page) * p_min_strides[2] + lane * 4;
-    float mn[4], mx[4];
+    float mn[4], mx[4], mid[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         mn[i] = float(p_min[p_off + i]);
         mx[i] = float(p_max[p_off + i]);
+        mid[i] = 0.5f * (mn[i] + mx[i]);
     }
 
     const int base_head = kv_head * G;
-    float best = -INFINITY;
+    float best_a = -INFINITY;
+    float best_b = -INFINITY;
     for (int j = 0; j < G; ++j) {
         for (int l = 0; l < L; ++l) {
             const device float* qp = q_rot + int64_t((base_head + j) * L + l) * 128 + lane * 4;
-            float s = 0.0f;
+            float sa = 0.0f;
+            float sb = 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float qv = qp[i];
-                s += max(qv * mn[i], qv * mx[i]);
+                sa += max(qv * mn[i], qv * mx[i]);
+                sb += qv * mid[i];
             }
-            s = simd_sum(s);
-            best = max(best, s);
+            sa = simd_sum(sa);
+            sb = simd_sum(sb);
+            best_a = max(best_a, sa);
+            best_b = max(best_b, sb);
         }
     }
-    if (lane == 0) scores[row] = best;
+    if (lane == 0) {
+        scores_a[row] = best_a;
+        scores_b[row] = best_b;
+    }
 """
 
 
@@ -951,9 +963,9 @@ def _get_sparse_kernels():
             source=_ROTATE_Q_SRC.replace("SCALE", scale_str),
         )
         _KERNELS["score_pages"] = mx.fast.metal_kernel(
-            name="inkling_turbo_k8v4_score_pages",
+            name="inkling_turbo_k8v4_score_pages_dual",
             input_names=["q_rot", "p_min", "p_max", "meta"],
-            output_names=["scores"],
+            output_names=["scores_a", "scores_b"],
             source=_SCORE_PAGES_K8V4_SRC,
             ensure_row_contiguous=False,
         )
@@ -1035,16 +1047,32 @@ def full_decode_attention_k8v4_sparse_gated(
     )[0]
 
     score_meta = mx.array([num_pages, length], mx.int32)
-    page_scores = score_pages_k(
+    scores_a, scores_b = score_pages_k(
         inputs=[q_rot, p_min, p_max, score_meta],
         template=[("G", g)],
         grid=(32, kv * num_pages, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(kv, num_pages)],
-        output_dtypes=[mx.float32],
-    )[0]
+        output_shapes=[(kv, num_pages), (kv, num_pages)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
 
-    page_ids = mx.argpartition(-page_scores, k_pages - 1, axis=-1)[:, :k_pages].astype(mx.int32)
+    # Dual-Channel selection (zero extra KV bytes):
+    # - Channel A (upper bound) captures isolated needles / passkeys + 18 fixed anchor/local pages
+    # - Channel B (box midpoint centroid) captures multi-token semantic passages without noisy-box bias
+    n_fixed = min(18, num_pages)
+    cold_budget = max(0, k_pages - n_fixed)
+    k_a = min(num_pages, n_fixed + cold_budget // 2)
+    k_b = k_pages - k_a
+    ids_a = mx.argpartition(-scores_a, k_a - 1, axis=-1)[:, :k_a].astype(mx.int32)
+    if k_b > 0:
+        rows = mx.arange(kv, dtype=mx.int32)[:, None]
+        sel_mask = mx.zeros((kv, num_pages), dtype=mx.uint8)
+        sel_mask = sel_mask.at[rows, ids_a].add(mx.array(1, dtype=mx.uint8))
+        scores_b_masked = mx.where(sel_mask > 0, mx.array(-1e30, dtype=mx.float32), scores_b)
+        ids_b = mx.argpartition(-scores_b_masked, k_b - 1, axis=-1)[:, :k_b].astype(mx.int32)
+        page_ids = mx.concatenate([ids_a, ids_b], axis=-1)
+    else:
+        page_ids = ids_a
     blocks = max(1, min(16, k_pages))
     meta = mx.array([n, blocks, length, k_pages], mx.int32)
 

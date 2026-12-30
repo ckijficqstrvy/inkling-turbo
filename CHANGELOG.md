@@ -4,6 +4,11 @@ All notable changes to **Inkling-Turbo** will be documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+- **Dual-Channel (`Channel A` Upper Bound + `Channel B` Box Midpoint Centroid) Sparse Global KV Scoring (`kernels/kv_hadamard.py`, `kernels/paged_kv.py`, `tests/test_kv_hadamard.py`):** Upgraded both solo (`full_decode_attention_k8v4_sparse_gated`) and multi-user batched paged (`batched_paged_k8v4_decode_gated`) Quest 64-token page scoring to split cold-page budgets 50/50 between Channel A (`max(q*p_min, q*p_max)` for isolated needles) and Channel B (`0.5*(p_min+p_max)` box midpoint centroid for multi-token semantic passages), with zero extra KV bytes and strict heterogeneous-batch deduplication (`-1e20 > -1e30`). Verified on Apple M5 24 GB (`mix18` + `k6_core4` + `k8v4` `sparse=4096`): cuts 32K diverse code+docs KL divergence **4.76×** (`0.2006 → 0.0421`), raises Top-1 parity **`89.6% → 95.8%`**, cuts logit MAE **42.9%** (`1.413 → 0.807`), maintains 256K speed (`32.43 tok/s`, `verify_L8 70.4 ms`), and passes `4/4` long-context + `10/10` hard + `4/4` zh-TW on the 30-item extended suite (`65.95 tok/s` mean, [`benchmarks/results/dual_channel_ab_acc30.json`](benchmarks/results/dual_channel_ab_acc30.json)).
+
 ## [0.2.0] - 2026-12-30 (Unified Auto-Turbo Engine, 3-Layer Auto Routing & Redesigned Console)
 
 ### Added

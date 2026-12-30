@@ -147,3 +147,43 @@ def test_sparse_page_k8v4_needle_recall_and_parity() -> None:
     cos_all = _cosine_sim(d_heads, s_heads)
     assert cos_needle_heads > 0.999, f"Expected needle-head cosine > 0.999, got {cos_needle_heads:.6f}"
     assert cos_all > 0.97, f"Expected overall cosine > 0.97, got {cos_all:.6f}"
+
+
+def test_sparse_dual_channel_recovers_semantic_passage_under_high_variance_decoys() -> None:
+    """Verify Channel B (box midpoint centroid) rescues coherent multi-token passages crowded out by noisy Channel A decoys."""
+    mx.random.seed(2027)
+    b, h, kv, d = 1, 24, 8, 128
+    rel_ext, d_rel = 1024, 16
+    n = 8192  # 128 pages
+    length = 1
+    q = mx.ones((b, h, length, d), dtype=mx.float16) * 0.6
+    # Background pages: zero-mean HIGH-variance noise -> huge Channel A upper bound, near-zero Channel B midpoint!
+    k = mx.random.normal((b, kv, n, d), dtype=mx.float16) * 2.5
+    v = mx.random.normal((b, kv, n, d), dtype=mx.float16) * 0.1
+    # Plant a coherent 64-token semantic passage at page 40 (pos 2560..2624): moderate amplitude (lower Channel A
+    # than 2.5-sigma noise boxes, but strong positive mean aligned with q -> top Channel B midpoint!)
+    p_start, p_end = 40 * 64, 41 * 64
+    sem_k = mx.ones((b, kv, 64, d), dtype=mx.float16) * 1.4
+    sem_v = mx.ones((b, kv, 64, d), dtype=mx.float16) * 4.0
+    k = mx.concatenate([k[:, :, :p_start, :], sem_k, k[:, :, p_end:, :]], axis=2)
+    v = mx.concatenate([v[:, :, :p_start, :], sem_v, v[:, :, p_end:, :]], axis=2)
+
+    r = mx.zeros((b, length, h, d_rel), dtype=mx.float16)
+    rel_table = mx.zeros((rel_ext, d_rel), dtype=mx.float16)
+    yw = h * d + h
+    y = mx.zeros((b, length, yw), dtype=mx.float16)
+
+    k_q, k_s, v_q, v_s = hadamard_k8v4_quantize(k, v)
+    num_pages = (n + 63) // 64
+    p_min, p_max = hadamard_k8v4_page_bounds(k_q, k_s, 0, num_pages, n)
+
+    dense_out = full_decode_attention_k8v4_gated(
+        q, k_q, k_s, v_q, v_s, n, r, rel_table, None, y, o_gate=0, o_sink=h * d
+    )
+    sparse_out = full_decode_attention_k8v4_sparse_gated(
+        q, k_q, k_s, v_q, v_s, p_min, p_max, n, 1536, r, rel_table, None, y, o_gate=0, o_sink=h * d
+    )
+    mx.eval(dense_out, sparse_out)
+    cos = _cosine_sim(dense_out, sparse_out)
+    assert cos > 0.99, f"Expected Dual-Channel B to recover coherent semantic passage (cos > 0.99), got {cos:.6f}"
+
