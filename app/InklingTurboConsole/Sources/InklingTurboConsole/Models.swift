@@ -127,10 +127,10 @@ struct ServerConfig: Codable, Equatable {
         coalesceWindowMs = try c.decodeIfPresent(Int.self, forKey: .coalesceWindowMs) ?? 40
         prefillTokenBudget = try c.decodeIfPresent(Int.self, forKey: .prefillTokenBudget) ?? 0
         swaKvDtype = try c.decodeIfPresent(String.self, forKey: .swaKvDtype) ?? "bf16"
-        diskKvCache = try c.decodeIfPresent(Bool.self, forKey: .diskKvCache) ?? false
-        diskKvMaxGib = try c.decodeIfPresent(Double.self, forKey: .diskKvMaxGib) ?? 8.0
+        diskKvCache = try c.decodeIfPresent(Bool.self, forKey: .diskKvCache) ?? true
+        diskKvMaxGib = try c.decodeIfPresent(Double.self, forKey: .diskKvMaxGib) ?? 24.0
         draftShortlistSize = try c.decodeIfPresent(Int.self, forKey: .draftShortlistSize) ?? 65536
-        draftMaxCtx = try c.decodeIfPresent(Int.self, forKey: .draftMaxCtx) ?? 32768
+        draftMaxCtx = try c.decodeIfPresent(Int.self, forKey: .draftMaxCtx) ?? 0
         perUserMaxConcurrent = try c.decodeIfPresent(Int.self, forKey: .perUserMaxConcurrent) ?? 0
         perUserRpm = try c.decodeIfPresent(Int.self, forKey: .perUserRpm) ?? 0
         enginePort = try c.decode(Int.self, forKey: .enginePort)

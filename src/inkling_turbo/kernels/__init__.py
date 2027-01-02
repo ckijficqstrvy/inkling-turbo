@@ -12,9 +12,11 @@ from .moe_nax import (
 )
 from .moe_verify import (
     gather_qmm_grouped_b2,
+    gather_qmm_grouped_b3,
     gather_qmm_grouped_softcapped_swiglu_b2,
     gather_qmv,
     grouped_b2_supported,
+    grouped_b3_supported,
     identity_inverse,
     pair_order,
     pair_order_and_chunks,
@@ -23,9 +25,11 @@ from .moe_verify import (
 
 __all__ = [
     "gather_qmm_grouped_b2",
+    "gather_qmm_grouped_b3",
     "gather_qmm_grouped_softcapped_swiglu_b2",
     "gather_qmv",
     "grouped_b2_supported",
+    "grouped_b3_supported",
     "identity_inverse",
     "kernels_available",
     "pair_order",

@@ -542,7 +542,7 @@ final class ConsoleStore: ObservableObject {
         c.maxContext = isUltraCompactRam ? 65536 : 262144
         c.draft = "dflash2"
         c.draftShortlistSize = 65536
-        c.draftMaxCtx = 32768
+        c.draftMaxCtx = 0
         c.denseBits = 4
         c.headBits = 4
         c.blockSize = 8
@@ -556,6 +556,8 @@ final class ConsoleStore: ObservableObject {
         c.globalKvSparseBudget = 4096
         c.prefixCache = true
         c.prefixCacheMaxGib = isUltraCompactRam ? 1.0 : (isCompactRam ? 2.0 : 4.0)
+        c.diskKvCache = true
+        c.diskKvMaxGib = 24.0
         c.swaKvDtype = isCompactRam ? "int8" : "bf16"
         c.maxBatchSize = isUltraCompactRam ? 1 : (ram > 160.0 ? 6 : 4)
         c.kvPoolGib = 0.0

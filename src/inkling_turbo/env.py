@@ -193,10 +193,10 @@ class Settings:
     kv_pool_gib: float = 0.0  # 0 = auto from hardware_profile
     coalesce_window_ms: int = 40  # 0..3000 ms
     prefill_token_budget: int = 0  # 0 = auto
-    disk_kv_cache: bool = False
-    disk_kv_max_gib: float = 8.0
+    disk_kv_cache: bool = True
+    disk_kv_max_gib: float = 24.0
     draft_shortlist_size: int = 65536  # 0 = full 200K, 65536 = 64K lossless hybrid bilingual shortlist
-    draft_max_ctx: int = 32768  # 0 = unlimited
+    draft_max_ctx: int = 0  # 0 = unlimited; sparse 4K paged verify keeps DFlash2 fast up to 256K
 
     @classmethod
     def load(cls, env_file: Optional[Path | str] = None) -> "Settings":
@@ -296,10 +296,10 @@ class Settings:
             kv_pool_gib=_get_float("INKLING_KV_POOL_GIB", 0.0, dotenv),
             coalesce_window_ms=_get_int("INKLING_COALESCE_WINDOW_MS", 40, dotenv),
             prefill_token_budget=_get_int("INKLING_PREFILL_TOKEN_BUDGET", 0, dotenv),
-            disk_kv_cache=_get_bool("INKLING_DISK_KV_CACHE", False, dotenv),
-            disk_kv_max_gib=_get_float("INKLING_DISK_KV_MAX_GIB", 8.0, dotenv),
+            disk_kv_cache=_get_bool("INKLING_DISK_KV_CACHE", True, dotenv),
+            disk_kv_max_gib=_get_float("INKLING_DISK_KV_MAX_GIB", 24.0, dotenv),
             draft_shortlist_size=_get_int("INKLING_DRAFT_SHORTLIST_SIZE", 65536, dotenv),
-            draft_max_ctx=_get_int("INKLING_DRAFT_MAX_CTX", 32768, dotenv),
+            draft_max_ctx=_get_int("INKLING_DRAFT_MAX_CTX", 0, dotenv),
         )
 
     def to_runtime_config(self) -> RuntimeConfig:

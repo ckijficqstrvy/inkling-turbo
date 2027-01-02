@@ -198,15 +198,17 @@ def test_terminal_snapshot_exact_multiturn_and_eviction_pressure():
     assert pool.active_slots == 0 and pool.pinned_pages() == 0
 
 
-def test_disk_kv_offload_save_evict_and_reload(tmp_path: Path):
+@pytest.mark.parametrize("swa_dtype", ["bf16", "int8"])
+def test_disk_kv_offload_save_evict_and_reload(tmp_path: Path, swa_dtype: str):
     cfg = _tiny_config()
     pool = HybridPagedKVPool(
         cfg,
         max_slots=2,
         num_global_pages=16,
-        swa_kv_dtype="bf16",
-        disk_offload_dir=tmp_path / "kv_offload",
+        swa_kv_dtype=swa_dtype,
+        disk_offload_dir=tmp_path / f"kv_offload_{swa_dtype}",
         disk_kv_max_gib=1.0,
+        disk_min_offload_tokens=64,
     )
     try:
         prefix = list(range(300, 300 + 128))  # 2 pages
@@ -215,7 +217,12 @@ def test_disk_kv_offload_save_evict_and_reload(tmp_path: Path):
         ref_kq0 = mx.array(pool.global_k_q[0][s1.block_table[0]])
         ref_kq1 = mx.array(pool.global_k_q[0][s1.block_table[1]])
         ref_conv = mx.array(pool.conv_pools[0][0][s1.slot_id : s1.slot_id + 1])
-        mx.eval(ref_kq0, ref_kq1, ref_conv)
+        ref_ek, ref_ev = ring_extract_ordered(
+            pool.swa_k[0], pool.swa_v[0], s1.slot_id, 128, 0, pool.window, mx.bfloat16,
+            k_s_pool=pool.swa_k_s[0] if pool.swa_k_s else None,
+            v_s_pool=pool.swa_v_s[0] if pool.swa_v_s else None,
+        )
+        mx.eval(ref_kq0, ref_kq1, ref_conv, ref_ek, ref_ev)
 
         pool.commit_prefix_boundary(s1, prefix, capture_snapshot=True)
         pool.release_sequence(s1)
@@ -231,7 +238,7 @@ def test_disk_kv_offload_save_evict_and_reload(tmp_path: Path):
             time.sleep(0.05)
         assert pool.disk_offload.stats()["entries"] == 1
 
-        # Request with same prefix MUST warm-reload from Disk SSD L2!
+        # Request with same prefix MUST warm-reload from Disk SSD L2 (both bf16 and int8 SWA)!
         s2 = pool.create_sequence(prefix + [888])
         assert s2.cache_hit_type == "disk"
         assert s2.cached_tokens == 128
@@ -239,6 +246,119 @@ def test_disk_kv_offload_save_evict_and_reload(tmp_path: Path):
         assert float(mx.max(mx.abs(pool.global_k_q[0][s2.block_table[0]].astype(mx.float32) - ref_kq0.astype(mx.float32))).item()) == 0.0
         assert float(mx.max(mx.abs(pool.global_k_q[0][s2.block_table[1]].astype(mx.float32) - ref_kq1.astype(mx.float32))).item()) == 0.0
         assert float(mx.max(mx.abs(pool.conv_pools[0][0][s2.slot_id : s2.slot_id + 1] - ref_conv)).item()) == 0.0
+        got_ek, got_ev = ring_extract_ordered(
+            pool.swa_k[0], pool.swa_v[0], s2.slot_id, 128, 0, pool.window, mx.bfloat16,
+            k_s_pool=pool.swa_k_s[0] if pool.swa_k_s else None,
+            v_s_pool=pool.swa_v_s[0] if pool.swa_v_s else None,
+        )
+        mx.eval(got_ek, got_ev)
+        tol = 0.0 if swa_dtype == "bf16" else 0.08
+        assert float(mx.max(mx.abs(got_ek.astype(mx.float32) - ref_ek.astype(mx.float32))).item()) <= tol
+        assert float(mx.max(mx.abs(got_ev.astype(mx.float32) - ref_ev.astype(mx.float32))).item()) <= tol
         pool.release_sequence(s2)
     finally:
         pool.close()
+
+
+def test_multi_conversation_a_b_a_disk_spill_terminal_and_min_tokens(tmp_path: Path):
+    """A -> B -> A switching with shared system prompt & non-64-aligned turns hits 100% on SSD (int8 SWA),
+    while short <1024-tok chatter is blocked from washing out the SSD cache."""
+    cfg = _tiny_config()
+    # Tight 24-page RAM pool: fits ONE 1,050-token conversation (17 pages) at a time, NOT two!
+    pool = HybridPagedKVPool(
+        cfg,
+        max_slots=3,
+        num_global_pages=24,
+        swa_kv_dtype="int8",
+        disk_offload_dir=tmp_path / "multi_conv_ssd",
+        disk_kv_max_gib=1.0,
+        disk_min_offload_tokens=1024,
+    )
+    try:
+        shared_sys = list(range(100, 228))  # 128 tokens (2 shared pages)
+        conv_a = shared_sys + [10000 + i for i in range(922)]  # 1,050 tokens (16 full + 26 rem!)
+        conv_b = shared_sys + [20000 + i for i in range(932)]  # 1,060 tokens (16 full + 36 rem!)
+        tiny_c = [30000 + i for i in range(150)]               # 150 tokens (< 1024 -> must NOT offload!)
+
+        # 1. Run Conversation A (non-64-aligned 1,050 tokens) and commit turn
+        sa = pool.create_sequence(conv_a)
+        _populate_seq_synthetic(pool, sa, 128, seed=10)
+        pool.commit_prefix_boundary(sa, shared_sys, capture_snapshot=True)
+        _populate_seq_synthetic(pool, sa, len(conv_a) - 128, seed=11)
+        ref_a_tail = mx.array(pool.global_k_q[0][sa.block_table[16]])
+        ref_a_conv = mx.array(pool.conv_pools[0][2][sa.slot_id : sa.slot_id + 1])
+        mx.eval(ref_a_tail, ref_a_conv)
+        pool.commit_sequence_turn(sa, conv_a)
+        pool.release_sequence(sa)
+
+        # 2. Run tiny_c (< 1024 tokens) and evict -> must NOT create an SSD file
+        sc = pool.create_sequence(tiny_c)
+        _populate_seq_synthetic(pool, sc, len(tiny_c), seed=99)
+        pool.commit_sequence_turn(sc, tiny_c)
+        pool.release_sequence(sc)
+
+        # 3. Run Conversation B (1,060 tokens) -> RAM pressure evicts Conversation A to SSD!
+        sb = pool.create_sequence(conv_b)
+        assert sb.cache_hit_type == "radix_ram" and sb.cached_tokens == 128  # shared sys hit
+        _populate_seq_synthetic(pool, sb, len(conv_b) - 128, seed=22)
+        pool.commit_sequence_turn(sb, conv_b)
+        pool.release_sequence(sb)
+
+        # 4. Switch BACK to Conversation A -> MUST beat the 128-tok shared system RAM hit
+        #    and restore ALL 1,050 tokens (including non-64-aligned tail!) from SSD!
+        sa2 = pool.create_sequence(conv_a + [99999])
+        assert sa2.cache_hit_type == "disk"
+        assert sa2.cached_tokens == len(conv_a) == 1050
+        assert sa2.seq_len == 1050
+        assert float(mx.max(mx.abs(pool.global_k_q[0][sa2.block_table[16]].astype(mx.float32) - ref_a_tail.astype(mx.float32))).item()) == 0.0
+        assert float(mx.max(mx.abs(pool.conv_pools[0][2][sa2.slot_id : sa2.slot_id + 1] - ref_a_conv)).item()) == 0.0
+        pool.release_sequence(sa2)
+
+        # 5. Switch BACK to Conversation B -> MUST also hit ALL 1,060 tokens from SSD!
+        sb2 = pool.create_sequence(conv_b + [88888])
+        assert sb2.cache_hit_type == "disk"
+        assert sb2.cached_tokens == len(conv_b) == 1060
+        pool.release_sequence(sb2)
+
+        # Wait for writer flush and verify tiny_c never polluted disk (only conv_a + conv_b = 2 files)
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and pool.disk_offload.stats()["entries"] < 2:
+            time.sleep(0.05)
+        assert pool.disk_offload.stats()["entries"] == 2
+    finally:
+        pool.close()
+
+
+def test_benefit_aware_radix_eviction_protects_hot_deep_prefix():
+    """Hot, deeper shared Agent prefix must survive bursts of newer 1-shot shallow chatter."""
+    cfg = _tiny_config()
+    # Tight 16-page pool: hot deep prefix takes 4 pages (256 tokens), leaving 12 pages for noise.
+    pool = HybridPagedKVPool(cfg, max_slots=3, num_global_pages=16, swa_kv_dtype="bf16")
+
+    hot_prefix = list(range(10000, 10000 + 256))  # 4 pages
+    s_hot = pool.create_sequence(hot_prefix + [99999])
+    _populate_seq_synthetic(pool, s_hot, 256, seed=1)
+    pool.commit_prefix_boundary(s_hot, hot_prefix, capture_snapshot=True)
+    pool.release_sequence(s_hot)
+
+    # Reuse the hot prefix twice so its hit_count grows
+    for i in range(2):
+        s_re = pool.create_sequence(hot_prefix + [88000 + i])
+        assert s_re.cache_hit_type == "radix_ram" and s_re.cached_tokens == 256
+        pool.release_sequence(s_re)
+
+    # Now flood with 10 newer 1-shot shallow 2-page chats (20 pages total > 16-page pool)
+    # Pure LRU would evict hot_prefix first because it is oldest; benefit-aware must evict shallow chatter!
+    for k in range(10):
+        chatter = [50000 + k * 1000 + j for j in range(128)]  # 2 pages each
+        sq = pool.create_sequence(chatter + [1])
+        _populate_seq_synthetic(pool, sq, 128, seed=100 + k)
+        pool.commit_prefix_boundary(sq, chatter, capture_snapshot=True)
+        pool.release_sequence(sq)
+
+    assert pool.evicted_pages >= 4
+    # Hot deep prefix MUST still be an instant 0-Copy RAM hit!
+    s_check = pool.create_sequence(hot_prefix + [77777])
+    assert s_check.cache_hit_type == "radix_ram"
+    assert s_check.cached_tokens == 256
+    pool.release_sequence(s_check)

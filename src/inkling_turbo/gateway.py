@@ -160,12 +160,12 @@ def normalize_server_config(raw: dict[str, Any], settings: Optional[Settings] = 
     merged["kv_pool_gib"] = max(0.0, min(240.0, float(merged.get("kv_pool_gib") or 0.0)))
     merged["coalesce_window_ms"] = max(0, min(3000, int(merged.get("coalesce_window_ms") if merged.get("coalesce_window_ms") is not None else 40)))
     merged["prefill_token_budget"] = max(0, min(16384, int(merged.get("prefill_token_budget") or 0)))
-    merged["disk_kv_cache"] = bool(merged.get("disk_kv_cache", False))
-    merged["disk_kv_max_gib"] = max(1.0, min(512.0, float(merged.get("disk_kv_max_gib") or 8.0)))
+    merged["disk_kv_cache"] = bool(merged.get("disk_kv_cache", True))
+    merged["disk_kv_max_gib"] = max(1.0, min(512.0, float(merged.get("disk_kv_max_gib") or 24.0)))
     swa_dt = str(merged.get("swa_kv_dtype") or "bf16").strip().lower()
     merged["swa_kv_dtype"] = "int8" if swa_dt == "int8" else "bf16"
     merged["draft_shortlist_size"] = max(0, min(200058, int(merged.get("draft_shortlist_size") or 0)))
-    merged["draft_max_ctx"] = max(0, min(262144, int(merged.get("draft_max_ctx") if merged.get("draft_max_ctx") is not None else 32768)))
+    merged["draft_max_ctx"] = max(0, min(262144, int(merged.get("draft_max_ctx") if merged.get("draft_max_ctx") is not None else 0)))
     merged["engine_port"] = int(merged.get("engine_port") or 8081)
     merged["keep_awake"] = bool(merged.get("keep_awake", True))
     merged["gateway_enabled"] = bool(merged.get("gateway_enabled", True))
@@ -718,7 +718,7 @@ class EngineManager:
                 str(int(cfg.get("coalesce_window_ms") if cfg.get("coalesce_window_ms") is not None else 40)),
                 "--prefill-token-budget",
                 str(int(cfg.get("prefill_token_budget") or 0)),
-                "--disk-kv-cache" if cfg.get("disk_kv_cache", False) else "--no-disk-kv-cache",
+                "--disk-kv-cache" if cfg.get("disk_kv_cache", True) else "--no-disk-kv-cache",
                 "--disk-kv-max-gib",
                 str(float(cfg.get("disk_kv_max_gib") or 8.0)),
                 "--swa-kv-dtype",
@@ -726,7 +726,7 @@ class EngineManager:
                 "--draft-shortlist-size",
                 str(int(cfg.get("draft_shortlist_size") or 0)),
                 "--draft-max-ctx",
-                str(int(cfg.get("draft_max_ctx") if cfg.get("draft_max_ctx") is not None else 32768)),
+                str(int(cfg.get("draft_max_ctx") if cfg.get("draft_max_ctx") is not None else 0)),
             ]
             if cfg.get("moe_core_k"):
                 cmd.extend(["--moe-core-k", str(int(cfg["moe_core_k"]))])

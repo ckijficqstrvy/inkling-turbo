@@ -27,8 +27,10 @@ from .cache import (
 from .config import RuntimeConfig, TextConfig
 from .kernels import (
     gather_qmm_grouped_b2,
+    gather_qmm_grouped_b3,
     gather_qmv,
     grouped_b2_supported,
+    grouped_b3_supported,
     identity_inverse,
     kernels_available,
     pair_order,
@@ -77,6 +79,7 @@ from .kernels.paged_kv import (
     paged_k8v4_quantize_and_write,
     paged_k8v4_update_bounds,
     paged_prefill_attention_k8v4_gated,
+    paged_verify_attention_k8v4_sparse_gated,
     ring_extract_ordered,
     ring_write_chunk_inplace,
 )
@@ -1081,7 +1084,7 @@ class Attention(nn.Module):
 
         if b == 1 and isinstance(kv, HadamardK8V4SinkKVCache) and length >= 16 and self.head_dim == 128:
             prev = kv.offset
-            if prev <= 65536 and nax_available():
+            if prev <= _global_nax_prev_limit() and nax_available():
                 k_fp, v_fp = kv.update_and_fetch_with_sink(k, v)
                 k_fp, v_fp = k_fp[..., :-1, :], v_fp[..., :-1, :]
                 rel_logits = (r @ rel_proj).transpose(0, 2, 1, 3)
@@ -1398,7 +1401,7 @@ class Attention(nn.Module):
                 dep_w,
             )
             ctx.pending_deps.append(dep_b)
-            nax_prev_limit = 32768 if pool.num_pages < 2048 else 65536
+            nax_prev_limit = _global_nax_prev_limit()
             if length >= 16 and start_pos <= nax_prev_limit and self.head_dim == 128 and nax_available():
                 if start_pos == 0:
                     k_fp, v_fp = k, v
@@ -1424,6 +1427,26 @@ class Attention(nn.Module):
                 out = (
                     out.transpose(0, 2, 1, 3).reshape(1, length, -1).astype(mx.float32) * gate
                 ).astype(x.dtype)
+                return self.o_proj(out)
+            if length <= 16 and pool.sparse_budget > 0 and total_len > pool.sparse_budget:
+                out = paged_verify_attention_k8v4_sparse_gated(
+                    q,
+                    pool.global_k_q[glob_id],
+                    pool.global_k_s[glob_id],
+                    pool.global_v_q[glob_id],
+                    pool.global_v_s[glob_id],
+                    pool.global_p_min[glob_id],
+                    pool.global_p_max[glob_id],
+                    ctx.block_table,
+                    total_len,
+                    pool.sparse_budget,
+                    r,
+                    self._rel_table(x.dtype),
+                    y,
+                    o1,
+                    o3,
+                    dep_b,
+                )
                 return self.o_proj(out)
             out = paged_prefill_attention_k8v4_gated(
                 q,
@@ -1662,7 +1685,7 @@ class SparseMoE(nn.Module):
                 out = sw.down_proj(act, idx, sorted_indices=False)
             inverse = None
         elif (
-            pairs < 4 * num_experts
+            pairs < _moe_nax_min_pairs(sw, num_experts)
             and pairs <= 1024
             and kernels_available()
             and verify_gather_supported(sw.gate_up, x.dtype)
@@ -1670,7 +1693,7 @@ class SparseMoE(nn.Module):
         ):
             flat_pairs = indices.reshape(-1).astype(mx.uint32)
             if (
-                pairs >= 48
+                pairs >= _MOE_GROUPED_B2_MIN_PAIRS
                 and grouped_b2_supported(sw.gate_up, x.dtype)
                 and grouped_b2_supported(sw.down_proj, x.dtype)
             ):
@@ -1680,6 +1703,19 @@ class SparseMoE(nn.Module):
                 )
                 act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
                 out = gather_qmm_grouped_b2(
+                    sw.down_proj, act, flat_pairs, 1, order, chunk_starts, chunk_lens
+                )
+            elif (
+                pairs >= _MOE_GROUPED_B3_MIN_PAIRS
+                and grouped_b3_supported(sw.gate_up, x.dtype)
+                and grouped_b3_supported(sw.down_proj, x.dtype)
+            ):
+                order, chunk_starts, chunk_lens = pair_order_and_chunks(flat_pairs, max_group=4)
+                gate_up = gather_qmm_grouped_b3(
+                    sw.gate_up, x.reshape(tokens, -1), flat_pairs, eff_k, order, chunk_starts, chunk_lens
+                )
+                act = softcapped_swiglu_fused(gate_up, self.inter, self.gate_cap, self.up_cap)
+                out = gather_qmm_grouped_b3(
                     sw.down_proj, act, flat_pairs, 1, order, chunk_starts, chunk_lens
                 )
             else:
@@ -2607,7 +2643,9 @@ class TextModel(nn.Module):
                 moe_min_k=layer_min_k,
                 tree_spec=tree_spec,
             )
-            if seq_len > 32 and (visit + 1) % 2 == 0:
+            if (seq_len > 32 and (visit + 1) % 2 == 0) or (
+                seq_len >= 16 and not self.layers[index].self_attn.is_sliding
+            ):
                 mx.eval(x)
             if profile_stats is not None:
                 mx.eval(x)
@@ -2724,7 +2762,9 @@ class TextModel(nn.Module):
                 moe_top_p=layer_top_p,
                 moe_min_k=layer_min_k,
             )
-            if seq_len > 32 and (visit + 1) % 2 == 0:
+            if (seq_len > 32 and (visit + 1) % 2 == 0) or (
+                seq_len >= 16 and not self.layers[index].self_attn.is_sliding
+            ):
                 if ctx.pending_deps:
                     mx.eval(x, *ctx.pending_deps)
                     ctx.pending_deps.clear()
@@ -2762,6 +2802,35 @@ class TextModel(nn.Module):
 def _softcap_logits(logits: mx.array, cap: float) -> mx.array:
     logits = logits.astype(mx.float32)
     return mx.tanh(logits / cap) * cap
+
+
+# Tunable MoE dispatch thresholds (calibrated on Apple M5 Metal 4 / mix18)
+_MOE_GROUPED_B2_MIN_PAIRS: int = 8
+_MOE_GROUPED_B3_MIN_PAIRS: int = 12
+_MOE_NAX_MIN_PAIRS_B2: int = 64
+_MOE_NAX_MIN_PAIRS_B3: int = 64
+_CACHED_GLOBAL_NAX_PREV_LIMIT: Optional[int] = None
+
+
+def _global_nax_prev_limit() -> int:
+    """Allow Metal 4 NAX Global Prefill up to 256K on >=20 GB Apple Silicon (~10x faster 64K-256K prefill;
+    1.48 GiB temporary dequant buffer freed after every Global visit), falling back to 64K on 16 GB Macs."""
+    global _CACHED_GLOBAL_NAX_PREV_LIMIT
+    if _CACHED_GLOBAL_NAX_PREV_LIMIT is None:
+        try:
+            mem_bytes = int(mx.device_info().get("memory_size", 0))
+        except Exception:
+            mem_bytes = 0
+        _CACHED_GLOBAL_NAX_PREV_LIMIT = 262144 if mem_bytes >= 20 * (1024**3) else 65536
+    return _CACHED_GLOBAL_NAX_PREV_LIMIT
+
+
+def _moe_nax_min_pairs(sw: Any, num_experts: int) -> int:
+    if not nax_available():
+        return 4 * num_experts
+    if getattr(sw.gate_up, "bits", None) == 2 and getattr(sw.down_proj, "bits", None) == 2:
+        return _MOE_NAX_MIN_PAIRS_B2
+    return _MOE_NAX_MIN_PAIRS_B3
 
 
 class Inkling2LoopForCausalLM(nn.Module):

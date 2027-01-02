@@ -1704,6 +1704,287 @@ def paged_prefill_attention_k8v4_gated(
     )[0]
 
 
+_PAGED_SCORE_PAGES_VERIFY_SRC = r"""
+    if (dep_tok[0] < -999999) return;
+    const int num_pages = meta[0], L = meta[1];
+    const int row = threadgroup_position_in_grid.y;
+    const int kv_head = row / num_pages;
+    const int lp = row % num_pages;
+    const int lane = thread_index_in_simdgroup;
+
+    // Always retain anchor pages (0..1) and local 1024-token window (last 16 pages)
+    if (lp < 2 || lp >= num_pages - 16) {
+        if (lane == 0) {
+            scores_a[row] = 1e30f;
+            scores_b[row] = -1e30f;
+        }
+        return;
+    }
+
+    const int phys_pg = block_table[lp];
+    const int64_t p_off = (int64_t(phys_pg) * KV + kv_head) * 128 + lane * 4;
+    float mn[4], mx[4], mid[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        mn[i] = float(p_min_pool[p_off + i]);
+        mx[i] = float(p_max_pool[p_off + i]);
+        mid[i] = 0.5f * (mn[i] + mx[i]);
+    }
+
+    const int base_head = kv_head * G;
+    float best_a = -INFINITY;
+    float best_b = -INFINITY;
+    for (int j = 0; j < G; ++j) {
+        for (int l = 0; l < L; ++l) {
+            const device float* qp = q_rot + int64_t((base_head + j) * L + l) * 128 + lane * 4;
+            float sa = 0.0f;
+            float sb = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float qv = qp[i];
+                sa += max(qv * mn[i], qv * mx[i]);
+                sb += qv * mid[i];
+            }
+            sa = simd_sum(sa);
+            sb = simd_sum(sb);
+            best_a = max(best_a, sa);
+            best_b = max(best_b, sb);
+        }
+    }
+    if (lane == 0) {
+        scores_a[row] = best_a;
+        scores_b[row] = best_b;
+    }
+"""
+
+
+_PAGED_K8V4_P1_VERIFY_SPARSE_SRC = r"""
+    if (dep_tok[0] < -999999) return;
+    const int N = meta[0], L = meta[2], K_PAGES = meta[3];
+    const uint3 tid = threadgroup_position_in_grid;
+    const uint3 tpg = threadgroups_per_grid;
+    const int lane = thread_index_in_simdgroup;
+    const int l = simdgroup_index_in_threadgroup;
+    const int kv_head = tid.x, block = tid.z, blocks = tpg.z;
+    const int num_q = KV * G;
+    const int base_head = kv_head * G;
+    const int qpos = N - L + l;
+
+    const int p_chunk = (K_PAGES + blocks - 1) / blocks;
+    const int p0 = block * p_chunk;
+    const int p1 = min(K_PAGES, p0 + p_chunk);
+
+    float q[G][4];
+    for (int j = 0; j < G; ++j) {
+        const device float* qp = q_rot + int64_t((base_head + j) * L + l) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) q[j][i] = qp[i];
+    }
+    float rq[G];
+    for (int j = 0; j < G; ++j)
+        rq[j] = lane < D_REL ? float(r[(int64_t(l) * num_q + base_head + j) * D_REL + lane]) : 0.0f;
+
+    float mx_[G], se[G], o[G][4];
+    for (int j = 0; j < G; ++j) {
+        mx_[j] = -INFINITY; se[j] = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) o[j][i] = 0.0f;
+    }
+
+    threadgroup half k_tile[16][128];
+    threadgroup half v_tile[16][128];
+
+    for (int pi = p0; pi < p1; ++pi) {
+        const int lp = page_ids[kv_head * K_PAGES + pi];
+        const int phys_pg = block_table[lp];
+        const int64_t pg_base = (int64_t(phys_pg) * KV + kv_head) * 64;
+        const int page_start = lp * 64;
+        const int page_end = min(N, page_start + 64);
+        for (int t_base = page_start; t_base < page_end; t_base += 16) {
+            for (int u = l; u < 16; u += L) {
+                int t = t_base + u;
+                if (t < page_end) {
+                    const int64_t row = pg_base + (t & 63);
+                    const device int8_t* kqp = k_q_pool + row * 128 + lane * 4;
+                    const device uint8_t* vqp = v_q_pool + row * 64 + lane * 2;
+                    float ks = float(k_s_pool[row]);
+                    float vs = float(v_s_pool[row]);
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        k_tile[u][lane * 4 + i] = static_cast<half>(float(kqp[i]) * ks);
+                    uint8_t b0 = vqp[0], b1 = vqp[1];
+                    v_tile[u][lane * 4 + 0] = static_cast<half>(float(int(b0 & 0xF) - 8) * vs);
+                    v_tile[u][lane * 4 + 1] = static_cast<half>(float(int(b0 >> 4) - 8) * vs);
+                    v_tile[u][lane * 4 + 2] = static_cast<half>(float(int(b1 & 0xF) - 8) * vs);
+                    v_tile[u][lane * 4 + 3] = static_cast<half>(float(int(b1 >> 4) - 8) * vs);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            int u_end = min(16, min(page_end, qpos + 1) - t_base);
+            for (int u = 0; u < u_end; ++u) {
+                int t = t_base + u;
+                float kr[4], vr[4];
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    kr[i] = float(k_tile[u][lane * 4 + i]);
+                    vr[i] = float(v_tile[u][lane * 4 + i]);
+                }
+                const int dist = qpos - t;
+                for (int j = 0; j < G; ++j) {
+                    float score = 0.0f;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) score += q[j][i] * kr[i];
+                    score = simd_sum(score);
+                    if (dist < REL) {
+                        float rb = simd_sum(lane < D_REL ? rq[j] * float(rel_table[dist * D_REL + lane]) : 0.0f);
+                        score += float(static_cast<T>(rb));
+                    }
+                    float new_max = max(mx_[j], score);
+                    float factor = fast::exp(mx_[j] - new_max);
+                    float e = fast::exp(score - new_max);
+                    mx_[j] = new_max;
+                    se[j] = se[j] * factor + e;
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) o[j][i] = o[j][i] * factor + e * vr[i];
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int j = 0; j < G; ++j) {
+        const int row = (base_head + j) * L + l;
+        device float* op = partials + (int64_t(row) * blocks + block) * 128 + lane * 4;
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) op[i] = o[j][i];
+        if (lane == 0) { sums[row * blocks + block] = se[j]; maxs[row * blocks + block] = mx_[j]; }
+    }
+"""
+
+
+def paged_verify_attention_k8v4_sparse_gated(
+    q: mx.array,
+    k_q_pool: mx.array,
+    k_s_pool: mx.array,
+    v_q_pool: mx.array,
+    v_s_pool: mx.array,
+    p_min_pool: mx.array,
+    p_max_pool: mx.array,
+    block_table: mx.array,
+    total_len: int,
+    sparse_budget: int,
+    r: mx.array,
+    rel_table: mx.array,
+    y: mx.array,
+    o_gate: int,
+    o_sink: int,
+    dep_tok: mx.array,
+) -> mx.array:
+    """Dual-Channel (A+B) Quest 64-tok Page-Level Sparse Verify (B=1, L<=16) over Paged k8v4 pool."""
+    b, h, length, d = q.shape
+    if b != 1 or d != 128 or length < 1 or length > 16:
+        raise ValueError(
+            f"paged_verify_attention_k8v4_sparse_gated expects B=1, 1<=L<=16, D=128; got {(b, h, length, d)}"
+        )
+    kv = k_q_pool.shape[1]
+    g = h // kv
+    num_pages = (int(total_len) + 63) // 64
+    k_pages = max(20, min(num_pages, (int(sparse_budget) + 63) // 64))
+    if k_pages >= num_pages:
+        return paged_prefill_attention_k8v4_gated(
+            q, k_q_pool, k_s_pool, v_q_pool, v_s_pool, block_table, total_len, r, rel_table, y, o_gate, o_sink, dep_tok
+        )
+
+    _, rotate_q_k, _, _ = _get_hadamard_sparse_kernels()
+    _, _, _, _, full_p2, _ = _get_hadamard_kernels()
+
+    q_flat = mx.contiguous(q.reshape(h * length, d))
+    q_rot = rotate_q_k(
+        inputs=[q_flat],
+        template=[("T", q.dtype)],
+        grid=(32, h * length, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(h * length, d)],
+        output_dtypes=[mx.float32],
+    )[0]
+
+    sk_key = ("paged_score_verify_dual", kv, g)
+    if sk_key not in _KERNELS:
+        _KERNELS[sk_key] = mx.fast.metal_kernel(
+            name=f"inkling_turbo_paged_score_verify_dual_{kv}_{g}",
+            input_names=["q_rot", "p_min_pool", "p_max_pool", "block_table", "meta", "dep_tok"],
+            output_names=["scores_a", "scores_b"],
+            source=_PAGED_SCORE_PAGES_VERIFY_SRC,
+            ensure_row_contiguous=False,
+        )
+    score_meta = mx.array([num_pages, length], mx.int32)
+    scores_a, scores_b = _KERNELS[sk_key](
+        inputs=[q_rot, p_min_pool, p_max_pool, block_table, score_meta, dep_tok],
+        template=[("KV", kv), ("G", g)],
+        grid=(32, kv * num_pages, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(kv, num_pages), (kv, num_pages)],
+        output_dtypes=[mx.float32, mx.float32],
+    )
+
+    n_fixed = min(18, num_pages)
+    cold_budget = max(0, k_pages - n_fixed)
+    k_a = min(num_pages, n_fixed + cold_budget // 2)
+    k_b = k_pages - k_a
+    ids_a = mx.argpartition(-scores_a, k_a - 1, axis=-1)[:, :k_a].astype(mx.int32)
+    if k_b > 0:
+        rows = mx.arange(kv, dtype=mx.int32)[:, None]
+        sel_mask = mx.zeros((kv, num_pages), dtype=mx.uint8)
+        sel_mask = sel_mask.at[rows, ids_a].add(mx.array(1, dtype=mx.uint8))
+        scores_b_masked = mx.where(sel_mask > 0, mx.array(-1e30, dtype=mx.float32), scores_b)
+        ids_b = mx.argpartition(-scores_b_masked, k_b - 1, axis=-1)[:, :k_b].astype(mx.int32)
+        page_ids = mx.concatenate([ids_a, ids_b], axis=-1)
+    else:
+        page_ids = ids_a
+
+    blocks = max(1, min(16, k_pages))
+    meta = mx.array([int(total_len), blocks, int(length), k_pages], mx.int32)
+
+    p1_key = ("paged_p1_verify_sparse", kv, g, rel_table.shape[0], rel_table.shape[1])
+    if p1_key not in _KERNELS:
+        _KERNELS[p1_key] = mx.fast.metal_kernel(
+            name="inkling_turbo_paged_k8v4_p1_verify_sparse",
+            input_names=[
+                "q_rot", "k_q_pool", "k_s_pool", "v_q_pool", "v_s_pool",
+                "block_table", "page_ids", "r", "rel_table", "meta", "dep_tok",
+            ],
+            output_names=["partials", "sums", "maxs"],
+            source=_PAGED_K8V4_P1_VERIFY_SPARSE_SRC,
+            ensure_row_contiguous=False,
+        )
+    partials, sums, maxs = _KERNELS[p1_key](
+        inputs=[
+            q_rot, k_q_pool, k_s_pool, v_q_pool, v_s_pool,
+            block_table, mx.contiguous(page_ids), mx.contiguous(r), rel_table, meta, dep_tok,
+        ],
+        template=[("T", q.dtype), ("KV", kv), ("G", g), ("REL", rel_table.shape[0]), ("D_REL", rel_table.shape[1])],
+        grid=(kv * 32, length, blocks),
+        threadgroup=(32, length, 1),
+        output_shapes=[(h * length, blocks, d), (h * length, blocks), (h * length, blocks)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32],
+    )
+    return full_p2(
+        inputs=[partials, sums, maxs, _dummy(mx.float32), mx.contiguous(y), meta],
+        template=[
+            ("T", q.dtype),
+            ("NH", h),
+            ("YW", y.shape[-1]),
+            ("O_GATE", o_gate),
+            ("O_SINK", int(o_sink)),
+        ],
+        grid=(32, h * length, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(1, length, h * d)],
+        output_dtypes=[q.dtype],
+    )[0]
+
+
 # =============================================================================
 # 5. Zero-Copy Pool Utilities (Conv Slot Write, SWA Ordered Read, Raw Page Copy)
 # =============================================================================

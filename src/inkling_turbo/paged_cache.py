@@ -17,6 +17,7 @@ from __future__ import annotations
 import collections
 import hashlib
 import logging
+import math
 import os
 import queue
 import struct
@@ -88,6 +89,7 @@ class BoundarySnapshot:
     conv_states: list[tuple[mx.array, mx.array, mx.array, mx.array]]
     nbytes: int
     last_used: float = field(default_factory=time.monotonic)
+    hit_count: int = 0
 
 
 @dataclass
@@ -101,6 +103,7 @@ class TerminalSnapshot:
     tail_pages: list[tuple[mx.array, mx.array, mx.array, mx.array, mx.array, mx.array]]
     nbytes: int
     last_used: float = field(default_factory=time.monotonic)
+    hit_count: int = 0
 
 
 @dataclass
@@ -111,6 +114,7 @@ class RadixNode:
     phys_page: int = -1
     refcount: int = 0
     last_used: float = field(default_factory=time.monotonic)
+    hit_count: int = 0
     children: dict[bytes, "RadixNode"] = field(default_factory=dict)
     snapshot: Optional[BoundarySnapshot] = None
     terminal_children: dict[bytes, TerminalSnapshot] = field(default_factory=dict)
@@ -172,9 +176,15 @@ def _np_raw_to_mx(arr: np.ndarray, dtype_tag: str) -> mx.array:
 
 
 class DiskKVOffload:
-    """Async safetensors SSD L2 cache for evicted Radix prefix checkpoints + Global pages."""
+    """Async safetensors SSD L2 cache for evicted Radix prefix + TerminalSnapshot checkpoints.
 
-    def __init__(self, cache_dir: str | Path, max_gib: float = 20.0) -> None:
+    Supports:
+      - Aligned 64-token BoundarySnapshots (key: `<block_hash_hex>`)
+      - Non-64-aligned multi-turn TerminalSnapshots (key: `<anchor_hex>__t<rem>__<tail_hex>`)
+      - Zero-race read-through for in-flight saves (instant `A -> B -> A` multi-conversation hits)
+    """
+
+    def __init__(self, cache_dir: str | Path, max_gib: float = 24.0) -> None:
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max(64 * 1024 * 1024, int(float(max_gib) * (1024**3)))
@@ -183,10 +193,50 @@ class DiskKVOffload:
         )
         self._lock = threading.Lock()
         self._index: dict[str, tuple[Path, int, float]] = {}
+        # In-flight saves not yet flushed to disk (prevents miss on rapid A -> B -> A switch)
+        self._pending: dict[str, tuple[dict[str, np.ndarray], dict[str, str]]] = {}
+        # anchor_hex -> list[(rem_len, tail_hash_hex, disk_key)]
+        self._term_by_anchor: dict[str, list[tuple[int, str, str]]] = {}
         self._total_bytes = 0
         self._scan_existing()
         self._thread = threading.Thread(target=self._writer_loop, name="kv-disk-offload", daemon=True)
         self._thread.start()
+
+    @staticmethod
+    def make_terminal_key(anchor_hex: str, rem_len: int, tail_hash_hex: str) -> str:
+        return f"{anchor_hex}__t{int(rem_len)}__{tail_hash_hex}"
+
+    @staticmethod
+    def _parse_terminal_key(key: str) -> Optional[tuple[str, int, str]]:
+        parts = key.split("__")
+        if len(parts) != 3 or not parts[1].startswith("t"):
+            return None
+        try:
+            rem = int(parts[1][1:])
+        except ValueError:
+            return None
+        return parts[0], rem, parts[2]
+
+    def _register_terminal_locked(self, key: str) -> None:
+        parsed = self._parse_terminal_key(key)
+        if parsed is None:
+            return
+        anchor_hex, rem, tail_hex = parsed
+        lst = self._term_by_anchor.setdefault(anchor_hex, [])
+        if not any(k == key for _, _, k in lst):
+            lst.append((rem, tail_hex, key))
+
+    def _unregister_terminal_locked(self, key: str) -> None:
+        parsed = self._parse_terminal_key(key)
+        if parsed is None:
+            return
+        anchor_hex, _, _ = parsed
+        lst = self._term_by_anchor.get(anchor_hex)
+        if not lst:
+            return
+        lst[:] = [item for item in lst if item[2] != key]
+        if not lst:
+            self._term_by_anchor.pop(anchor_hex, None)
 
     def _scan_existing(self) -> None:
         for p in self.cache_dir.glob("*.safetensors"):
@@ -194,6 +244,7 @@ class DiskKVOffload:
                 st = p.stat()
                 key = p.stem
                 self._index[key] = (p, st.st_size, st.st_mtime)
+                self._register_terminal_locked(key)
                 self._total_bytes += st.st_size
             except OSError:
                 continue
@@ -211,11 +262,17 @@ class DiskKVOffload:
             except OSError:
                 pass
             self._index.pop(key, None)
+            self._unregister_terminal_locked(key)
             self._total_bytes = max(0, self._total_bytes - sz)
 
     def has(self, key: str) -> bool:
         with self._lock:
-            return key in self._index
+            return key in self._index or key in self._pending
+
+    def terminal_candidates(self, anchor_hex: str) -> list[tuple[int, str, str]]:
+        """Return [(rem_len, tail_hash_hex, disk_key), ...] for an anchor hash."""
+        with self._lock:
+            return list(self._term_by_anchor.get(anchor_hex, ()))
 
     def submit_save(
         self,
@@ -224,16 +281,25 @@ class DiskKVOffload:
         metadata: dict[str, str],
     ) -> bool:
         with self._lock:
-            if key in self._index:
+            if key in self._index or key in self._pending:
                 return True
+            self._pending[key] = (tensors, metadata)
+            self._register_terminal_locked(key)
         try:
             self._queue.put_nowait((key, tensors, metadata))
             return True
         except queue.Full:
+            with self._lock:
+                self._pending.pop(key, None)
+                if key not in self._index:
+                    self._unregister_terminal_locked(key)
             return False
 
     def load(self, key: str) -> Optional[tuple[dict[str, np.ndarray], dict[str, str]]]:
         with self._lock:
+            pend = self._pending.get(key)
+            if pend is not None:
+                return pend
             entry = self._index.get(key)
             if entry is None:
                 return None
@@ -268,10 +334,16 @@ class DiskKVOffload:
                 sz = final_path.stat().st_size
                 with self._lock:
                     self._index[key] = (final_path, sz, time.time())
+                    self._register_terminal_locked(key)
+                    self._pending.pop(key, None)
                     self._total_bytes += sz
                     self._enforce_cap_locked()
             except Exception as exc:
                 log.warning("DiskKVOffload save failed for %s: %s", key, exc)
+                with self._lock:
+                    self._pending.pop(key, None)
+                    if key not in self._index:
+                        self._unregister_terminal_locked(key)
                 try:
                     tmp_path.unlink(missing_ok=True)
                 except OSError:
@@ -312,9 +384,11 @@ class HybridPagedKVPool:
         sparse_budget: int = 0,
         num_global_pages: Optional[int] = None,
         disk_offload_dir: Optional[str | Path] = None,
-        disk_kv_max_gib: float = 20.0,
+        disk_kv_max_gib: float = 24.0,
+        disk_min_offload_tokens: int = 1024,
     ) -> None:
         self.config = config
+        self.disk_min_offload_tokens = max(0, int(disk_min_offload_tokens))
         self.max_slots = max(1, int(max_slots))
         self.window = int(config.sliding_window_size)
         self.swa_kv_dtype = "int8" if str(swa_kv_dtype).strip().lower() == "int8" else "bf16"
@@ -554,8 +628,21 @@ class HybridPagedKVPool:
             return False
         return (len(self.free_pages) + self.evictable_pages()) >= need_pages
 
+    @staticmethod
+    def _radix_leaf_retention_score(node: RadixNode) -> float:
+        """Benefit-aware retention score (higher = more valuable to keep, lower = evict first).
+
+        Combines recency with reuse frequency, prefill rebuild depth, and checkpoint anchor
+        value so hot shared Agent prefixes survive bursts of 1-shot shallow chatter while still
+        aging out naturally when truly stale. Equal-depth zero-hit leaves degrade to pure LRU.
+        """
+        freq_bonus = min(300.0, 45.0 * math.log1p(max(0, node.hit_count)))
+        depth_bonus = min(180.0, float(max(0, node.depth_pages)) * 2.5)
+        anchor_bonus = 30.0 if (node.snapshot is not None or node.terminal_children) else 0.0
+        return node.last_used + freq_bonus + depth_bonus + anchor_bonus
+
     def _evict_radix_pages(self, needed: int) -> int:
-        """Evict LRU leaf RadixNodes with refcount == 0 until `needed` pages are freed."""
+        """Evict lowest-benefit unpinned leaf RadixNodes (refcount == 0) until `needed` pages are freed."""
         freed = 0
         while freed < needed:
             # Find all evictable leaf nodes (refcount == 0 and no children)
@@ -569,8 +656,8 @@ class HybridPagedKVPool:
                     leaves.append(node)
             if not leaves:
                 break
-            # Evict oldest leaves first
-            leaves.sort(key=lambda n: n.last_used)
+            # Evict lowest-benefit leaves first (recency + reuse frequency + depth rebuild cost)
+            leaves.sort(key=self._radix_leaf_retention_score)
             for leaf in leaves:
                 if freed >= needed:
                     break
@@ -732,24 +819,87 @@ class HybridPagedKVPool:
             )
         mx.eval(*deps)
 
-    def _offload_node_to_disk(self, node: RadixNode) -> None:
-        if self.disk_offload is None or node.snapshot is None or node.depth_pages <= 0:
-            return
-        key = node.block_hash.hex()
-        if self.disk_offload.has(key):
-            node.disk_key = key
-            return
-        # Collect path of physical pages root -> node
+    def _serialize_boundary_to_dict(
+        self,
+        snap: BoundarySnapshot,
+        tensors: dict[str, np.ndarray],
+        dtypes_meta: dict[str, str],
+    ) -> None:
+        """Serialize chronological BF16 SWA (ek, ev) + 48x4 ShortConv into safetensors dict."""
+        dtypes_meta["swa_format"] = "bf16_pair"
+        for s in range(self.num_swa):
+            ek, ev = snap.swa_states[s][0], snap.swa_states[s][1]
+            for name, arr in (("k", ek), ("v", ev)):
+                np_arr, dt = _mx_to_np_raw(arr)
+                kname = f"s{s}_{name}"
+                tensors[kname] = np_arr
+                dtypes_meta[f"dt_{kname}"] = dt
+        for v in range(self.num_visits):
+            for cidx in range(4):
+                np_arr, dt = _mx_to_np_raw(snap.conv_states[v][cidx])
+                kname = f"c{v}_{cidx}"
+                tensors[kname] = np_arr
+                dtypes_meta[f"dt_{kname}"] = dt
+
+    def _deserialize_boundary_from_dict(
+        self,
+        tensors: dict[str, np.ndarray],
+        meta: dict[str, str],
+        seq_len: int,
+        n_swa: int,
+    ) -> Optional[BoundarySnapshot]:
+        """Reconstruct portable BoundarySnapshot from safetensors dict (compatible with bf16 & int8 SWA pools)."""
+        swa_states: list[tuple[mx.array, ...]] = []
+        for s in range(self.num_swa):
+            if f"s{s}_k" not in tensors or f"s{s}_v" not in tensors:
+                return None
+            ek = _np_raw_to_mx(tensors[f"s{s}_k"], meta.get(f"dt_s{s}_k", "bf16"))
+            ev = _np_raw_to_mx(tensors[f"s{s}_v"], meta.get(f"dt_s{s}_v", "bf16"))
+            swa_states.append((ek, ev))
+        conv_states: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
+        for v in range(self.num_visits):
+            conv_states.append(
+                tuple(
+                    _np_raw_to_mx(tensors[f"c{v}_{cidx}"], meta.get(f"dt_c{v}_{cidx}", "float32"))
+                    for cidx in range(4)
+                )  # type: ignore[arg-type]
+            )
+        snap_nbytes = sum(int(arr.nbytes) for tup in swa_states for arr in tup) + sum(
+            int(c.nbytes) for tup in conv_states for c in tup
+        )
+        return BoundarySnapshot(
+            seq_len=seq_len,
+            n_swa=n_swa,
+            swa_dtype=self.swa_kv_dtype,
+            swa_states=swa_states,
+            conv_states=conv_states,
+            nbytes=snap_nbytes,
+        )
+
+    def _collect_node_path_pages(self, node: RadixNode) -> list[int]:
         path_pages: list[int] = []
         cur: Optional[RadixNode] = node
         while cur is not None and cur.parent is not None:
             path_pages.append(cur.phys_page)
             cur = cur.parent
         path_pages.reverse()
+        return path_pages
+
+    def _offload_node_to_disk(self, node: RadixNode) -> None:
+        if self.disk_offload is None or node.snapshot is None or node.depth_pages <= 0:
+            return
+        if node.snapshot.seq_len < self.disk_min_offload_tokens:
+            return
+        key = node.block_hash.hex()
+        if self.disk_offload.has(key):
+            node.disk_key = key
+            return
+        path_pages = self._collect_node_path_pages(node)
         idx_arr = mx.array(path_pages, dtype=mx.int32)
 
         tensors: dict[str, np.ndarray] = {}
         dtypes_meta: dict[str, str] = {
+            "kind": "boundary",
             "seq_len": str(node.snapshot.seq_len),
             "n_swa": str(node.snapshot.n_swa),
             "num_pages": str(len(path_pages)),
@@ -770,118 +920,208 @@ class HybridPagedKVPool:
                 kname = f"g{g}_{name}"
                 tensors[kname] = np_arr
                 dtypes_meta[f"dt_{kname}"] = dt
-        for s in range(self.num_swa):
-            ek, ev = node.snapshot.swa_states[s][0], node.snapshot.swa_states[s][1]
-            for name, arr in (("k", ek), ("v", ev)):
-                np_arr, dt = _mx_to_np_raw(arr)
-                kname = f"s{s}_{name}"
-                tensors[kname] = np_arr
-                dtypes_meta[f"dt_{kname}"] = dt
-        for v in range(self.num_visits):
-            for cidx in range(4):
-                np_arr, dt = _mx_to_np_raw(node.snapshot.conv_states[v][cidx])
-                kname = f"c{v}_{cidx}"
-                tensors[kname] = np_arr
-                dtypes_meta[f"dt_{kname}"] = dt
+        self._serialize_boundary_to_dict(node.snapshot, tensors, dtypes_meta)
 
         if self.disk_offload.submit_save(key, tensors, dtypes_meta):
             node.disk_key = key
 
-    def _load_prefix_from_disk(self, block_hashes: list[bytes], slot_id: int) -> Optional[tuple[int, list[int], list[Optional[RadixNode]]]]:
-        """Check SSD L2 cache for the deepest matching block hash and restore into GPU pool."""
+    def _offload_terminal_to_disk(self, anchor: RadixNode, ts: TerminalSnapshot) -> None:
+        """Spill a non-64-aligned multi-turn TerminalSnapshot (full pages + partial tail + SWA/Conv) to SSD."""
+        if self.disk_offload is None:
+            return
+        seq_len = ts.boundary.seq_len
+        if seq_len < self.disk_min_offload_tokens or anchor.depth_pages <= 0:
+            return
+        anchor_hex = anchor.block_hash.hex()
+        key = DiskKVOffload.make_terminal_key(anchor_hex, ts.rem_len, ts.tail_hash.hex())
+        if self.disk_offload.has(key):
+            return
+        path_pages = self._collect_node_path_pages(anchor)
+        idx_arr = mx.array(path_pages, dtype=mx.int32)
+
+        tensors: dict[str, np.ndarray] = {}
+        dtypes_meta: dict[str, str] = {
+            "kind": "terminal",
+            "seq_len": str(seq_len),
+            "rem_len": str(ts.rem_len),
+            "tail_hash": ts.tail_hash.hex(),
+            "n_swa": str(ts.boundary.n_swa),
+            "num_pages": str(len(path_pages)),
+            "num_global": str(self.num_global),
+            "num_swa": str(self.num_swa),
+            "num_visits": str(self.num_visits),
+        }
+        for g in range(self.num_global):
+            for name, pool in (
+                ("kq", self.global_k_q[g]),
+                ("ks", self.global_k_s[g]),
+                ("vq", self.global_v_q[g]),
+                ("vs", self.global_v_s[g]),
+                ("pmn", self.global_p_min[g]),
+                ("pmx", self.global_p_max[g]),
+            ):
+                np_arr, dt = _mx_to_np_raw(pool[idx_arr])
+                kname = f"g{g}_{name}"
+                tensors[kname] = np_arr
+                dtypes_meta[f"dt_{kname}"] = dt
+            for name, arr in zip(("kq", "ks", "vq", "vs", "pmn", "pmx"), ts.tail_pages[g]):
+                np_arr, dt = _mx_to_np_raw(arr)
+                kname = f"tg{g}_{name}"
+                tensors[kname] = np_arr
+                dtypes_meta[f"dt_{kname}"] = dt
+        self._serialize_boundary_to_dict(ts.boundary, tensors, dtypes_meta)
+        self.disk_offload.submit_save(key, tensors, dtypes_meta)
+
+    def _find_best_disk_match(
+        self,
+        token_ids: list[int],
+        block_hashes: list[bytes],
+        max_match_len: int,
+        min_beat_len: int,
+    ) -> Optional[tuple[int, str, int, str]]:
+        """O(depth) in-memory lookup returning (hit_len, kind, depth, disk_key) strictly > min_beat_len."""
         if self.disk_offload is None or not block_hashes:
             return None
+        best: Optional[tuple[int, str, int, str]] = None
+        best_len = min_beat_len
         for depth in range(len(block_hashes), 0, -1):
-            key = block_hashes[depth - 1].hex()
-            if not self.disk_offload.has(key):
-                continue
-            loaded = self.disk_offload.load(key)
-            if loaded is None:
-                continue
-            tensors, meta = loaded
-            n_pages = int(meta.get("num_pages", "0"))
-            seq_len = int(meta.get("seq_len", "0"))
-            n_swa = int(meta.get("n_swa", "0"))
-            if n_pages != depth or seq_len != depth * PAGE_SIZE:
-                continue
-            if not self.can_allocate(n_pages, need_slot=False):
-                return None
-            phys_pages = self.allocate_pages(n_pages)
-            dst_idx = mx.array(phys_pages, dtype=mx.int32)
-            deps: list[mx.array] = []
-            for g in range(self.num_global):
-                args = []
-                for name in ("kq", "ks", "vq", "vs", "pmn", "pmx"):
-                    kname = f"g{g}_{name}"
-                    args.append(_np_raw_to_mx(tensors[kname], meta.get(f"dt_{kname}", "")))
-                deps.append(
-                    paged_k8v4_copy_raw_pages_inplace(
-                        self.global_k_q[g], self.global_k_s[g],
-                        self.global_v_q[g], self.global_v_s[g],
-                        self.global_p_min[g], self.global_p_max[g],
-                        *args, dst_idx,
-                    )
-                )
-            mx.eval(*deps)
+            depth_toks = depth * PAGE_SIZE
+            # Even with a 63-token terminal tail, cannot beat best_len -> early exit!
+            if depth_toks + (PAGE_SIZE - 1) <= best_len:
+                break
+            anchor_bytes = block_hashes[depth - 1]
+            anchor_hex = anchor_bytes.hex()
+            # 1. Check non-64-aligned TerminalSnapshots anchored at this block first (deeper!)
+            for rem_len, tail_hex, tkey in self.disk_offload.terminal_candidates(anchor_hex):
+                cand_len = depth_toks + rem_len
+                if cand_len <= best_len or cand_len > max_match_len:
+                    continue
+                th = hash_token_slice(anchor_bytes, token_ids[depth_toks:cand_len]).hex()
+                if th == tail_hex:
+                    best = (cand_len, "terminal", depth, tkey)
+                    best_len = cand_len
+            # 2. Check aligned BoundarySnapshot at this block
+            if depth_toks > best_len and depth_toks <= max_match_len and self.disk_offload.has(anchor_hex):
+                best = (depth_toks, "boundary", depth, anchor_hex)
+                best_len = depth_toks
+        return best
 
-            swa_states: list[tuple[mx.array, ...]] = []
-            for s in range(self.num_swa):
-                ek = _np_raw_to_mx(tensors[f"s{s}_k"], meta.get(f"dt_s{s}_k", "bf16"))
-                ev = _np_raw_to_mx(tensors[f"s{s}_v"], meta.get(f"dt_s{s}_v", "bf16"))
-                swa_states.append((ek, ev))
-            conv_states: list[tuple[mx.array, mx.array, mx.array, mx.array]] = []
-            for v in range(self.num_visits):
-                conv_states.append(
-                    tuple(
-                        _np_raw_to_mx(tensors[f"c{v}_{cidx}"], meta.get(f"dt_c{v}_{cidx}", "float32"))
-                        for cidx in range(4)
-                    )  # type: ignore[arg-type]
+    def _load_prefix_from_disk(
+        self,
+        token_ids: list[int],
+        block_hashes: list[bytes],
+        slot_id: int,
+        *,
+        max_match_len: int,
+        min_beat_len: int = 0,
+    ) -> Optional[tuple[int, list[int], list[Optional[RadixNode]]]]:
+        """Check SSD L2 cache for a match strictly deeper than `min_beat_len` and restore into GPU pool."""
+        if self.disk_offload is None or not block_hashes:
+            return None
+        match = self._find_best_disk_match(token_ids, block_hashes, max_match_len, min_beat_len)
+        if match is None:
+            return None
+        hit_len, kind, depth, key = match
+        loaded = self.disk_offload.load(key)
+        if loaded is None:
+            return None
+        tensors, meta = loaded
+        n_pages = int(meta.get("num_pages", "0"))
+        seq_len = int(meta.get("seq_len", "0"))
+        n_swa = int(meta.get("n_swa", "0"))
+        rem_len = int(meta.get("rem_len", "0")) if kind == "terminal" else 0
+        if n_pages != depth or seq_len != depth * PAGE_SIZE + rem_len:
+            return None
+        snap = self._deserialize_boundary_from_dict(tensors, meta, seq_len, n_swa)
+        if snap is None:
+            return None
+
+        need_pages = n_pages + (1 if kind == "terminal" else 0)
+        if not self.can_allocate(need_pages, need_slot=False):
+            return None
+        phys_pages = self.allocate_pages(n_pages)
+        dst_idx = mx.array(phys_pages, dtype=mx.int32)
+        deps: list[mx.array] = []
+        for g in range(self.num_global):
+            args = []
+            for name in ("kq", "ks", "vq", "vs", "pmn", "pmx"):
+                kname = f"g{g}_{name}"
+                args.append(_np_raw_to_mx(tensors[kname], meta.get(f"dt_{kname}", "")))
+            deps.append(
+                paged_k8v4_copy_raw_pages_inplace(
+                    self.global_k_q[g], self.global_k_s[g],
+                    self.global_v_q[g], self.global_v_s[g],
+                    self.global_p_min[g], self.global_p_max[g],
+                    *args, dst_idx,
                 )
-            snap_nbytes = sum(int(a.nbytes + b.nbytes) for a, b in swa_states) + sum(
-                int(c.nbytes) for tup in conv_states for c in tup
             )
-            snap = BoundarySnapshot(
-                seq_len=seq_len,
-                n_swa=n_swa,
-                swa_dtype=self.swa_kv_dtype,
-                swa_states=swa_states,
-                conv_states=conv_states,
-                nbytes=snap_nbytes,
-            )
-            self.restore_boundary_snapshot(slot_id, snap)
-            # Re-attach loaded pages into Radix tree and pin refcount=1
-            nodes: list[Optional[RadixNode]] = []
-            cur = self.radix_root
-            now = time.monotonic()
-            for i in range(n_pages):
-                bh = block_hashes[i]
-                child = cur.children.get(bh)
-                if child is None:
-                    child = RadixNode(
-                        block_hash=bh,
-                        parent=cur,
-                        depth_pages=i + 1,
-                        phys_page=phys_pages[i],
-                        refcount=1,
-                        last_used=now,
-                    )
-                    cur.children[bh] = child
-                    self._radix_nodes_count += 1
-                else:
-                    # Existing node already in RAM -> reuse existing page and free our newly loaded copy
-                    self.free_pages.append(phys_pages[i])
-                    phys_pages[i] = child.phys_page
-                    child.refcount += 1
-                    child.last_used = now
-                nodes.append(child)
-                cur = child
+        mx.eval(*deps)
+
+        self.restore_boundary_snapshot(slot_id, snap)
+        # Re-attach loaded full pages into Radix tree (deduplicating any shared prefix already in RAM!)
+        nodes: list[Optional[RadixNode]] = []
+        cur = self.radix_root
+        now = time.monotonic()
+        for i in range(n_pages):
+            bh = block_hashes[i]
+            child = cur.children.get(bh)
+            if child is None:
+                child = RadixNode(
+                    block_hash=bh,
+                    parent=cur,
+                    depth_pages=i + 1,
+                    phys_page=phys_pages[i],
+                    refcount=1,
+                    last_used=now,
+                    hit_count=1,
+                )
+                cur.children[bh] = child
+                self._radix_nodes_count += 1
+            else:
+                self.free_pages.append(phys_pages[i])
+                phys_pages[i] = child.phys_page
+                child.refcount += 1
+                child.last_used = now
+                child.hit_count += 1
+            nodes.append(child)
+            cur = child
+
+        if kind == "terminal":
+            tail_pages: list[tuple[mx.array, ...]] = []
+            tp_bytes = 0
+            for g in range(self.num_global):
+                t_arrs = tuple(
+                    _np_raw_to_mx(tensors[f"tg{g}_{name}"], meta.get(f"dt_tg{g}_{name}", ""))
+                    for name in ("kq", "ks", "vq", "vs", "pmn", "pmx")
+                )
+                tail_pages.append(t_arrs)
+                tp_bytes += sum(int(a.nbytes) for a in t_arrs)
+            tail_phys = self.allocate_pages(1)[0]
+            self._restore_tail_page(tail_phys, tail_pages)
+            phys_pages.append(tail_phys)
+            nodes.append(None)  # Private writable tail page
+            tail_hash = bytes.fromhex(meta["tail_hash"])
+            if tail_hash not in cur.terminal_children:
+                ts = TerminalSnapshot(
+                    rem_len=rem_len,
+                    tail_hash=tail_hash,
+                    boundary=snap,
+                    tail_pages=tail_pages,  # type: ignore[arg-type]
+                    nbytes=snap.nbytes + tp_bytes,
+                    hit_count=1,
+                )
+                cur.terminal_children[tail_hash] = ts
+                self._checkpoint_bytes += ts.nbytes
+                self._trim_checkpoints_lru()
+            self.terminal_hits += 1
+        else:
             if cur.snapshot is None:
                 cur.snapshot = snap
                 self._checkpoint_bytes += snap.nbytes
                 self._trim_checkpoints_lru()
-            self.disk_hits += 1
-            return seq_len, phys_pages, nodes
-        return None
+
+        self.disk_hits += 1
+        return seq_len, phys_pages, nodes
 
     def _detach_node_snapshots(self, node: RadixNode, *, offload: bool = False) -> None:
         if node.snapshot is not None:
@@ -891,6 +1131,8 @@ class HybridPagedKVPool:
             node.snapshot = None
         if node.terminal_children:
             for ts in node.terminal_children.values():
+                if offload:
+                    self._offload_terminal_to_disk(node, ts)
                 self._checkpoint_bytes = max(0, self._checkpoint_bytes - ts.nbytes)
             node.terminal_children.clear()
 
@@ -905,9 +1147,19 @@ class HybridPagedKVPool:
             n = stack.pop()
             if n.snapshot is not None:
                 is_shared = 1 if (len(n.children) > 0 or n.refcount > 0) else 0
-                candidates.append((is_shared, n.snapshot.last_used, "boundary", n, None))
+                score = (
+                    n.snapshot.last_used
+                    + min(300.0, 45.0 * math.log1p(max(0, n.snapshot.hit_count)))
+                    + min(180.0, (float(n.snapshot.seq_len) / float(PAGE_SIZE)) * 2.5)
+                )
+                candidates.append((is_shared, score, "boundary", n, None))
             for tk, ts in n.terminal_children.items():
-                candidates.append((0, ts.last_used, "terminal", n, tk))
+                score = (
+                    ts.last_used
+                    + min(300.0, 45.0 * math.log1p(max(0, ts.hit_count)))
+                    + min(180.0, (float(ts.boundary.seq_len) / float(PAGE_SIZE)) * 2.5)
+                )
+                candidates.append((0, score, "terminal", n, tk))
             stack.extend(n.children.values())
         candidates.sort(key=lambda item: (item[0], item[1]))
         for _, _, kind, node, tk in candidates:
@@ -920,6 +1172,7 @@ class HybridPagedKVPool:
             elif kind == "terminal" and tk is not None:
                 ts = node.terminal_children.pop(tk, None)
                 if ts is not None:
+                    self._offload_terminal_to_disk(node, ts)
                     self._checkpoint_bytes = max(0, self._checkpoint_bytes - ts.nbytes)
 
     # ------------------------------------------------------------------
@@ -975,6 +1228,28 @@ class HybridPagedKVPool:
 
             best_boundary_toks = best_boundary_depth * PAGE_SIZE
             best_terminal_toks = best_terminal[0] if best_terminal is not None else 0
+            best_ram_toks = max(best_boundary_toks, best_terminal_toks)
+
+            # Check SSD L2 cache BEFORE committing a shallow RAM hit (e.g. shared system prompt in RAM
+            # while a 256K conversation A was spilled to SSD during conversation B!)
+            if self.disk_offload is not None and block_hashes:
+                disk_res = self._load_prefix_from_disk(
+                    token_ids,
+                    block_hashes,
+                    slot_id,
+                    max_match_len=max_match_len,
+                    min_beat_len=best_ram_toks,
+                )
+                if disk_res is not None:
+                    hit_len, phys_pages, nodes = disk_res
+                    seq.block_table.extend(phys_pages)
+                    seq.radix_nodes.extend(nodes)
+                    seq.seq_len = hit_len
+                    seq.cached_tokens = hit_len
+                    seq.cache_hit_type = "disk"
+                    self.prefix_hits += 1
+                    self.prefix_saved_tokens += hit_len
+                    return seq
 
             now = time.monotonic()
             if best_terminal is not None and best_terminal_toks > best_boundary_toks:
@@ -985,12 +1260,14 @@ class HybridPagedKVPool:
                 for n in matched_nodes[:full_blocks]:
                     n.refcount += 1
                     n.last_used = now
+                    n.hit_count += 1
                     seq.block_table.append(n.phys_page)
                     seq.radix_nodes.append(n)
                 tail_phys = self.allocate_pages(1)[0]
                 self._restore_tail_page(tail_phys, ts.tail_pages)
                 self.restore_boundary_snapshot(slot_id, ts.boundary)
                 ts.last_used = now
+                ts.hit_count += 1
                 seq.block_table.append(tail_phys)
                 seq.radix_nodes.append(None)  # Private writable tail page!
                 seq.seq_len = hit_len
@@ -1006,9 +1283,12 @@ class HybridPagedKVPool:
                 target_node = matched_nodes[best_boundary_depth - 1]
                 assert target_node.snapshot is not None
                 self.restore_boundary_snapshot(slot_id, target_node.snapshot)
+                target_node.snapshot.last_used = now
+                target_node.snapshot.hit_count += 1
                 for n in matched_nodes[:best_boundary_depth]:
                     n.refcount += 1
                     n.last_used = now
+                    n.hit_count += 1
                     seq.block_table.append(n.phys_page)
                     seq.radix_nodes.append(n)
                 seq.seq_len = best_boundary_toks
@@ -1017,20 +1297,6 @@ class HybridPagedKVPool:
                 self.prefix_hits += 1
                 self.prefix_saved_tokens += best_boundary_toks
                 return seq
-
-            # 2. Check optional Disk SSD L2 Offload if RAM missed
-            if self.disk_offload is not None and block_hashes:
-                disk_res = self._load_prefix_from_disk(block_hashes, slot_id)
-                if disk_res is not None:
-                    hit_len, phys_pages, nodes = disk_res
-                    seq.block_table.extend(phys_pages)
-                    seq.radix_nodes.extend(nodes)
-                    seq.seq_len = hit_len
-                    seq.cached_tokens = hit_len
-                    seq.cache_hit_type = "disk"
-                    self.prefix_hits += 1
-                    self.prefix_saved_tokens += hit_len
-                    return seq
 
             # 3. Cold miss -> zero-init slot Conv states
             self._zero_slot_conv(slot_id)
@@ -1083,6 +1349,7 @@ class HybridPagedKVPool:
                         self.free_pages.append(old_phys)
                         self.deduped_pages += 1
                 existing.last_used = now
+                existing.hit_count += 1
                 cur = existing
             else:
                 # Promote seq's private page into Radix tree (refcount=1, still held by seq)

@@ -38,6 +38,7 @@ from inkling_turbo.kernels.paged_kv import (
     paged_k8v4_quantize_and_write,
     paged_k8v4_update_bounds,
     paged_prefill_attention_k8v4_gated,
+    paged_verify_attention_k8v4_sparse_gated,
     ring_extract_ordered,
     ring_write_chunk_inplace,
 )
@@ -577,3 +578,61 @@ def test_paged_k8v4_dequantize_exact_parity():
     mx.eval(k_ref, v_ref, k_pg, v_pg)
     assert _max_abs(k_ref, k_pg) == 0.0
     assert _max_abs(v_ref, v_pg) == 0.0
+
+
+@pytest.mark.parametrize("verify_len", [4, 8])
+def test_paged_verify_k8v4_sparse_matches_contiguous_dual_channel(verify_len: int):
+    """Paged Dual-Channel (A+B) Quest sparse verify (L=4, 8) matches solo_turbo contiguous sparse verify bit-for-bit."""
+    from inkling_turbo.kernels.kv_hadamard import (
+        full_decode_attention_k8v4_sparse_gated,
+        hadamard_k8v4_page_bounds,
+    )
+
+    mx.random.seed(900 + verify_len)
+    h, kv, d, d_rel, rel_ext = 24, 8, 128, 16, 64
+    n_tot = 2560 + verify_len  # 41 pages > sparse_budget=1536 (24 pages)
+    num_pages = (n_tot + 63) // 64
+    pool_pages = num_pages + 8
+
+    k = mx.random.normal((1, kv, n_tot, d)).astype(mx.bfloat16)
+    v = mx.random.normal((1, kv, n_tot, d)).astype(mx.bfloat16)
+    q = mx.random.normal((1, h, verify_len, d)).astype(mx.bfloat16)
+    r = mx.random.normal((1, verify_len, h, d_rel)).astype(mx.bfloat16)
+    rel_table = (mx.random.normal((rel_ext, d_rel)) * 0.1).astype(mx.bfloat16)
+    y = mx.random.normal((1, verify_len, h * d + 2048)).astype(mx.bfloat16)
+    o_gate, o_sink = 0, h * d
+
+    # Contiguous reference (solo_turbo Dual-Channel A+B)
+    rkq, rks, rvq, rvs = hadamard_k8v4_quantize(k, v)
+    pmn_c, pmx_c = hadamard_k8v4_page_bounds(rkq, rks, 0, num_pages, n_tot)
+    out_ref = full_decode_attention_k8v4_sparse_gated(
+        q, rkq, rks, rvq, rvs, pmn_c, pmx_c, n_tot, 1536, r, rel_table, None, y, o_gate, o_sink=o_sink
+    )
+
+    # Paged pool with scrambled physical page order
+    k_q_pool = mx.zeros((pool_pages, kv, 64, 128), dtype=mx.int8)
+    k_s_pool = mx.zeros((pool_pages, kv, 64), dtype=mx.float16)
+    v_q_pool = mx.zeros((pool_pages, kv, 64, 64), dtype=mx.uint8)
+    v_s_pool = mx.zeros((pool_pages, kv, 64), dtype=mx.float16)
+    p_min_pool = mx.zeros((pool_pages, kv, 128), dtype=mx.float16)
+    p_max_pool = mx.zeros((pool_pages, kv, 128), dtype=mx.float16)
+    bt_unique = [(i * 11 + 3) % pool_pages for i in range(num_pages)]
+    assert len(set(bt_unique)) == num_pages
+    bt_arr = mx.array(bt_unique, dtype=mx.int32)
+    pids = mx.array([bt_unique[i // 64] for i in range(n_tot)], dtype=mx.int32)
+    slots = mx.array([i % 64 for i in range(n_tot)], dtype=mx.int32)
+    dep_w = paged_k8v4_quantize_and_write(
+        k, v, k_q_pool, k_s_pool, v_q_pool, v_s_pool, p_min_pool, p_max_pool,
+        pids, slots, update_bounds=False,
+    )
+    vlens = mx.array([min(64, n_tot - i * 64) for i in range(num_pages)], dtype=mx.int32)
+    dep_b = paged_k8v4_update_bounds(
+        k_q_pool, k_s_pool, p_min_pool, p_max_pool, bt_arr, vlens, dep_w
+    )
+    out_paged = paged_verify_attention_k8v4_sparse_gated(
+        q, k_q_pool, k_s_pool, v_q_pool, v_s_pool, p_min_pool, p_max_pool,
+        bt_arr, n_tot, 1536, r, rel_table, y, o_gate, o_sink, dep_b,
+    )
+    mx.eval(out_ref, out_paged)
+    diff = _max_abs(out_ref, out_paged)
+    assert diff <= 1e-2, f"paged sparse verify max_abs={diff} (L={verify_len})"

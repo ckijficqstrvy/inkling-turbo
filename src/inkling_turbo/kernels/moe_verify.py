@@ -617,6 +617,101 @@ inline void run_grouped_b2(
   }
 }
 
+template <typename T, int K_SIZE, int N_SIZE, int LHS_DIV, int M>
+inline void run_grouped_b3(
+    const device T* x,
+    const device uint8_t* ws,
+    const device T* sc,
+    const device T* bs,
+    device T* y,
+    const thread uint* ps,
+    const uint simd_lid,
+    const int out_row) {
+  constexpr int in_vec_size_w = (K_SIZE / 8) * 3;
+  constexpr int in_vec_size_g = K_SIZE / 64;
+  const device T* xp[M];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    xp[m] = x + size_t(ps[m] / LHS_DIV) * K_SIZE + int(simd_lid) * 8;
+  }
+  float res[M][4];
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) res[m][r] = 0.0f;
+  }
+
+  int k = 0;
+  for (; k + 256 <= K_SIZE; k += 256) {
+    float4 xlo[M], xhi[M];
+    float xsum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const device T* xm = xp[m];
+      float x0 = float(xm[0]), x1 = float(xm[1]), x2 = float(xm[2]), x3 = float(xm[3]);
+      float x4 = float(xm[4]), x5 = float(xm[5]), x6 = float(xm[6]), x7 = float(xm[7]);
+      xsum[m] = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      xlo[m] = float4(x0, x1, x2, x3);
+      xhi[m] = float4(x4, x5, x6, x7);
+      xp[m] = xm + 256;
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const device uint8_t* rw = ws + r * in_vec_size_w;
+      uint pk = uint(rw[0]) | (uint(rw[1]) << 8u) | (uint(rw[2]) << 16u);
+      float4 wlo = float4(pk & 7u, (pk >> 3u) & 7u, (pk >> 6u) & 7u, (pk >> 9u) & 7u);
+      float4 whi = float4((pk >> 12u) & 7u, (pk >> 15u) & 7u, (pk >> 18u) & 7u, (pk >> 21u) & 7u);
+      float s = float(sc[r * in_vec_size_g]);
+      float b = float(bs[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        res[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+    ws += 96; sc += 4; bs += 4;
+  }
+  if (k < K_SIZE && int(simd_lid) * 8 < (K_SIZE - k)) {
+    float4 xlo[M], xhi[M];
+    float xsum[M];
+    #pragma unroll
+    for (int m = 0; m < M; ++m) {
+      const device T* xm = xp[m];
+      float x0 = float(xm[0]), x1 = float(xm[1]), x2 = float(xm[2]), x3 = float(xm[3]);
+      float x4 = float(xm[4]), x5 = float(xm[5]), x6 = float(xm[6]), x7 = float(xm[7]);
+      xsum[m] = (x0 + x1 + x2 + x3) + (x4 + x5 + x6 + x7);
+      xlo[m] = float4(x0, x1, x2, x3);
+      xhi[m] = float4(x4, x5, x6, x7);
+    }
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      const device uint8_t* rw = ws + r * in_vec_size_w;
+      uint pk = uint(rw[0]) | (uint(rw[1]) << 8u) | (uint(rw[2]) << 16u);
+      float4 wlo = float4(pk & 7u, (pk >> 3u) & 7u, (pk >> 6u) & 7u, (pk >> 9u) & 7u);
+      float4 whi = float4((pk >> 12u) & 7u, (pk >> 15u) & 7u, (pk >> 18u) & 7u, (pk >> 21u) & 7u);
+      float s = float(sc[r * in_vec_size_g]);
+      float b = float(bs[r * in_vec_size_g]);
+      #pragma unroll
+      for (int m = 0; m < M; ++m) {
+        float acc = (xlo[m].x * wlo.x + xlo[m].y * wlo.y + xlo[m].z * wlo.z + xlo[m].w * wlo.w)
+                  + (xhi[m].x * whi.x + xhi[m].y * whi.y + xhi[m].z * whi.z + xhi[m].w * whi.w);
+        res[m][r] += s * acc + xsum[m] * b;
+      }
+    }
+  }
+  #pragma unroll
+  for (int m = 0; m < M; ++m) {
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+      float v = simd_sum(res[m][r]);
+      if (simd_lid == 0) {
+        y[size_t(ps[m]) * N_SIZE + out_row + r] = static_cast<T>(v);
+      }
+    }
+  }
+}
+
 template <typename T, int K_SIZE, int INTER, int LHS_DIV, int M>
 inline void run_grouped_b2_swiglu(
     const device T* x,
@@ -798,6 +893,49 @@ _B2_GS64_VPT8_GROUPED_SOURCE = r"""
     }
 """
 
+_B3_GS64_VPT8_GROUPED_SOURCE = r"""
+    const uint c_idx = threadgroup_position_in_grid.y;
+    const uint m_len = chunk_lens[c_idx];
+    if (m_len == 0u) return;
+
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const uint c_start = chunk_starts[c_idx];
+
+    const uint p0 = order[c_start];
+    const size_t expert = size_t(rhs[p0]);
+
+    const int in_vec_size_w = (K_SIZE / 8) * 3;
+    const int in_vec_size_g = K_SIZE / 64;
+    const int out_row = int(threadgroup_position_in_grid.z) * 8 + int(simd_gid) * 4;
+
+    const device uint8_t* ws = (const device uint8_t*)w +
+        expert * (size_t(N_SIZE) * in_vec_size_w) + size_t(out_row) * in_vec_size_w +
+        int(simd_lid) * 3;
+    const device T* sc = scales + expert * (size_t(N_SIZE) * in_vec_size_g) +
+        size_t(out_row) * in_vec_size_g + (int(simd_lid) >> 3);
+    const device T* bs = biases + expert * (size_t(N_SIZE) * in_vec_size_g) +
+        size_t(out_row) * in_vec_size_g + (int(simd_lid) >> 3);
+
+    uint ps[4];
+    ps[0] = p0;
+    if (m_len == 1u) {
+      run_grouped_b3<T, K_SIZE, N_SIZE, LHS_DIV, 1>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    } else if (m_len == 2u) {
+      ps[1] = order[c_start + 1u];
+      run_grouped_b3<T, K_SIZE, N_SIZE, LHS_DIV, 2>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    } else if (m_len == 3u) {
+      ps[1] = order[c_start + 1u];
+      ps[2] = order[c_start + 2u];
+      run_grouped_b3<T, K_SIZE, N_SIZE, LHS_DIV, 3>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    } else {
+      ps[1] = order[c_start + 1u];
+      ps[2] = order[c_start + 2u];
+      ps[3] = order[c_start + 3u];
+      run_grouped_b3<T, K_SIZE, N_SIZE, LHS_DIV, 4>(x, ws, sc, bs, y, ps, simd_lid, out_row);
+    }
+"""
+
 _B2_GS64_VPT8_GROUPED_SWIGLU_SOURCE = r"""
     const uint c_idx = threadgroup_position_in_grid.y;
     const uint m_len = chunk_lens[c_idx];
@@ -860,6 +998,17 @@ def _b2_gs64_vpt8_grouped_kernel():
 
 
 @cache
+def _b3_gs64_vpt8_grouped_kernel():
+    return mx.fast.metal_kernel(
+        name="inkling_turbo_moe_grouped_b3_gs64_vpt8",
+        input_names=["x", "w", "scales", "biases", "rhs", "order", "chunk_starts", "chunk_lens"],
+        output_names=["y"],
+        header=_B2_GS64_VPT8_GROUPED_HEADER,
+        source=_B3_GS64_VPT8_GROUPED_SOURCE,
+    )
+
+
+@cache
 def _b2_gs64_vpt8_grouped_swiglu_kernel(gate_cap: float, up_cap: float):
     src = _B2_GS64_VPT8_GROUPED_SWIGLU_SOURCE.replace("GCAP", f"{float(gate_cap):.9e}f").replace(
         "UCAP", f"{float(up_cap):.9e}f"
@@ -880,6 +1029,55 @@ def grouped_b2_supported(linear, dtype: mx.Dtype) -> bool:
         and int(getattr(linear, "bits", 0)) == 2
         and int(getattr(linear, "group_size", 0)) == 64
     )
+
+
+def grouped_b3_supported(linear, dtype: mx.Dtype) -> bool:
+    """True when ``linear`` is a 3-bit ``gs=64`` affine quantized switch linear for grouped VPT=8."""
+    return (
+        supported(linear, dtype)
+        and int(getattr(linear, "bits", 0)) == 3
+        and int(getattr(linear, "group_size", 0)) == 64
+    )
+
+
+def gather_qmm_grouped_b3(
+    linear,
+    x: mx.array,
+    rhs: mx.array,
+    pairs_per_row: int,
+    order: mx.array,
+    chunk_starts: mx.array,
+    chunk_lens: mx.array,
+) -> mx.array:
+    """Multi-row (m<=4) expert-grouped 3-bit ``gs=64`` VPT=8 gather_qmm returning unsorted ``[P, N]``."""
+    weight = linear["weight"]
+    scales = linear["scales"]
+    biases = linear["biases"]
+    k = int(x.shape[-1])
+    n = int(weight.shape[-2])
+    pairs = int(rhs.shape[0])
+    return _b3_gs64_vpt8_grouped_kernel()(
+        inputs=[
+            x,
+            weight,
+            scales,
+            biases,
+            rhs.astype(mx.uint32),
+            order.astype(mx.uint32),
+            chunk_starts.astype(mx.uint32),
+            chunk_lens.astype(mx.uint32),
+        ],
+        template=[
+            ("T", x.dtype),
+            ("K_SIZE", k),
+            ("N_SIZE", n),
+            ("LHS_DIV", int(pairs_per_row)),
+        ],
+        grid=(32, 2 * pairs, n // 8),
+        threadgroup=(32, 2, 1),
+        output_shapes=[(pairs, n)],
+        output_dtypes=[x.dtype],
+    )[0]
 
 
 def gather_qmm_grouped_b2(

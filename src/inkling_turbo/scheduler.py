@@ -205,7 +205,7 @@ class ContinuousBatchingScheduler:
         adaptive_verify: str = "roofline",
         verify_min_p: float = 0.35,
         verify_conf_power: float = 1.0,
-        draft_max_ctx: int = 32768,
+        draft_max_ctx: int = 0,
         max_context: int = 262144,
         vision_max_side: int = 1280,
         prefix_cache_enabled: bool = True,
@@ -215,8 +215,8 @@ class ContinuousBatchingScheduler:
         coalesce_window_ms: int = 40,
         prefill_token_budget: int = 0,
         swa_kv_dtype: str = "bf16",
-        disk_kv_cache: bool = False,
-        disk_kv_max_gib: float = 8.0,
+        disk_kv_cache: bool = True,
+        disk_kv_max_gib: float = 24.0,
         disk_offload_dir: Optional[str | Path] = None,
     ) -> None:
         self.bundle = bundle
@@ -1215,6 +1215,7 @@ class ContinuousBatchingScheduler:
         eff_rt = self._req_runtime(req)
         try:
             image_token_id = int(self.bundle.config.image_token_id)
+            hidden_limit = ((self.draft.config.sliding_window or 2048) - 1) if self.draft is not None else 0
             want_draft_capture = (
                 self.draft is not None
                 and len(self._prefilling) == 1
@@ -1222,7 +1223,9 @@ class ContinuousBatchingScheduler:
                 and self.queue_depth == 0
                 and not req.prepared.has_images
                 and (self.draft_max_ctx <= 0 or total <= self.draft_max_ctx)
-                and (req.prefill_pos == 0 or req.draft_hidden is not None)
+                # Only capture hidden states on chunks overlapping the last `hidden_limit` (2047) tokens:
+                # eliminates 99.2% wasted capture/concat during 256K chunked prefill!
+                and end > max(0, total - hidden_limit)
             )
             cap_ids = self.draft.config.target_layer_ids if (want_draft_capture and self.draft is not None) else None
             caps: Optional[list[mx.array]] = None
